@@ -55,6 +55,19 @@ const { boot, check, done } = require('./helpers/boot');
         });
 
         await check('pause, queue and remove return to /loops', async () => {
+            {
+                // 11-29: the measured loops run openvibe-checks from the tagged SDK before and after, and the
+                // comparison is the PR's proof; the others keep their own measuring words.
+                const { taskFor, CHECKS_PACKAGE } = require('../server/domain/loops');
+                assert.match(CHECKS_PACKAGE, /OpenVibe\.SDK\/tar\.gz\/refs\/tags\/v0\.(19[3-9]|[2-9]\d\d)\.\d+$/);
+                const sec = taskFor('security', { repo: 'a/b', site: 'https://example.com' }).body.prompt;
+                assert.ok(sec.includes(`npx -y --package=${CHECKS_PACKAGE} openvibe-checks run security --dir . --site https://example.com --out .openvibe/checks-before.json`), sec);
+                assert.ok(sec.includes('openvibe-checks compare .openvibe/checks-before.json .openvibe/checks-after.json --markdown'));
+                assert.ok(/^1\. Measure first with openvibe-checks/m.test(sec), 'measuring comes first');
+                const a11y = taskFor('accessibility', { repo: 'a/b' }).body.prompt;
+                assert.ok(a11y.includes('run accessibility --dir . --site <the local address it serves> --widths 390,1280'));
+                assert.ok(!taskFor('docs', { repo: 'a/b' }).body.prompt.includes('openvibe-checks'), 'docs keep their own words');
+            }
             const loop = (await mine(ada)).tasks.find((x) => x.title === 'Security loop');
             const pause = await t.get(`/settings/spare/tasks/${loop.id}`, { as: ada, method: 'POST', form: { back: '/loops', do: 'pause' }, redirect: 'manual' });
             assert.equal(pause.headers.get('location'), '/loops');
