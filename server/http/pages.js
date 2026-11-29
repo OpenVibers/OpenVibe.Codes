@@ -207,6 +207,9 @@ ${table(['Agent', 'What it needs'], [
                 [html`<a href="/harnesses#openai-compatible">Your own model</a>`, html`<code>OPENVIBE_CODES_BASE_URL</code> (an OpenAI-compatible server: llama.cpp, vLLM, Ollama, LM Studio…), <code>OPENVIBE_CODES_MODEL</code>, and <code>OPENVIBE_CODES_API_KEY</code> if it wants one`],
                 // The Agent Client Protocol's agents (harness/acp-agents.json): one client, each agent at its pinned version.
                 ...ACP_AGENTS.map((a) => {
+                    if (a.distribution.installed) {
+                        return [html`<a href="/harnesses#${a.id}">${a.name}</a>`, html`<code>${a.distribution.installed.cmd}</code> on PATH (installed by you; Codes never downloads it), signed in to ${a.name} on this machine; runs over the Agent Client Protocol`];
+                    }
                     const d = a.distribution.npx || a.distribution.uvx;
                     return [html`<a href="/harnesses#${a.id}">${a.name}</a>`, html`<code>${a.distribution.npx ? 'npx' : 'uvx'}</code> on PATH (it fetches <code>${d.package}</code>), signed in to ${a.name} on this machine; runs over the Agent Client Protocol`];
                 }),

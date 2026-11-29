@@ -1513,5 +1513,369 @@
         "availability_windows": []
       }
     ]
+  },
+  {
+    "id": "goose",
+    "name": "goose",
+    "provider": "block",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "goose"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "goose-default",
+        "harness": "goose",
+        "provider": "block",
+        "model": "goose",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "cursor-agent",
+    "name": "Cursor",
+    "provider": "cursor",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "cursor-agent"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "cursor-agent-default",
+        "harness": "cursor-agent",
+        "provider": "cursor",
+        "model": "cursor-agent",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "amp",
+    "name": "Amp",
+    "provider": "sourcegraph",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "amp-acp"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "amp-default",
+        "harness": "amp",
+        "provider": "sourcegraph",
+        "model": "amp",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "kiro",
+    "name": "Kiro CLI",
+    "provider": "aws",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "kiro-cli"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "kiro-default",
+        "harness": "kiro",
+        "provider": "aws",
+        "model": "kiro",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "junie",
+    "name": "Junie",
+    "provider": "jetbrains",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "junie"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "junie-default",
+        "harness": "junie",
+        "provider": "jetbrains",
+        "model": "junie",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "mistral-vibe",
+    "name": "Mistral Vibe",
+    "provider": "mistral",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "vibe-acp"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "mistral-vibe-default",
+        "harness": "mistral-vibe",
+        "provider": "mistral",
+        "model": "mistral-vibe",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "devin",
+    "name": "Devin",
+    "provider": "cognition",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "devin"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "devin-default",
+        "harness": "devin",
+        "provider": "cognition",
+        "model": "devin",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
   }
 ]

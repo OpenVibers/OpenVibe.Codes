@@ -128,14 +128,27 @@ const collect = async (run) => { const out = []; for await (const e of run) out.
         assert.deepStrictEqual(launchOf({ distribution: { npx: { package: '@google/gemini-cli@0.68.0', args: ['--acp'] } } }), { cmd: 'npx', args: ['-y', '@google/gemini-cli@0.68.0', '--acp'], env: {} });
         assert.deepStrictEqual(launchOf({ distribution: { uvx: { package: 'fast-agent-acp==0.10.1', args: ['-x'] } } }), { cmd: 'uvx', args: ['fast-agent-acp==0.10.1', '-x'], env: {} });
         assert.strictEqual(launchOf({ distribution: { binary: {} } }), null, 'a binary is not run');
+        // 11-29: an agent the person installed runs from PATH; one that is not installed does not start; a strange
+        // command name is never looked up.
+        const goose = { distribution: { installed: { cmd: 'goose', args: ['acp'] } } };
+        assert.deepStrictEqual(launchOf(goose, { which: (b) => (b === 'goose' ? '/usr/local/bin/goose' : null) }), { cmd: '/usr/local/bin/goose', args: ['acp'], env: {} });
+        assert.strictEqual(launchOf(goose, { which: () => null }), null, 'not installed: not offered');
+        assert.strictEqual(launchOf(goose), null, 'no PATH lookup given: not started');
+        assert.strictEqual(launchOf({ distribution: { installed: { cmd: '../evil', args: [] } } }, { which: () => '/x' }), null);
         const agents = require('../harness/acp-agents.json').agents;
         assert.ok(agents.length >= 8);
         for (const a of agents) {
             assert.ok(/^[a-z0-9][a-z0-9-]{0,39}$/.test(a.id), a.id);
+            if (a.distribution.installed) {
+                assert.ok(/^[A-Za-z0-9._-]{1,64}$/.test(a.distribution.installed.cmd) && a.version, `${a.id}: a command name and the version it was read at`);
+                assert.ok(!a.distribution.npx && !a.distribution.uvx && !JSON.stringify(a).includes('archive'), `${a.id} is never downloaded`);
+                continue;
+            }
             const l = launchOf(a);
             assert.ok(l, `${a.id} has an npx or uvx launch`);
             assert.ok(/@\d+\.\d+\.\d+|==\d+\.\d+\.\d+/.test(l.args.join(' ')), `${a.id} is pinned to an exact version`);
         }
+        assert.ok(agents.some((a) => a.id === 'goose' && a.distribution.installed.cmd === 'goose'), 'Goose, from the person\'s own install');
     });
 
     fs.rmSync(dir, { recursive: true, force: true });
