@@ -11,9 +11,30 @@
  * Any harness takes it (Claude Code, Codex, Command Code …), on the person's machine, at the moment a plan is about to
  * reset with time left; it comes back after each run, so it keeps watching.
  *
+ * Measuring (11-29): the accessibility, security and speed loops measure with openvibe-checks (openvibe-sdk/checks,
+ * SDK 0.193.0): one report shape for axe, gitleaks, osv-scanner, semgrep, the live headers and Lighthouse, run before
+ * and after the fixes, and `openvibe-checks compare … --markdown` is the proof in the pull request. It runs with npx
+ * from the tagged SDK, so the person's repository needs nothing installed for it.
+ *
  *   LOOPS                  the templates: { id, name, what, prompt({ repo, site }) }
  *   taskFor(id, { repo, site }) → the spare task body ({ title, prompt, repo, priority, repeat: true })
  */
+/** The tagged SDK that carries openvibe-checks, run with npx in the person's repository (nothing to install). */
+const CHECKS_PACKAGE = 'https://codeload.github.com/OpenVibers/OpenVibe.SDK/tar.gz/refs/tags/v0.193.0';
+const checks = (args) => `npx -y --package=${CHECKS_PACKAGE} openvibe-checks ${args}`;
+/** The loops openvibe-checks measures, and the words for its run. */
+const MEASURED = { accessibility: 'accessibility', security: 'security', latency: 'latency' };
+const measureFor = (id, site) => {
+    const what = MEASURED[id];
+    if (!what) return null;
+    const where = site ? ` --site ${site}` : id === 'security' ? '' : ' --site <the local address it serves>';
+    const extra = id === 'accessibility' ? ' --widths 390,1280' : id === 'latency' ? ' --widths 390,1280' : '';
+    return [
+        `Measure first with openvibe-checks: \`${checks(`run ${what} --dir .${where}${extra} --out .openvibe/checks-before.json`)}\`. It reports every finding in one shape and says how to install any tool it is missing (install it and run again).`,
+        `After the fixes, run the same command with \`--out .openvibe/checks-after.json\`, then \`${checks('compare .openvibe/checks-before.json .openvibe/checks-after.json --markdown')}\` and put its output in the pull request: it lists what was fixed, what is new and what is still open. Never commit the .openvibe folder.`,
+    ];
+};
+
 const COMMON = [
     'Work in this repository on a new branch. Change only what a finding needs: the smallest correct fix, in the project\'s own style.',
     'Prove every fix: run the same check again and show its output before and after.',
@@ -68,11 +89,18 @@ const LOOPS = [
     },
 ];
 for (const l of LOOPS) {
-    l.prompt = ({ repo, site = null }) => [
-        `${l.name} loop for ${repo}${site ? ` (live at ${site})` : ''}: ${l.what}.`,
-        ...l.steps(site).map((s, i) => `${i + 1}. ${s}`),
-        ...COMMON,
-    ].join('\n');
+    l.measured = Boolean(MEASURED[l.id]);
+    l.prompt = ({ repo, site = null }) => {
+        const measure = measureFor(l.id, site);
+        // The template's own measuring words become a closer look by hand once openvibe-checks has measured.
+        const own = l.steps(site).map((s) => (measure ? s.replace(/^Measure: /, 'Then look closer by hand: ') : s));
+        const steps = [...(measure ? [measure[0]] : []), ...own, ...(measure ? [measure[1]] : [])];
+        return [
+            `${l.name} loop for ${repo}${site ? ` (live at ${site})` : ''}: ${l.what}.`,
+            ...steps.map((s, i) => `${i + 1}. ${s}`),
+            ...COMMON,
+        ].join('\n');
+    };
 }
 
 const SITE = /^https:\/\/[^\s/]+(\/[^\s]*)?$/;
@@ -86,4 +114,4 @@ function taskFor(id, { repo, site = null } = {}) {
     return { body: { title: `${l.name} loop`, prompt: l.prompt({ repo: String(repo || '').trim(), site: s }), repo, priority: 4, repeat: true } };
 }
 
-module.exports = { LOOPS, taskFor };
+module.exports = { LOOPS, taskFor, CHECKS_PACKAGE };
