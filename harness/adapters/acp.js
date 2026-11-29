@@ -305,10 +305,18 @@ function acpAgent(spec) {
 }
 
 /** The registry's launch line for an agent: npx and uvx packages at their exact versions; binaries are not run. */
-function launchOf(entry) {
+/**
+ * How to start an ACP agent: npx or uvx at its pinned version, or (11-29) an agent the person installed themselves,
+ * found on PATH by `which` (a binary is never downloaded here). null when it cannot start on this machine.
+ */
+function launchOf(entry, { which = null } = {}) {
     const d = (entry && entry.distribution) || {};
     if (d.npx && d.npx.package) return { cmd: 'npx', args: ['-y', String(d.npx.package), ...(d.npx.args || []).map(String)], env: d.npx.env || {} };
     if (d.uvx && d.uvx.package) return { cmd: 'uvx', args: [String(d.uvx.package), ...(d.uvx.args || []).map(String)], env: d.uvx.env || {} };
+    if (d.installed && /^[A-Za-z0-9._-]{1,64}$/.test(String(d.installed.cmd || '')) && typeof which === 'function') {
+        const found = which(String(d.installed.cmd));
+        if (found) return { cmd: found, args: (d.installed.args || []).map(String), env: {} };
+    }
     return null;
 }
 

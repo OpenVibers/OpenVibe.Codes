@@ -156,15 +156,15 @@ function adaptersFor(env) {
         // The Agent Client Protocol's agents (harness/acp-agents.json, pinned from the public ACP registry): Gemini CLI,
         // Qwen Code, Kimi Code, Grok, Copilot, Cline, Kilo, deepagents, Claude and Codex through their ACP bridges, …,
         // all through one client (harness/adapters/acp.js), each with the person's own sign-in on the machine.
-        ...acpAdapters(),
+        ...acpAdapters(env),
     };
 }
 
-/** One ACP adapter per pinned agent, launched with npx or uvx at its exact version. */
-function acpAdapters() {
+/** One ACP adapter per pinned agent: npx or uvx at its exact version, or one the person installed (on PATH). */
+function acpAdapters(env = process.env) {
     const out = {};
     for (const a of require('./acp-agents.json').agents) {
-        const launch = acp.launchOf(a);
+        const launch = acp.launchOf(a, { which: (bin) => onPath(bin, env) });
         if (launch) out[a.id] = acp.acpAgent({ id: a.id, name: a.name, cmd: launch.cmd, args: launch.args, env: launch.env });
     }
     return out;

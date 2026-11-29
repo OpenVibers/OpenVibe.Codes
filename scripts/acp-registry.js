@@ -2,8 +2,10 @@
 'use strict';
 /**
  * Refreshes harness/acp-agents.json from the public ACP registry: the coding agents Codes offers through its ACP
- * adapter (harness/adapters/acp.js), each pinned to the exact version the registry names, launched with npx or uvx
- * only (a binary is not downloaded and run). A reviewed list: an agent is added here by hand, never by the registry.
+ * adapter (harness/adapters/acp.js), each pinned to the exact version the registry names, launched with npx or uvx.
+ * An agent the registry ships only as a binary (Goose, Cursor, Amp, Kiro, Junie, Mistral Vibe, Devin) is never
+ * downloaded: it is listed as `installed` (its own command and ACP arguments) and runs only where the person already
+ * installed it, on PATH (11-29). A reviewed list: an agent is added here by hand, never by the registry.
  *
  *   node scripts/acp-registry.js [registry.json]     (default: fetch https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json)
  */
@@ -29,6 +31,14 @@ const WANTED = {
     'glm-acp-agent': 'glm-acp',
     'pi-acp': 'pi',
     'factory-droid': 'droid',
+    // 11-29: well-known agents the registry ships as binaries (installed by the person; never downloaded by Codes).
+    goose: 'goose',
+    cursor: 'cursor-agent',
+    'amp-acp': 'amp',
+    kiro: 'kiro',
+    junie: 'junie',
+    'mistral-vibe': 'mistral-vibe',
+    devin: 'devin',
 };
 
 (async () => {
@@ -40,9 +50,12 @@ const WANTED = {
         const a = all.find((x) => x.id === rid);
         if (!a) { console.error(`not in the registry now: ${rid}`); continue; }
         const d = a.distribution || {};
+        // A binary's command, as it is named once installed: the archive's own path without its folders.
+        const bin = d.binary ? (d.binary['linux-x86_64'] || Object.values(d.binary)[0] || null) : null;
+        const installed = bin && bin.cmd ? { installed: { cmd: path.basename(String(bin.cmd)), args: (bin.args || []).map(String) } } : null;
         const launch = d.npx ? { npx: { package: d.npx.package, args: d.npx.args || [], ...(d.npx.env ? { env: d.npx.env } : {}) } }
-            : d.uvx ? { uvx: { package: d.uvx.package, args: d.uvx.args || [], ...(d.uvx.env ? { env: d.uvx.env } : {}) } } : null;
-        if (!launch) { console.error(`${rid} ships only a binary: left out`); continue; }
+            : d.uvx ? { uvx: { package: d.uvx.package, args: d.uvx.args || [], ...(d.uvx.env ? { env: d.uvx.env } : {}) } } : installed;
+        if (!launch) { console.error(`${rid} has no launch Codes can use: left out`); continue; }
         agents.push({ id, registry_id: rid, name: a.name, version: a.version, description: String(a.description || '').slice(0, 200),
             repository: a.repository || null, license: a.license || null, distribution: launch });
     }
