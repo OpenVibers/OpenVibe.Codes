@@ -1,7 +1,10 @@
 'use strict';
 (() => {
     document.querySelectorAll('.c4-tabs').forEach((tabs) => {
+        // Only a task's own tabs switch panels in the page; other tab rows (Memory's) are links. Without this the Memory
+        // page threw here (root null) and the rest of this file never ran (12-09, UI note #275).
         const root = tabs.closest('.c4-task-detail');
+        if (!root) return;
         const links = Array.from(tabs.querySelectorAll('[data-c4-tab]'));
         const panels = Array.from(root.querySelectorAll('.c4-panel'));
         const activate = (id) => {
