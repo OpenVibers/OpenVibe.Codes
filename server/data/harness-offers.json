@@ -702,7 +702,7 @@
   },
   {
     "id": "codex-acp",
-    "name": "Codex",
+    "name": "Codex Agent",
     "provider": "openai",
     "capabilities": {
       "host_access": true,

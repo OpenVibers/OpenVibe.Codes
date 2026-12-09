@@ -20,7 +20,7 @@
     {
       "id": "codex-acp",
       "registry_id": "codex-acp",
-      "name": "Codex",
+      "name": "Codex Agent",
       "version": "2.12.1",
       "description": "ACP adapter for OpenAI's coding assistant",
       "repository": "https://github.com/agentclientprotocol/codex-acp",

@@ -83,6 +83,18 @@ function priced(row, freshUsd) {
         assert.ok(contracts.validate('platform.resource-offer@1', JSON.parse(JSON.stringify(offer))).valid);
     });
 
+    await check('one name per agent, so a list never shows the same name twice (12-08 walk: "Codex" twice on /run)', async () => {
+        const harnesses = createHarnesses({ catalogPath });
+        const seen = new Map();
+        for (const h of harnesses.list()) {
+            assert.ok(!seen.has(h.name), `${h.id} and ${seen.get(h.name)} are both called "${h.name}"`);
+            seen.set(h.name, h.id);
+        }
+        assert.strictEqual(seen.get('Codex Agent'), 'codex-acp', "Codex's ACP bridge is Codex Agent, like Claude Agent");
+        const acp = require('../harness/acp-agents.json').agents;
+        assert.strictEqual(new Set(acp.map((a) => a.name)).size, acp.length, 'the ACP list too');
+    });
+
     await check('requirementsFor maps each task and merges extras', async () => {
         assert.deepStrictEqual(requirementsFor('long').capabilities, TASKS.long);
         assert.deepStrictEqual(requirementsFor('review').capabilities, ['task:review']);

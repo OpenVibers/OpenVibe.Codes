@@ -41,6 +41,10 @@ const WANTED = {
     devin: 'devin',
 };
 
+// Names people see, where the registry's own would repeat one Codes already lists (12-08 walk: "Codex" twice on /run,
+// the CLI harness and its ACP bridge). Claude's bridge is already "Claude Agent" in the registry.
+const NAMES = { 'codex-acp': 'Codex Agent' };
+
 (async () => {
     const src = process.argv[2];
     const registry = src ? JSON.parse(fs.readFileSync(src, 'utf8')) : await (await fetch(REGISTRY)).json();
@@ -56,7 +60,7 @@ const WANTED = {
         const launch = d.npx ? { npx: { package: d.npx.package, args: d.npx.args || [], ...(d.npx.env ? { env: d.npx.env } : {}) } }
             : d.uvx ? { uvx: { package: d.uvx.package, args: d.uvx.args || [], ...(d.uvx.env ? { env: d.uvx.env } : {}) } } : installed;
         if (!launch) { console.error(`${rid} has no launch Codes can use: left out`); continue; }
-        agents.push({ id, registry_id: rid, name: a.name, version: a.version, description: String(a.description || '').slice(0, 200),
+        agents.push({ id, registry_id: rid, name: NAMES[rid] || a.name, version: a.version, description: String(a.description || '').slice(0, 200),
             repository: a.repository || null, license: a.license || null, distribution: launch });
     }
     const out = { source: REGISTRY, read_at: new Date().toISOString().slice(0, 10), agents };
