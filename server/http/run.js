@@ -166,7 +166,7 @@ ${hasTasks ? html`<label class="run-check"><input type="checkbox" name="apply_al
         // Each agent says whether it is ready on your machine (12-08 walk: "does not indicate which agent is signed in"),
         // from the fleet like Settings' picker: the badge in the words, and data-* for Shared's select.
         const agentLabel = (a) => { const i = aware.get(a.id); return i && i.badge ? `${a.name} · ${i.badge}` : a.name; };
-        return html`<form class="run-card run-form" method="post" action="/run">
+        return html`<form class="run-card run-form" id="run-form" method="post" action="/run">
 ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>` : ''}
 <label class="run-field"><span>Repository</span><input name="repo" type="url" required placeholder="https://github.com/you/project" value="${values.repo || ''}" autocomplete="off" spellcheck="false"></label>
 <label class="run-field"><span>Branch <small>(optional: the default branch)</small></span><input name="ref" value="${values.ref || ''}" autocomplete="off" spellcheck="false" placeholder="main"></label>
@@ -183,8 +183,17 @@ ${modelPicker(catalog, values.model || '')}
 </form>`;
     }
 
-    function tasksHtml(rows) {
-        if (!rows.length) return html`${raw(kit.empty({ icon: 'task', title: 'No tasks yet', text: 'Start one above and it appears here with its progress.', action: { href: '#run-form', label: 'Start a task', icon: 'plus' } }))}`;
+    // An empty list says the order (UI note #242, 12-08: a new account was told "Start one above" and Start a task went to
+    // a form that only made a project): a project, a computer of yours with OpenVibe Link, then the task; the action is
+    // the step that comes next.
+    function tasksHtml(rows, { hasProject = true } = {}) {
+        if (!rows.length) {
+            const text = hasProject
+                ? `A task runs on a computer of yours with OpenVibe Link (add one at ${MACHINES_URL.replace(/^https:\/\//, '')}). Start one above and it appears here with its progress.`
+                : `Three steps: a project (above), a computer of yours with OpenVibe Link (${MACHINES_URL.replace(/^https:\/\//, '')}), then the task.`;
+            const action = hasProject ? { href: '#run-form', label: 'Start a task', icon: 'plus' } : { href: '#run-project', label: 'Make the project', icon: 'plus' };
+            return html`${raw(kit.empty({ icon: 'task', title: 'No tasks yet', text, action }))}`;
+        }
         return html`<ul class="run-tasks">${rows.map((t) => html`<li><a href="/run/tasks/${t.id}"><span class="run-pill run-pill-${t.state}">${STATE_LABEL[t.state] || t.state}</span> <b>${repoName(t.repo)}</b> <span class="muted">${t.prompt.split('\n')[0].slice(0, 90)}</span></a></li>`)}</ul>`;
     }
 
@@ -202,7 +211,7 @@ ${modelPicker(catalog, values.model || '')}
         const aware = fleet ? agentReadiness(await fleet.agents(req.viewer.subject, harnesses).catch(() => [])) : new Map();
         const body = html`<h1>Run locally</h1>
 <p class="lead">The task runs on a machine you added on <a href="${MACHINES_URL}">openvibe.my</a>, in its job sandbox, with the agents and keys installed there. Nobody else's machine ever gets it.</p>
-${projects.length ? formHtml({ projects, values, error, aware, catalog: await aiModels() }) : html`<form class="run-card" method="post" action="/run/project">
+${projects.length ? formHtml({ projects, values, error, aware, catalog: await aiModels() }) : html`<form class="run-card" id="run-project" method="post" action="/run/project">
 ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>` : ''}
 <h2>One thing first: a project</h2><p class="muted">Runs belong to a project on OpenVibe (that is where their usage is counted). You have none you can run jobs in yet.</p>
 <input type="hidden" name="prompt" value="${values && values.prompt || ''}">
@@ -210,7 +219,7 @@ ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>`
 <label class="run-field"><span>Project name</span><input name="name" value="My code" maxlength="80" required></label>
 <button class="run-btn run-btn-primary" type="submit">Create the project</button></form>`}
 <h2>Your tasks</h2>
-${tasksHtml(recent)}
+${tasksHtml(recent, { hasProject: projects.length > 0 })}
 ${defaults}`;
         // The task (or, first, its project) leads; who can open new tasks is a setting below the list (12-09, UI note #272:
         // a new account met the privacy card first and the project it needed near the bottom on a phone).
@@ -486,16 +495,21 @@ ${match}
      * A task is its owner's. Someone it was shared with reads the same page without Cancel; anybody else gets the
      * gate for Specific people, or "not found" when it is Only me (the task is never named to them).
      */
+    // A task that does not exist and one that is not yours to open answer the same page (UI note #243, 12-08: a signed-out
+    // visitor had no way in to a task shared with them); it never says which it is.
+    const noTask = (req, res) => page(req, res, { title: 'Not found', index: false, body: signedIn(req)
+        ? html`<h1>No task here for you</h1><p>It does not exist, or it is not shared with you. <a href="/run">Your tasks</a></p>`
+        : html`<h1>No task here for you</h1><p>If someone shared this task with you, sign in to open it.</p><p><a class="run-btn run-btn-primary" href="/auth/login?next=${encodeURIComponent(req.originalUrl)}">Sign in</a> <a class="run-btn" href="/run">Run locally</a></p>` }, 404);
     r.get('/run/tasks/:id', async (req, res) => {
         const base = await anyTask(req.params.id);
-        if (!base) return page(req, res, { title: 'Not found', body: html`<h1>Not found</h1><p>No such task. <a href="/run">Your tasks</a></p>` }, 404);
+        if (!base) return noTask(req, res);
         const mine = signedIn(req) && base.subject === req.viewer.subject;
         if (!mine) {
             const allowed = await mayView(req, base.id);
             if (!allowed) {
                 const audience = sharing ? await sharing.audienceOf(base.id).catch(() => null) : null;
                 if (audience === 'people') return gatePage(req, res, base.id);
-                return page(req, res, { title: 'Not found', index: false, body: html`<h1>Not found</h1><p>No such task. <a href="/run">Run locally</a></p>` }, 404);
+                return noTask(req, res);
             }
         }
         let row = base;

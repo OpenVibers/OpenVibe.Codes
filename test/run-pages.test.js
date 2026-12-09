@@ -44,6 +44,9 @@ const { boot, check, done } = require('./helpers/boot');
     await check('with no project to run in, the person creates one first', async () => {
         const first = await t.get('/run', { as: ada });
         assert.ok(first.text.includes('One thing first: a project') && first.text.includes('type="hidden" name="repo"'));
+        // UI note #242 (12-08): the empty list says the order and its action is the next step (the project here).
+        assert.ok(first.text.includes('Three steps: a project (above), a computer of yours with OpenVibe Link'), first.text.slice(0, 200));
+        assert.ok(first.text.includes('id="run-project"') && first.text.includes('href="#run-project"'), 'Make the project goes to the project form');
         // The project leads; who can open new tasks follows the list, with no "apply to existing" while there are none
         // (12-09, UI note #272).
         const projectAt = first.text.indexOf('One thing first: a project');
@@ -101,7 +104,16 @@ const { boot, check, done } = require('./helpers/boot');
     });
 
     await check('its page is its owner’s: live lines through Codes while it runs, the result after', async () => {
-        assert.strictEqual((await t.get(`/run/tasks/${taskId}`, { as: bo })).status, 404, 'another person');
+        const theirs = await t.get(`/run/tasks/${taskId}`, { as: bo });
+        assert.strictEqual(theirs.status, 404, 'another person');
+        // UI note #243 (12-08): a task that is not yours and one that does not exist read the same, and a visitor can sign in.
+        const missing = await t.get('/run/tasks/tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2ZZ', { as: bo });
+        assert.ok(theirs.text.includes('No task here for you') && missing.text.includes('No task here for you'), 'the same words either way');
+        const guest = await t.get(`/run/tasks/${taskId}`);
+        assert.strictEqual(guest.status, 404);
+        assert.ok(guest.text.includes(`href="/auth/login?next=${encodeURIComponent(`/run/tasks/${taskId}`)}"`), 'a visitor is offered Sign in back to this task');
+        const guestMissing = await t.get('/run/tasks/tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2ZZ');
+        assert.ok(guestMissing.text.includes('If someone shared this task with you, sign in to open it.'), 'never says which it is');
         const live = await t.get(`/run/tasks/${taskId}`, { as: ada });
         assert.ok(live.text.includes(`data-events="/run/tasks/${taskId}/events"`) && live.text.includes('Waiting for your machine'));
         const events = await t.get(`/run/tasks/${taskId}/events`, { as: ada });
