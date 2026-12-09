@@ -22,6 +22,7 @@ const kit = require('openvibe-shared/kit');
 const { html, raw, esc } = require('../render/html');
 
 const { parseArgs } = require('../../harness/job');
+const models = require('../data/models');
 const { createRunTasks, TERMINAL, STATE_LABEL } = require('../domain/run-tasks');
 const { createSessionLines } = require('../domain/session-lines');
 
@@ -58,7 +59,7 @@ function guestRunPage() {
             };
 }
 
-function createRunRoutes({ config, store, sso, harnesses, run, fetchImpl = globalThis.fetch, log = console, tasks = null, sessions = null, keys = null, sharing = null, races = null, fleet = null }) {
+function createRunRoutes({ config, store, sso, harnesses, run, fetchImpl = globalThis.fetch, log = console, tasks = null, sessions = null, keys = null, sharing = null, races = null, fleet = null, aiCatalog = null }) {
     const r = asyncRouter();
     const db = store.db;
     const form = express.urlencoded({ extended: false, limit: '32kb' });
@@ -130,7 +131,33 @@ ${hasTasks ? html`<label class="run-check"><input type="checkbox" name="apply_al
 </form>`;
     }
 
-    function formHtml({ projects, values = {}, error = null, aware = new Map() }) {
+    // OpenVibe.AI's models and their prices, like the composer's picker (server/http/chat.js): 1.5 s at most, none when
+    // AI is slow or the catalog is off.
+    const aiModels = async () => {
+        if (!aiCatalog) return [];
+        let timer;
+        const late = new Promise((resolve) => { timer = setTimeout(resolve, 1500, []); if (timer.unref) timer.unref(); });
+        try { return await Promise.race([aiCatalog.choices().catch(() => []), late]); } finally { clearTimeout(timer); }
+    };
+    const aiCatalogOn = () => !!(config.aiCatalog && config.aiCatalog.enabled);
+
+    /**
+     * The model (plan 3.6, 12-09): every agent's models in a group of its own, and OpenVibe.AI's with their price and
+     * availability (data-desc/-state/-badge, which Shared's select draws); the price of the chosen one is said under it
+     * before Start. Nothing chosen keeps today's run: the agent's own default.
+     */
+    function modelPicker(catalog, chosen) {
+        const all = models.choices(harnesses, catalog).slice(1).filter((c) => c.model);
+        const groups = new Map();
+        for (const c of all) { if (!groups.has(c.group)) groups.set(c.group, []); groups.get(c.group).push(c); }
+        const opt = (c) => html`<option value="${c.value}"${chosen === c.value ? raw(' selected') : ''}${raw(optionAttrs({ desc: c.detail || c.note || null, state: c.state || null, badge: c.badge || null }))}>${c.label}</option>`;
+        const picked = all.find((c) => c.value === chosen);
+        const price = picked && (picked.detail || picked.note);
+        return html`<label class="run-field"><span>Model</span><select name="model" data-run-model>${html`<option value=""${chosen ? '' : raw(' selected')}>The agent's own default</option>`}${[...groups].map(([g, list]) => html`<optgroup label="${g}">${list.map(opt)}</optgroup>`)}</select></label>
+<p class="muted run-price" data-run-price aria-live="polite">${price ? `Price: ${price}` : 'OpenVibe.AI models say their price here; the other agents run on your machine with its own sign-in and keys.'}</p>`;
+    }
+
+    function formHtml({ projects, values = {}, error = null, aware = new Map(), catalog = [] }) {
         const agents = harnesses.list();
         const opt = (v, label, sel, attrs = '') => html`<option value="${v}"${sel ? raw(' selected') : ''}${raw(attrs)}>${label}</option>`;
         // Each agent says whether it is ready on your machine (12-08 walk: "does not indicate which agent is signed in"),
@@ -146,6 +173,7 @@ ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>`
 <label class="run-field"><span>It may</span><select name="permission">${opt('edit', 'Edit files', values.permission !== 'full')}${opt('full', 'Run anything (tests, installs)', values.permission === 'full')}</select></label>
 <label class="run-field"><span>Project</span><select name="project">${projects.map((p) => opt(p.id, p.name, values.project === p.id))}</select></label>
 </div>
+${modelPicker(catalog, values.model || '')}
 <label class="run-check"><input type="checkbox" name="push" value="1"${values.push ? raw(' checked') : ''}> Push the change to a new branch <small>(GitHub; needs GITHUB_TOKEN on your machine; never the branch it started from)</small></label>
 <label class="run-check"><input type="checkbox" name="pull_request" value="1"${values.pull_request ? raw(' checked') : ''}> and open a pull request</label>
 <button class="run-btn run-btn-primary" type="submit">Start on my machine</button>
@@ -171,7 +199,7 @@ ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>`
         const aware = fleet ? agentReadiness(await fleet.agents(req.viewer.subject, harnesses).catch(() => [])) : new Map();
         const body = html`<h1>Run locally</h1>
 <p class="lead">The task runs on a machine you added on <a href="${MACHINES_URL}">openvibe.my</a>, in its job sandbox, with the agents and keys installed there. Nobody else's machine ever gets it.</p>
-${projects.length ? formHtml({ projects, values, error, aware }) : html`<form class="run-card" method="post" action="/run/project">
+${projects.length ? formHtml({ projects, values, error, aware, catalog: await aiModels() }) : html`<form class="run-card" method="post" action="/run/project">
 ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>` : ''}
 <h2>One thing first: a project</h2><p class="muted">Runs belong to a project on OpenVibe (that is where their usage is counted). You have none you can run jobs in yet.</p>
 <input type="hidden" name="prompt" value="${values && values.prompt || ''}">
@@ -232,12 +260,26 @@ ${defaults}`;
             repo: String(b.repo || '').trim(), ref: String(b.ref || '').trim(), prompt: String(b.prompt || ''),
             agent: String(b.agent || '').trim(), permission: b.permission === 'full' ? 'full' : 'edit', project: String(b.project || ''),
             push: b.push === '1', pull_request: b.push === '1' && b.pull_request === '1',
+            model: String(b.model || '').trim(),
         };
         let args;
         try {
             if (values.agent && !harnesses.list().some((a) => a.id === values.agent)) throw new Error('choose an agent from the list');
+            // A model is "<agent>|<model id>" from the picker: with Any it chooses the agent too; with another agent it is refused.
+            let model = null;
+            if (values.model) {
+                const who = models.parse(values.model, harnesses, { aiCatalog: aiCatalogOn() });
+                if (!who || !who.agent || !who.model) throw new Error('choose a model from the list');
+                if (values.agent && values.agent !== who.agent) {
+                    const name = (harnesses.list().find((a) => a.id === who.agent) || {}).name || who.agent;
+                    throw new Error(`that model is one of ${name}'s: choose ${name} as the agent, or Any`);
+                }
+                values.agent = who.agent;
+                model = who.model;
+            }
             args = parseArgs(JSON.stringify({
                 repo: values.repo, ref: values.ref || null, prompt: values.prompt, agent: values.agent || null, permission: values.permission,
+                ...(model ? { model } : {}),
                 ...(values.push ? { push: { pull_request: values.pull_request } } : {}),
             }));
         } catch (e) {

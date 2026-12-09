@@ -5,6 +5,10 @@
 .run-field input, .run-field textarea, .run-field select { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border-light, #2c3d5c); background: var(--bg-primary, #0a0f1c); color: inherit; min-width: 0; }
 .run-field textarea { resize: vertical; }
 .run-field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+/* A long model name never widens the card on a phone (plan 3.6): the fields shrink, the select ellipsizes its choice. */
+.run-card > *, .run-field-row > * { min-width: 0; }
+.run-field select { width: 100%; text-overflow: ellipsis; }
+.run-price { margin: -6px 0 0; font-size: .9em; font-weight: 400; overflow-wrap: anywhere; }
 .run-check { display: flex; gap: 8px; align-items: baseline; }
 .run-btn { display: inline-block; font: inherit; font-weight: 700; padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border-light, #2c3d5c); background: transparent; color: inherit; cursor: pointer; text-decoration: none; }
 .run-btn-primary { background: var(--accent-strong, #2563eb); color: var(--on-accent-strong, #fff); border-color: transparent; justify-self: start; }
