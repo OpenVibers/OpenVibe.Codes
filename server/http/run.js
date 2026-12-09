@@ -13,6 +13,7 @@
  * Every task is its owner's alone (another person's is 404). Forms post only from this site. The job runs where Run
  * places it: on a machine the person paired at openvibe.my (openvibe.my/#machines), never anyone else's (contracts 0.161.0).
  */
+const { readiness: agentReadiness, optionAttrs } = require('../domain/readiness');
 const express = require('express');
 const { serviceAuth, capabilities, http } = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
@@ -57,7 +58,7 @@ function guestRunPage() {
             };
 }
 
-function createRunRoutes({ config, store, sso, harnesses, run, fetchImpl = globalThis.fetch, log = console, tasks = null, sessions = null, keys = null, sharing = null, races = null }) {
+function createRunRoutes({ config, store, sso, harnesses, run, fetchImpl = globalThis.fetch, log = console, tasks = null, sessions = null, keys = null, sharing = null, races = null, fleet = null }) {
     const r = asyncRouter();
     const db = store.db;
     const form = express.urlencoded({ extended: false, limit: '32kb' });
@@ -129,16 +130,19 @@ function createRunRoutes({ config, store, sso, harnesses, run, fetchImpl = globa
 </form>`;
     }
 
-    function formHtml({ projects, values = {}, error = null }) {
+    function formHtml({ projects, values = {}, error = null, aware = new Map() }) {
         const agents = harnesses.list();
-        const opt = (v, label, sel) => html`<option value="${v}"${sel ? raw(' selected') : ''}>${label}</option>`;
+        const opt = (v, label, sel, attrs = '') => html`<option value="${v}"${sel ? raw(' selected') : ''}${raw(attrs)}>${label}</option>`;
+        // Each agent says whether it is ready on your machine (12-08 walk: "does not indicate which agent is signed in"),
+        // from the fleet like Settings' picker: the badge in the words, and data-* for Shared's select.
+        const agentLabel = (a) => { const i = aware.get(a.id); return i && i.badge ? `${a.name} · ${i.badge}` : a.name; };
         return html`<form class="run-card run-form" method="post" action="/run">
 ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>` : ''}
 <label class="run-field"><span>Repository</span><input name="repo" type="url" required placeholder="https://github.com/you/project" value="${values.repo || ''}" autocomplete="off" spellcheck="false"></label>
 <label class="run-field"><span>Branch <small>(optional: the default branch)</small></span><input name="ref" value="${values.ref || ''}" autocomplete="off" spellcheck="false" placeholder="main"></label>
 <label class="run-field"><span>What should the agent do?</span><textarea name="prompt" rows="5" required maxlength="16000" placeholder="Add a test for the date parser and fix what it finds">${values.prompt || ''}</textarea></label>
 <div class="run-field-row">
-<label class="run-field"><span>Agent</span><select name="agent">${opt('', 'Any: the best fit, with hand-offs', !values.agent)}${agents.map((a) => opt(a.id, a.name, values.agent === a.id))}</select></label>
+<label class="run-field"><span>Agent</span><select name="agent">${opt('', 'Any: the best fit, with hand-offs', !values.agent)}${agents.map((a) => opt(a.id, agentLabel(a), values.agent === a.id, optionAttrs(aware.get(a.id))))}</select></label>
 <label class="run-field"><span>It may</span><select name="permission">${opt('edit', 'Edit files', values.permission !== 'full')}${opt('full', 'Run anything (tests, installs)', values.permission === 'full')}</select></label>
 <label class="run-field"><span>Project</span><select name="project">${projects.map((p) => opt(p.id, p.name, values.project === p.id))}</select></label>
 </div>
@@ -162,10 +166,13 @@ ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>`
             db.many('SELECT id, repo, prompt, state, created_at FROM run_tasks WHERE subject = $1 ORDER BY created_at DESC LIMIT 20', [req.viewer.subject]),
         ]);
         const defaults = sharing ? await defaultsHtml(req.viewer.subject) : '';
+        // The fleet's latest reading first (Bot, through the person's own sign-in; the kept one when Bot is away).
+        if (fleet) { try { await sso.asViewer(req, res, (token) => fleet.refresh(req.viewer.subject, token)); } catch { /* the kept reading answers */ } }
+        const aware = fleet ? agentReadiness(await fleet.agents(req.viewer.subject, harnesses).catch(() => [])) : new Map();
         const body = html`<h1>Run locally</h1>
 <p class="lead">The task runs on a machine you added on <a href="${MACHINES_URL}">openvibe.my</a>, in its job sandbox, with the agents and keys installed there. Nobody else's machine ever gets it.</p>
 ${defaults}
-${projects.length ? formHtml({ projects, values, error }) : html`<form class="run-card" method="post" action="/run/project">
+${projects.length ? formHtml({ projects, values, error, aware }) : html`<form class="run-card" method="post" action="/run/project">
 ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>` : ''}
 <h2>One thing first: a project</h2><p class="muted">Runs belong to a project on OpenVibe (that is where their usage is counted). You have none you can run jobs in yet.</p>
 <input type="hidden" name="prompt" value="${values && values.prompt || ''}">

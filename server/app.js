@@ -411,7 +411,7 @@ async function createApp(opts = {}) {
     c4Routes = require('./http/c4').createC4Routes(ctx);
     app.use(c4Routes);
     app.use(pageRoutes);
-    app.use(createRunRoutes({ config, store, sso, harnesses, run, tasks, sessions, keys, sharing, races: ctx.races, fetchImpl: fetchImpl || globalThis.fetch, log }));
+    app.use(createRunRoutes({ config, store, sso, harnesses, run, tasks, sessions, keys, sharing, races: ctx.races, fleet, fetchImpl: fetchImpl || globalThis.fetch, log }));
     app.use((req, res) => send(res, 404, { viewer: req.viewer, config, path: req.originalUrl, title: 'Not found', body: html`<h1>Not found</h1><p>No page here. Try <a href="/harnesses">the agents</a>, <a href="/improve">Improve OpenVibe</a>, or the developer platform at <a href="https://openvibe.services">openvibe.services</a>.</p>` }));
 
     // eslint-disable-next-line no-unused-vars
