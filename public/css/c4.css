@@ -358,7 +358,7 @@
 .kn-add.c4-more > summary,.kn-actions .c4-more > summary{display:flex}
 .kn-actions .c4-more[open]{flex:1 1 100%;order:2}
 .kn-actions form{order:0}
-@media(max-width:640px){.c4-tabs a{padding-left:8px;padding-right:8px}}
+@media(max-width:640px){.c4-tabs a{padding-left:8px;padding-right:8px}.c4-tabs{flex-wrap:wrap;overflow:visible}}/* every tab in view on a phone (UI note #275) */
 /* Delete is quiet until asked: a text-coloured fold at the end of the row, with the real button inside it, so five
    rows do not show five filled red buttons and one tap never deletes. */
 .kn-actions .kn-delete{margin-left:auto}
