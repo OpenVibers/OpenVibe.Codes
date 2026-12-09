@@ -9,6 +9,18 @@
  */
 (function () {
     'use strict';
+    // The start form's price line (plan 3.6): the chosen model's own words (its price per million output tokens, or
+    // that it is free), before Start.
+    var picker = document.querySelector('[data-run-model]');
+    var priceLine = document.querySelector('[data-run-price]');
+    if (picker && priceLine) {
+        var idle = priceLine.textContent;
+        picker.addEventListener('change', function () {
+            var o = picker.options[picker.selectedIndex];
+            var desc = o && o.value ? o.getAttribute('data-desc') : '';
+            priceLine.textContent = desc ? 'Price: ' + desc : idle;
+        });
+    }
     var LABEL = {
         queued: 'Waiting for your machine', placed: 'Sent to your machine', running: 'Running', succeeded: 'Finished',
         failed: 'Failed', cancelled: 'Cancelled', expired: 'Expired (no machine took it in time)',
