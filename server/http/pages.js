@@ -181,6 +181,7 @@ for await (const event of harness.run({ prompt: 'fix the failing test', cwd: '.'
 {"type":"result","subtype":"success","is_error":false,"result":"…","total_cost_usd":0.04,"usage":{…}}`;
         return {
             agent: true, index: true, cache: PUBLIC_CACHE,
+            scripts: ['js/copy.js'],
             title: 'Get started with the coding-agent harness',
             description: 'Install openvibe-codes and run coding tasks on Claude Code, Codex, OpenCode, Command Code, Aider, Muse Code, the DeepSeek API or your own model, with hand-offs between them, from your terminal or your own code.',
             crumbs: [{ label: 'Get started' }],
@@ -188,7 +189,7 @@ for await (const event of harness.run({ prompt: 'fix the failing test', cwd: '.'
 <p><code>openvibe-codes</code> runs a coding task on whichever agent fits it, hands it to the next one when an agent fails, hits its limit or goes quiet, and keeps the whole run. It runs on your machine with the agents and keys you already have: nothing goes through OpenVibe, and it needs no account.</p>
 <h2 id="install">Install</h2>
 <p>Node.js 22 or newer, then:</p>
-<pre tabindex="0"><code>${INSTALL}</code></pre>
+<div class="cmd"><pre tabindex="0" id="install-cmd"><code>${INSTALL}</code></pre><button type="button" class="copy" data-copy="#install-cmd" hidden>Copy</button></div>
 <p>Or from a clone: <code>git clone ${GITHUB}/OpenVibe.Codes</code>, <code>npm ci</code>, then <code>node bin/openvibe-codes.js</code>. Check what it found with <code>openvibe-codes agents</code>.</p>
 <h2 id="agents">The agents it can use</h2>
 <p>Install any of them; the harness uses what is there and says why the rest are not.</p>
