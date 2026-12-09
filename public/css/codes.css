@@ -139,3 +139,11 @@ meter.headroom { width: 8rem; max-width: 100%; vertical-align: middle; }
 /* Intros are never clamped on a phone: they wrap (design rule never-hide-content; UI notes 274 and 153, 12-09). */
 /* Design rule 201 (the owner, 11-14): a page starts within 12 px of the bar, 8 px on a phone. */
 @media (max-width: 640px) { .page { padding-top: 8px; } }
+
+/* A command people copy: it wraps inside its box (the install command ran past the phone's edge, UI note #45, 12-09)
+   and a Copy button sits under it where the clipboard works (js/copy.js). */
+.cmd { display: grid; gap: 8px; justify-items: start; margin: 0 0 14px; }
+.cmd pre { margin: 0; width: 100%; box-sizing: border-box; white-space: pre-wrap; }
+.cmd pre code { overflow-wrap: anywhere; }
+.cmd .copy { min-height: 40px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--border, #1f2d47); background: var(--bg-secondary, #0f1729); color: var(--text-primary, #e6edf7); font: inherit; font-weight: 600; cursor: pointer; }
+.cmd .copy:hover { border-color: var(--accent, #60a5fa); }
