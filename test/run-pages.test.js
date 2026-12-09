@@ -57,6 +57,18 @@ const { boot, check, done } = require('./helpers/boot');
         project = /<option value="(prj_[0-9A-Z]{26})"/.exec(page.text)[1];
     });
 
+    await check('each agent says whether it is ready on your machine (12-08 walk: which agent is signed in?)', async () => {
+        t.network.addNode(ada.subject, { principal: 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2R1', node_id: 'node_run_ada', name: 'ada-laptop', status: 'active', last_seen_at: new Date().toISOString() });
+        t.bot.addMachine({ id: 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2R1', node_id: 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2R1', name: 'ada-laptop', online: true, fleet_at: new Date().toISOString(), fleet: [
+            { agent: 'claude-code', installed: true, signed_in: true, windows: [{ name: 'week', pct: 41, resets_at: new Date(Date.now() + 86400000).toISOString() }] },
+            { agent: 'opencode', installed: true, signed_in: false, windows: [] },
+        ] });
+        const page = await t.get('/run', { as: ada });
+        assert.match(page.text, /<option value="claude-code"[^>]*data-state="ok"[^>]*>Claude Code · 41% used<\/option>/, `ready, with its use: ${(page.text.match(/<option value="claude-code"[^\n]{0,160}/) || [''])[0]}`);
+        assert.match(page.text, /<option value="opencode"[^>]*data-state="bad"[^>]*>OpenCode · Sign in<\/option>/, 'installed, not signed in');
+        assert.match(page.text, /<option value="codex"[^>]*>Codex( · [^<]+)?<\/option>/, 'an agent with no reading still listed');
+    });
+
     let taskId;
     await check('a task is checked like the runner checks it, then started as a Run job for that person', async () => {
         const bad = await post('/run', ada, { repo: 'http://github.com/a/b', prompt: 'x', project });
