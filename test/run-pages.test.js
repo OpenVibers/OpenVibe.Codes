@@ -44,6 +44,12 @@ const { boot, check, done } = require('./helpers/boot');
     await check('with no project to run in, the person creates one first', async () => {
         const first = await t.get('/run', { as: ada });
         assert.ok(first.text.includes('One thing first: a project') && first.text.includes('type="hidden" name="repo"'));
+        // The project leads; who can open new tasks follows the list, with no "apply to existing" while there are none
+        // (12-09, UI note #272).
+        const projectAt = first.text.indexOf('One thing first: a project');
+        const defaultsAt = first.text.indexOf('run-share-defaults');
+        assert.ok(defaultsAt === -1 || defaultsAt > projectAt, 'the project form comes before the defaults');
+        assert.ok(!first.text.includes('Apply to all my existing tasks'), 'nothing to apply to yet');
         const repo = 'https://github.com/OpenVibers/OpenVibe.Codes';
         const prompt = 'Review the mobile workspace';
         const prefilled = await t.get(`/run?prompt=${encodeURIComponent(prompt)}&repo=${encodeURIComponent(repo)}`, { as: ada });
