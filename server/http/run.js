@@ -118,13 +118,13 @@ function createRunRoutes({ config, store, sso, harnesses, run, fetchImpl = globa
      * "New tasks: Only me", with "Apply to all my existing tasks" (design rule 1 and 2). The Share sheet on a task
      * changes just that one; this is only what the next one starts as.
      */
-    async function defaultsHtml(subject) {
+    async function defaultsHtml(subject, { hasTasks = true } = {}) {
         const current = await sharing.defaultOf(subject).catch(() => 'private');
         const options = ['private', 'people', 'link', 'public']
             .map((a) => html`<option value="${a}"${a === current ? raw(' selected') : ''}>${AUDIENCE_TEXT[a]}</option>`);
         return html`<form class="run-card run-share-defaults" method="post" action="/run/defaults">
 <label class="run-field"><span>New tasks</span><select name="audience">${options}</select></label>
-<label class="run-check"><input type="checkbox" name="apply_all" value="1"> Apply to all my existing tasks</label>
+${hasTasks ? html`<label class="run-check"><input type="checkbox" name="apply_all" value="1"> Apply to all my existing tasks</label>` : ''}
 <button class="run-btn" type="submit">Save</button>
 <p class="muted">Only me unless you choose otherwise. A task's Share button changes just that task.</p>
 </form>`;
@@ -165,13 +165,12 @@ ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>`
             projectsOf(req, res),
             db.many('SELECT id, repo, prompt, state, created_at FROM run_tasks WHERE subject = $1 ORDER BY created_at DESC LIMIT 20', [req.viewer.subject]),
         ]);
-        const defaults = sharing ? await defaultsHtml(req.viewer.subject) : '';
+        const defaults = sharing ? await defaultsHtml(req.viewer.subject, { hasTasks: recent.length > 0 }) : '';
         // The fleet's latest reading first (Bot, through the person's own sign-in; the kept one when Bot is away).
         if (fleet) { try { await sso.asViewer(req, res, (token) => fleet.refresh(req.viewer.subject, token)); } catch { /* the kept reading answers */ } }
         const aware = fleet ? agentReadiness(await fleet.agents(req.viewer.subject, harnesses).catch(() => [])) : new Map();
         const body = html`<h1>Run locally</h1>
 <p class="lead">The task runs on a machine you added on <a href="${MACHINES_URL}">openvibe.my</a>, in its job sandbox, with the agents and keys installed there. Nobody else's machine ever gets it.</p>
-${defaults}
 ${projects.length ? formHtml({ projects, values, error, aware }) : html`<form class="run-card" method="post" action="/run/project">
 ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>` : ''}
 <h2>One thing first: a project</h2><p class="muted">Runs belong to a project on OpenVibe (that is where their usage is counted). You have none you can run jobs in yet.</p>
@@ -180,7 +179,10 @@ ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>`
 <label class="run-field"><span>Project name</span><input name="name" value="My code" maxlength="80" required></label>
 <button class="run-btn run-btn-primary" type="submit">Create the project</button></form>`}
 <h2>Your tasks</h2>
-${tasksHtml(recent)}`;
+${tasksHtml(recent)}
+${defaults}`;
+        // The task (or, first, its project) leads; who can open new tasks is a setting below the list (12-09, UI note #272:
+        // a new account met the privacy card first and the project it needed near the bottom on a phone).
         return page(req, res, { title: 'Run locally', body }, status);
     }
 
