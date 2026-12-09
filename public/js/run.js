@@ -17,8 +17,8 @@
         var idle = priceLine.textContent;
         picker.addEventListener('change', function () {
             var o = picker.options[picker.selectedIndex];
-            var desc = o && o.value ? o.getAttribute('data-desc') : '';
-            priceLine.textContent = desc ? 'Price: ' + desc : idle;
+            var line = o && o.value ? o.getAttribute('data-run-line') : '';
+            priceLine.textContent = line || idle;
         });
     }
     var LABEL = {

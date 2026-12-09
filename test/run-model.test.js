@@ -12,6 +12,7 @@ const CATALOG = {
     object: 'list',
     data: [
         { id: 'openvibe/auto', name: 'Auto', policy: 'auto', dynamic: true, availability: 'available' },
+        { id: 'openvibe/economy', name: 'Economy', policy: 'cheapest', dynamic: true, availability: 'available', description: 'The lowest cost per successful answer.' },
         {
             id: 'acme/m1:q4_k_m@rev1', object: 'model', display_name: 'alpha-1', availability: 'available', dynamic: false,
             retail_rate: { output_nano_usd_per_m: '1500000000' },
@@ -50,6 +51,9 @@ const CATALOG = {
         assert.match(select, /<optgroup label="OpenVibe\.AI">/);
         assert.match(select, /<option value="openvibe-ai\|acme\/m1:q4_k_m@rev1"[^>]*data-desc="\$1\.50 per million output tokens"/, 'an exact model with its price');
         assert.match(select, /<option value="openvibe-ai\|openvibe\/auto"[^>]*data-badge="Dynamic"/, 'an alias says it is dynamic');
+        assert.match(select, /<option value="openvibe-ai\|acme\/m1:q4_k_m@rev1"[^>]*data-run-line="Price: \$1\.50 per million output tokens"/, 'an exact model\'s line is its price');
+        const econ = /<option value="openvibe-ai\|openvibe\/economy"[^>]*>/.exec(select);
+        assert.ok(econ && !/data-run-line="Price:/.test(econ[0]), 'an alias\'s line is never called a price');
         assert.ok(page.text.includes('data-run-price'), 'the price line');
         const chosen = await post('/run', ada, { ...base, model: 'openvibe-ai|acme/m1:q4_k_m@rev1', agent: 'claude-code' });
         assert.strictEqual(chosen.status, 422, 'a model of another agent is refused');
