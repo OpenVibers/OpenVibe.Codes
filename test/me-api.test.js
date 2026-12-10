@@ -11,6 +11,7 @@ const { boot, check, done } = require('./helpers/boot');
     const calls = [];
     const owners = new Map();   // job id -> the person the fake Run started it for
     let state = 'queued';
+    let jobError = null;
     const run = {
         enabled: true,
         async submit(o) {
@@ -25,7 +26,7 @@ const { boot, check, done } = require('./helpers/boot');
             const owner = owners.get(jobId);
             if (owner && who && owner !== who.subject) throw Object.assign(new Error('no such job'), { status: 404, code: 'run.job_not_found' });
             if (!owner && !/Z2J1$/.test(jobId)) throw Object.assign(new Error('no such job'), { status: 404, code: 'run.job_not_found' });
-            return { id: jobId, state, result: null, error: null };
+            return { id: jobId, state, result: null, error: jobError };
         },
         async stdin(jobId, who, input) { calls.push(['stdin', jobId, who, input]); return { sent: true }; },
         async cancel(jobId, who) { calls.push(['cancel', jobId, who]); state = 'cancelled'; return { id: jobId, state }; },
@@ -130,6 +131,22 @@ const { boot, check, done } = require('./helpers/boot');
             const someoneElse = await call('POST', `/agents/sign-in/${job}/code`, { as: bo, body: { code: 'x' } });
             assert.deepStrictEqual([someoneElse.status, codeOf(someoneElse)], [404, 'codes.sign_in_not_found'], 'Run refuses another person, so Codes does too');
             assert.strictEqual(calls.filter((c) => c[0] === 'stdin').length, 1, 'nothing typed for bo');
+        });
+
+        await check('how a sign-in ended: busy when the machine refused it, offline when none took it (12-10, plan 8.9)', async () => {
+            const job = 'job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J1';
+            const keep = state;
+            try {
+                state = 'failed'; jobError = { code: 'run.job.worker_failed', detail: 'bot:not_ready' };
+                const busy = await call('GET', `/agents/sign-in/${job}`, { as: ada });
+                assert.strictEqual(busy.status, 200, busy.text);
+                assert.deepStrictEqual(busy.json(), { state: 'failed', reason: 'busy' });
+                state = 'expired'; jobError = { code: 'run.job.unplaceable', detail: 'ttl_ms ran out before any node offering worker:code' };
+                assert.deepStrictEqual((await call('GET', `/agents/sign-in/${job}`, { as: ada })).json(), { state: 'expired', reason: 'offline' });
+                state = 'failed'; jobError = { code: 'run.job.failed', detail: 'exit 1' };
+                assert.deepStrictEqual((await call('GET', `/agents/sign-in/${job}`, { as: ada })).json(), { state: 'failed' }, 'anything else: no reason word');
+                assert.strictEqual((await call('GET', `/agents/sign-in/${job}`, { as: bo })).status, 404, 'only its owner reads it');
+            } finally { state = keep; jobError = null; }
         });
 
         await check('the map of OpenVibe: signed in only; the whole map, a task\'s repositories, or the brief (2026-11-16)', async () => {
