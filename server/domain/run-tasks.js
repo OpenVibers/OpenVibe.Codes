@@ -311,19 +311,34 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         return Object.keys(all).length ? { ...out, env: all } : out;
     }
 
-    async function attemptEnv({ subject, taskId, attemptId = null, agent = null, budget = null }) {
+    async function attemptEnv({ subject, taskId, attemptId = null, agent = null, budget = null, pin = null }) {
         if (!runTokens) return { env: null, mode: 'none' };
         try {
             const provider = providerFor(agent);
             const own = provider ? await hasOwnKey(subject, provider) : false;
             // The person's own key wins: it is the credential they chose, and the run is metered all the same.
-            if (!own && await planFor(subject, agent)) return { env: null, mode: 'plan' };
+            if (!own && (await planFor(subject, agent) || await signedInThere(subject, agent, pin))) return { env: null, mode: 'plan' };
             const minted = await runTokens.mint({ subject, task: taskId, attempt: attemptId, harness: agent, provider, ownKey: own, budget: budget || budgetFor(null) });
             return { env: minted.env, mode: 'ai' };
         } catch (e) {
             log.warn(`[Codes] no run token for task ${taskId}: ${String(e && e.message).slice(0, 200)}`);
             return { env: null, mode: 'none' };
         }
+    }
+
+    /**
+     * Signed in on the person's own machine the task is pinned to (12-10, plan 8.9): the fleet (what that machine
+     * reports) says the CLI is signed in there, so it runs on its own login, like a declared plan. Without this a task
+     * on ov-node-01 was pointed at OpenVibe's hosted gateway (connections' plans are never filled) and Claude Code
+     * answered 422. Only the pinned machine counts: a task placed elsewhere has no such login.
+     */
+    async function signedInThere(subject, agent, pin) {
+        if (!fleet || !pin || !agent || !subject) return false;
+        try {
+            const out = await fleet.latest(subject);
+            const m = ((out && out.machines) || []).find((x) => x.id === pin || x.node_id === pin);
+            return !!(m && (m.agents || []).some((a) => a.agent === agent && a.signed_in));
+        } catch { return false; }
     }
 
     /**
@@ -717,7 +732,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             if (refusal) throw Object.assign(new Error(refusal), { code: 'codes.no_agent' });
             // The job's harness runs with a short-lived run token that names the person (Codes C3): the environment
             // travels with the job's input and the machine's worker hands it to the harness.
-            const funding = await attemptEnv({ subject, taskId: id, attemptId: first.attempt.id, agent: agent || null, budget });
+            const funding = await attemptEnv({ subject, taskId: id, attemptId: first.attempt.id, agent: agent || null, budget, pin });
             await attemptStore.bind(first.attempt.id, { run_mode: funding.mode });
             job = await run.submit({ subject, project, args: await withEnv(subject, jobArgs, funding.env), key: id, ...(pin ? { node: pin } : {}) });
         } catch (e) {
@@ -1087,7 +1102,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         try {
             // The follow-up runs on a run token of its own, with the budget that is left: a follow-up that spends
             // through AI is capped like any other attempt.
-            const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left });
+            const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left, pin: row.pin || null });
             await attemptStore.bind(attempt.id, { run_mode: funding.mode });
             job = await run.submit({ subject: row.subject, project: row.project_id, args: await withEnv(row.subject, args, funding.env), key: attempt.id, ...(row.pin ? { node: row.pin } : {}) });
         } catch (e) {
@@ -1239,7 +1254,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         if (locked.error) return { error: locked.error };
         let job;
         try {
-            const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left });
+            const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left, pin: row.pin || null });
             await attemptStore.bind(attempt.id, { run_mode: funding.mode });
             const args = followUpArgs(row, plan);
             job = await run.submit({ subject: row.subject, project: row.project_id, args: await withEnv(row.subject, args, funding.env), key: attempt.id, ...(row.pin ? { node: row.pin } : {}) });
