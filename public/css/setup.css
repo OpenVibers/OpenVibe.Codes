@@ -89,6 +89,9 @@
 .c4-signin-say.is-bad { color: var(--bad, #ef4444); }
 .c4-signin-link.is-in { animation: c4-signin-pop .42s cubic-bezier(.2, 1.3, .4, 1) both; }
 @keyframes c4-signin-pop { from { opacity: 0; transform: scale(.92); } }
+.c4-signin-device { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 13px; color: var(--text-secondary, #a9b6cb); }
+.c4-signin-device code { font: 700 22px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .08em; color: var(--text, #e8eefc); white-space: nowrap; padding: 6px 12px; border-radius: 12px; border: 1px solid var(--line, #22304a); background: var(--bg, #0b0f1a); }
+.c4-signin-device.is-in { animation: c4-signin-pop .42s cubic-bezier(.2, 1.3, .4, 1) both; }
 .c4-signin-code { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
 .c4-signin-code label { display: grid; gap: 6px; flex: 1 1 220px; min-width: 0; font-size: 13px; color: var(--text-secondary, #a9b6cb); }
 .c4-signin-code input { min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line, #22304a); background: var(--bg, #0b0f1a); color: inherit; font: 15px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -96,7 +99,7 @@
 .c4-signin.is-done .c4-signin-code, .c4-signin.is-done .c4-signin-link { display: none; }
 .c4-signin-terminal { margin-top: 6px; font-size: 13px; color: var(--text-secondary, #a9b6cb); }
 .c4-signin-terminal summary { cursor: pointer; min-height: 32px; display: flex; align-items: center; }
-html[data-ov-motion="off"] .c4-signin-live, html[data-ov-motion="off"] .c4-signin-link.is-in, html[data-ov-motion="off"] .c4-signin-steps li::after { animation: none; transition: none; }
+html[data-ov-motion="off"] .c4-signin-live, html[data-ov-motion="off"] .c4-signin-link.is-in, html[data-ov-motion="off"] .c4-signin-device.is-in, html[data-ov-motion="off"] .c4-signin-steps li::after { animation: none; transition: none; }
 
 /* 2026-11-17: your agent home. The form is the choices form's; the agents are chips; what the machine does arrives as a
    short list that slides in line by line. Calm shortens the move, Off stops it. */

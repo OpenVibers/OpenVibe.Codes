@@ -220,6 +220,10 @@ function doctor(adapters, env, { logins = [] } = {}) {
 }
 
 // Each agent's own sign-in, run inside the actor's homes (`openvibe-codes login <agent> --profile <actor>`).
-const LOGIN_ARGS = { 'claude-code': ['auth', 'login'], codex: ['login'], opencode: ['auth', 'login'], 'command-code': ['login'] };
+// Codex signs in with a device code (12-10, Codex's walk: "The sign-in ended without signing in" on a Link machine).
+// Plain `codex login` waits for the browser to come back to localhost:1455 on the machine itself, which a person
+// approving from their own computer never reaches; --device-auth prints a link and a one-time code to type there, and
+// the machine waits for the approval on its own.
+const LOGIN_ARGS = { 'claude-code': ['auth', 'login'], codex: ['login', '--device-auth'], opencode: ['auth', 'login'], 'command-code': ['login'] };
 
 module.exports = { LOGIN_ARGS, recipes, recipeOf, home, withTools, profileEnv, install, ensure, lockerKeys, lockerLogin, exchangeLogin, doctor, LOGIN_ENV };

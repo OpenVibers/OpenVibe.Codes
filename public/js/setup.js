@@ -20,6 +20,10 @@
 (function () {
     'use strict';
     var URL_RE = /https:\/\/[^\s"'<>\u001b]+/g;
+    // A device sign-in (Codex): a link and a one-time code to type on that page; the machine waits for the approval.
+    var DEVICE_URL = /\/device(?:[\/?#]|$)/;
+    var DEVICE_CODE = /one-time code[\s\S]{0,160}?\b([A-Z0-9]{4,5}-[A-Z0-9]{4,6})\b/;
+    var plain = function (s) { return s.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, ''); };
     function step(box, name) {
         var order = ['start', 'link', 'code', 'done'];
         var at = order.indexOf(name);
@@ -63,14 +67,25 @@
             var job = res.doc.job_id;
             var text = '';
             var linked = false;
+            var device = false;
+            var shown = false;
+            function showCode() {
+                var m = plain(text).match(DEVICE_CODE);
+                if (!m) return;
+                shown = true;
+                var c = box.querySelector('[data-c4-signin-device]');
+                c.querySelector('[data-c4-device-code]').textContent = m[1];
+                c.hidden = false;
+                c.classList.add('is-in');
+            }
             var source = new EventSource('/api/v1/me/agents/sign-in/' + encodeURIComponent(job) + '/events');
             source.addEventListener('state', function (ev) {
                 try { var s = JSON.parse(ev.data).state; if (s === 'running' && !linked) say(box, 'Your machine is getting ' + name + ' ready\u2026'); } catch (err) { /* */ }
             });
             source.addEventListener('output', function (ev) {
                 try { text += (JSON.parse(ev.data).chunk || ''); } catch (err) { return; }
-                if (linked) return;
-                var urls = text.match(URL_RE) || [];
+                if (linked) { if (device && !shown) showCode(); return; }
+                var urls = plain(text).match(URL_RE) || [];
                 var url = urls.filter(function (u) { return /oauth|authorize|login|device/i.test(u); })[0] || urls[0];
                 if (!url) return;
                 linked = true;
@@ -79,6 +94,15 @@
                 a.hidden = false;
                 a.classList.add('is-in');
                 step(box, 'link');
+                device = DEVICE_URL.test(url) || /device code/i.test(text);
+                if (device) {
+                    var now = box.querySelector('.c4-signin-steps [data-step="code"]');
+                    if (now) now.textContent = 'Type the code shown here';
+                    say(box, 'Open the sign-in page, sign in, and type the code below there. This page notices when you are in.');
+                    a.addEventListener('click', function () { step(box, 'code'); });
+                    showCode();
+                    return;
+                }
                 say(box, 'Open the sign-in page, approve, and paste the code it shows.');
                 var form = box.querySelector('[data-c4-signin-code]');
                 form.hidden = false;
