@@ -437,7 +437,8 @@ function createChatRoutes(ctx) {
         const opt = (c) => {
             const own = c.detail != null || c.state != null || c.badge != null;
             const attrs = own ? optionAttrs({ desc: c.detail, state: c.state, badge: c.badge }) : (ready ? optionAttrs(ready.get(String(c.value).split('|')[0])) : '');
-            return `<option value="${esc(c.value)}"${chosen === c.value ? ' selected' : ''}${c.note ? ` title="${esc(c.note)}"` : ''}${attrs}>${esc(c.label)}</option>`;
+            // A model AI says cannot answer is shown, never chosen (12-09).
+            return `<option value="${esc(c.value)}"${chosen === c.value ? ' selected' : ''}${c.state === 'bad' && chosen !== c.value ? ' disabled' : ''}${c.note ? ` title="${esc(c.note)}"` : ''}${attrs}>${esc(c.label)}</option>`;
         };
         const first = auto ? `<option value="">${esc(auto)}</option>` : opt(all[0]);
         // What the page opened with: a different pick shows as a chip beside the composer's Options (thread.js).
