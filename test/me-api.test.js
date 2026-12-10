@@ -9,11 +9,25 @@ const { boot, check, done } = require('./helpers/boot');
 
 (async () => {
     const calls = [];
+    const owners = new Map();   // job id -> the person the fake Run started it for
     let state = 'queued';
     const run = {
         enabled: true,
-        async submit(o) { calls.push(['submit', o]); return { id: 'job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J1', state: 'queued' }; },
-        async read(jobId, who) { calls.push(['read', jobId, who]); return { id: jobId, state, result: null, error: null }; },
+        async submit(o) {
+            calls.push(['submit', o]);
+            const id = o.args && o.args.mode === 'login' ? `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2L${owners.size}` : 'job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J1';
+            owners.set(id, o.subject);
+            return { id, state: 'queued' };
+        },
+        // As Run reads a delegated job: only for the person the service started it for (an unknown job is 404 too).
+        async read(jobId, who) {
+            calls.push(['read', jobId, who]);
+            const owner = owners.get(jobId);
+            if (owner && who && owner !== who.subject) throw Object.assign(new Error('no such job'), { status: 404, code: 'run.job_not_found' });
+            if (!owner && !/Z2J1$/.test(jobId)) throw Object.assign(new Error('no such job'), { status: 404, code: 'run.job_not_found' });
+            return { id: jobId, state, result: null, error: null };
+        },
+        async stdin(jobId, who, input) { calls.push(['stdin', jobId, who, input]); return { sent: true }; },
         async cancel(jobId, who) { calls.push(['cancel', jobId, who]); state = 'cancelled'; return { id: jobId, state }; },
         async streamUrl() { throw new Error('not used'); },
     };
@@ -100,6 +114,22 @@ const { boot, check, done } = require('./helpers/boot');
             assert.strictEqual(cross.status, 403);
             const code = await call('POST', '/agents/sign-in/job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J9/code', { as: bo, body: { code: 'x' } });
             assert.deepStrictEqual([code.status, codeOf(code)], [404, 'codes.sign_in_not_found'], 'nobody types to a sign-in that is not theirs');
+        });
+
+        await check('a sign-in this process never saw (Codes restarted, 12-10) takes its owner\'s code; Run says whose it is', async () => {
+            // The job was started for ada before a deploy restarted Codes: this process has no record of it.
+            const codeOf = (r) => { try { return JSON.parse(r.text).code; } catch { return undefined; } };
+            const job = 'job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J1';
+            const ownersCode = await call('POST', `/agents/sign-in/${job}/code`, { as: ada, body: { code: 'ABCD-1234' } });
+            assert.strictEqual(ownersCode.status, 200, ownersCode.text);
+            assert.strictEqual(ownersCode.json().sent, true);
+            const typed = calls.filter((c) => c[0] === 'stdin' && c[1] === job);
+            assert.strictEqual(typed.length, 1);
+            assert.strictEqual(typed[0][3].data, 'ABCD-1234\n');
+            assert.strictEqual(typed[0][2].subject, ada.subject, 'typed as its owner');
+            const someoneElse = await call('POST', `/agents/sign-in/${job}/code`, { as: bo, body: { code: 'x' } });
+            assert.deepStrictEqual([someoneElse.status, codeOf(someoneElse)], [404, 'codes.sign_in_not_found'], 'Run refuses another person, so Codes does too');
+            assert.strictEqual(calls.filter((c) => c[0] === 'stdin').length, 1, 'nothing typed for bo');
         });
 
         await check('the map of OpenVibe: signed in only; the whole map, a task\'s repositories, or the brief (2026-11-16)', async () => {

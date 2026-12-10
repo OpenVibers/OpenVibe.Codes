@@ -296,9 +296,24 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
     // takes the code from the page (Run's job_stdin, Link v0.72.0). Only the job's person reaches it.
     const SIGN_IN_AGENTS = new Set(['claude-code', 'codex', 'opencode', 'command-code']);
     const signIns = new Map();   // job id → { subject, project, agent, machine, at }: this process's own sign-ins
-    const ownSignIn = (req) => {
-        const s = signIns.get(String(req.params.job || ''));
-        return s && signedIn(req) && s.subject === req.viewer.subject ? s : null;
+    // A sign-in this process does not remember (12-10: a Codes deploy at 15:56 restarted it while a sign-in on ov-th-van-1
+    // waited for its code, and the pasted code answered "no such sign-in"): Run answers whose job it is, since it reads
+    // a delegated job only for the person this service started it for, in their project. The answer is kept again.
+    const ownSignIn = async (req, res) => {
+        const id = String(req.params.job || '');
+        const s = signIns.get(id);
+        if (s) return signedIn(req) && s.subject === req.viewer.subject ? s : null;
+        if (!signedIn(req) || !/^job_[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) return null;
+        let project = null;
+        try { project = await ensureProject(req, res); } catch { return null; }
+        if (!project) return null;
+        try {
+            const job = await run.read(id, { subject: req.viewer.subject, project });
+            if (!job || !job.id) return null;
+        } catch { return null; }
+        const restored = { subject: req.viewer.subject, project, agent: null, machine: null, at: Date.now() };
+        signIns.set(id, restored);
+        return restored;
     };
     r.post('/me/agents/:agent/sign-in', actorLimits.budget('codes.task.start'), json, async (req, res) => {
         if (!signedIn(req)) return problem(req, res, 401, 'auth.required', 'sign in to sign your agents in');
@@ -330,7 +345,7 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         return res.status(201).json({ job_id: job.id, agent, machine: device.device, name: device.name });
     });
     r.get('/me/agents/sign-in/:job/events', actorLimits.reads('codes.read'), async (req, res) => {
-        const s = ownSignIn(req);
+        const s = await ownSignIn(req, res);
         if (!s) return res.status(404).end();
         let url;
         try { url = await run.streamUrl(req.params.job, { subject: s.subject, project: s.project }); } catch (e) { return res.status(e.status === 404 ? 404 : 503).end(); }
@@ -346,7 +361,7 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
     r.post('/me/agents/sign-in/:job/code', actorLimits.budget('codes.task.start'), json, async (req, res) => {
         if (!signedIn(req)) return problem(req, res, 401, 'auth.required', 'sign in first');
         if (!sameOrigin(req)) return problem(req, res, 403, 'cross_site', 'cross-site posts are refused');
-        const s = ownSignIn(req);
+        const s = await ownSignIn(req, res);
         if (!s) return problem(req, res, 404, 'codes.sign_in_not_found', 'no such sign-in of yours');
         const code = String((req.body || {}).code || '').trim();
         if (!code || code.length > 2000 || /[\r\n]/.test(code)) return problem(req, res, 422, 'codes.code_invalid', 'paste the code the sign-in page showed you');
