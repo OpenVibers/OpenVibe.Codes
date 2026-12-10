@@ -299,6 +299,15 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
     // A sign-in this process does not remember (12-10: a Codes deploy at 15:56 restarted it while a sign-in on ov-th-van-1
     // waited for its code, and the pasted code answered "no such sign-in"): Run answers whose job it is, since it reads
     // a delegated job only for the person this service started it for, in their project. The answer is kept again.
+    /** Why a sign-in job ended without signing in, in one word the page says plainly: busy (the machine refused it while
+     *  other jobs filled it), offline (no machine of yours took it in time); null for anything else. */
+    const signInReason = (job) => {
+        const e = (job && job.error) || {};
+        const said = `${e.code || ''} ${e.detail || ''}`;
+        if (job && job.state === 'failed' && /not_ready|busy|at capacity|no free slot/i.test(said)) return 'busy';
+        if (job && job.state === 'expired' && /unplaceable|before a node was placed|before any node/i.test(said)) return 'offline';
+        return null;
+    };
     const ownSignIn = async (req, res) => {
         const id = String(req.params.job || '');
         const s = signIns.get(id);
@@ -357,6 +366,16 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no', Connection: 'keep-alive' });
         try { for await (const chunk of resp.body) res.write(chunk); } catch { /* the page went away */ }
         res.end();
+    });
+    // How a sign-in ended, for the page's last line (12-10, plan 8.9): a machine busy with other jobs refused it and the
+    // page said "the sign-in ended without signing in". Only the state and a reason word; never the job's output.
+    r.get('/me/agents/sign-in/:job', actorLimits.reads('codes.read'), async (req, res) => {
+        const s = await ownSignIn(req, res);
+        if (!s) return problem(req, res, 404, 'codes.sign_in_not_found', 'no such sign-in of yours');
+        let job = null;
+        try { job = await run.read(req.params.job, { subject: s.subject, project: s.project }); } catch { return problem(req, res, 503, 'codes.run_unavailable', 'OpenVibe Run did not answer. Try again in a minute.'); }
+        res.set('Cache-Control', 'no-store');
+        res.json({ state: (job && job.state) || 'unknown', ...(signInReason(job) ? { reason: signInReason(job) } : {}) });
     });
     r.post('/me/agents/sign-in/:job/code', actorLimits.budget('codes.task.start'), json, async (req, res) => {
         if (!signedIn(req)) return problem(req, res, 401, 'auth.required', 'sign in first');

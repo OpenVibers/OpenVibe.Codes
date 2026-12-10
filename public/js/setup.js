@@ -124,6 +124,15 @@
             source.addEventListener('end', function () {
                 source.close();
                 var ok = /is signed in\./.test(text);
+                // Ended without signing in: ask how (a machine busy with other jobs refuses a sign-in, 12-10).
+                if (!ok) {
+                    fetch('/api/v1/me/agents/sign-in/' + encodeURIComponent(job), { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+                        .then(function (r) { return r.ok ? r.json() : null; })
+                        .then(function (d) {
+                            if (d && d.reason === 'busy') say(box, 'Your machine is busy with other jobs right now, so it did not start the sign-in. Try again in a minute.', true);
+                            else if (d && d.reason === 'offline') say(box, 'Your machine did not pick up the sign-in. Check that OpenVibe Link is running on it, then try again.', true);
+                        }).catch(function () { /* the line below stands */ });
+                }
                 step(box, ok ? 'done' : 'code');
                 box.classList.toggle('is-done', ok);
                 say(box, ok ? name + ' is signed in on your machine. It stays signed in there for your next tasks.' : (/did not sign in|Invalid code/i.test(text) ? 'That did not sign in. Try again, and paste the newest code.' : 'The sign-in ended without signing in.'), !ok);
