@@ -148,6 +148,7 @@ ${hasTasks ? html`<label class="run-check"><input type="checkbox" name="apply_al
      */
     function modelPicker(catalog, chosen) {
         const all = models.choices(harnesses, catalog).slice(1).filter((c) => c.model);
+        const unavailable = (Array.isArray(catalog) ? catalog : (catalog && catalog.entries) || []).filter((m) => m && m.state === 'bad').length;
         const groups = new Map();
         for (const c of all) { if (!groups.has(c.group)) groups.set(c.group, []); groups.get(c.group).push(c); }
         // An exact model's words are its price; a dynamic one (Auto, Economy…) says how it picks (Codex 12-09: "Price: The
@@ -158,7 +159,7 @@ ${hasTasks ? html`<label class="run-check"><input type="checkbox" name="apply_al
         const picked = all.find((c) => c.value === chosen);
         const price = said(picked);
         return html`<label class="run-field"><span>Model</span><select name="model" data-run-model>${html`<option value=""${chosen ? '' : raw(' selected')}>The agent's own default</option>`}${[...groups].map(([g, list]) => html`<optgroup label="${g}">${list.map(opt)}</optgroup>`)}</select></label>
-<p class="muted run-price" data-run-price aria-live="polite">${price || 'OpenVibe.AI models say their price here; the other agents run on your machine with its own sign-in and keys.'}</p>`;
+<p class="muted run-price" data-run-price aria-live="polite">${price || 'OpenVibe.AI models say their price here; the other agents run on your machine with its own sign-in and keys.'}</p>${unavailable ? html`<p class="muted run-unavailable" data-run-unavailable>${unavailable} more ${unavailable === 1 ? 'model' : 'models'} OpenVibe.AI lists cannot answer yet, so ${unavailable === 1 ? 'it is' : 'they are'} not offered.</p>` : ''}`;
     }
 
     function formHtml({ projects, values = {}, error = null, aware = new Map(), catalog = [] }) {

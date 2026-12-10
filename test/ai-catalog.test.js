@@ -156,7 +156,8 @@ async function fakeAi() {
         const harnesses = { list: () => [{ id: 'openvibe-ai', name: 'OpenVibe.AI' }, { id: 'claude-code', name: 'Claude Code' }] };
         const catalog = parseCatalog(CATALOG);
         const choices = models.choices(harnesses, catalog.entries).filter((c) => c.agent === 'openvibe-ai');
-        assert.deepStrictEqual(choices.map((c) => c.model), ['openvibe/auto', 'openvibe/economy', 'openvibe', 'acme/m1:q4_k_m@rev1', 'acme/m3@rev3']);
+        // acme/m3@rev3 is unavailable: not offered (12-09, 188 of 194 /run choices could not run).
+        assert.deepStrictEqual(choices.map((c) => c.model), ['openvibe/auto', 'openvibe/economy', 'openvibe', 'acme/m1:q4_k_m@rev1']);
         assert.deepStrictEqual([choices[0].state, choices[0].badge, choices[0].detail], ['ok', 'Dynamic', catalog.entries[0].desc]);
         assert.strictEqual(models.parse('openvibe-ai|acme/m1:q4_k_m@rev1', harnesses, { aiCatalog: true }).model, 'acme/m1:q4_k_m@rev1', 'sent unchanged');
         assert.strictEqual(models.parse('openvibe-ai|acme/m1:q4_k_m@rev1', harnesses), null, 'flag off keeps today: only the default model');
@@ -174,7 +175,7 @@ async function fakeAi() {
     const on = await boot({ env: { CODES_AI_CATALOG: '1', CODES_AI_CATALOG_TTL_MS: '0', CODES_AI_URL: ai.url } });
     const ada = on.network.addUser('ada');
     try {
-        await check('with both flags on, the picker offers the aliases first and then the exact ids, with prices and availability', async () => {
+        await check('with both flags on, the picker offers the aliases first and then the exact ids, with prices; an unavailable one is left out', async () => {
             const r = await on.get('/', { as: ada });
             assert.strictEqual(r.status, 200, r.text.slice(0, 300));
             const alias = r.text.indexOf('value="openvibe-ai|openvibe/auto"');
@@ -184,13 +185,18 @@ async function fakeAi() {
             assert.ok(alias > 0, 'the auto alias is offered');
             assert.ok(economy > alias, 'the aliases keep their order');
             assert.ok(exact > economy, 'the exact ids come after the aliases');
-            assert.ok(unavailable > exact, 'every exact id is offered');
+            assert.strictEqual(unavailable, -1, 'a model AI lists as unavailable is not offered');
             assert.match(r.text.slice(alias, alias + 400), /data-badge="Dynamic"/);
             assert.match(r.text.slice(exact, exact + 400), /data-desc="\$1\.50 per million output tokens"/);
-            assert.match(r.text.slice(unavailable, unavailable + 400), /data-state="bad"/);
-            assert.match(r.text.slice(unavailable, unavailable + 400), /data-badge="Unavailable"/);
             assert.ok(ai.st.calls.some((c) => c.url === '/v1/models'), 'Codes read AI\'s catalog');
             assert.ok(ai.st.calls.some((c) => /^Bearer /.test(c.auth || '')), 'with a token');
+        });
+        await check('/run says how many models AI lists that cannot answer yet, instead of offering them', async () => {
+            assert.strictEqual((await on.get('/run/project', { as: ada, form: { name: 'My code' }, headers: {}, method: 'POST' })).status, 303, 'a project, so /run shows its form');
+            const r = await on.get('/run', { as: ada });
+            assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+            assert.ok(!r.text.includes('value="openvibe-ai|acme/m3@rev3"'), 'the unavailable model is not offered');
+            assert.match(r.text, /data-run-unavailable>1 more model OpenVibe\.AI lists cannot answer yet, so it is not offered\./);
         });
 
         await check('with AI\'s own catalog off, the picker keeps today\'s single OpenVibe.AI entry', async () => {

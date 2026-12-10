@@ -109,6 +109,9 @@ function choices(harnesses, catalog = null) {
         if (a.agent === OPENVIBE_AI && aiModels) {
             // AI's own order: every dynamic alias first, then every exact id. The id travels as the option's model.
             for (const m of aiModels) {
+                // A model AI lists as unavailable is not offered at all (12-09, Codex's picker check: 188 of /run's 194
+                // OpenVibe.AI choices could not run, every provider still unverified for resale). The pages say how many.
+                if (m.state === 'bad') continue;
                 out.push({
                     value: `${a.agent}|${m.id}`, label: `${a.name} · ${m.name}`, note: m.desc || null,
                     agent: a.agent, model: m.id, group: a.name,
