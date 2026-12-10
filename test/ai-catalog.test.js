@@ -82,7 +82,24 @@ async function fakeAi() {
         assert.strictEqual(parseCatalog({ data: [{ id: 'openvibe', object: 'model' }] }), null);
         assert.strictEqual(parseCatalog({ data: [] }), null);
         assert.strictEqual(parseCatalog({ nope: true }), null);
-        assert.strictEqual(parseCatalog({ data: [{ id: 'acme/no-exact-id', display_name: 'listed but not addressable' }] }), null);
+    });
+
+    await check('a listed provider/model id is offered and sent as chosen; free ones first and said Free; never a voice model', () => {
+        // 12-09, plan 3.6b: every hosted model AI lists is <provider>/<model> with no revision, so only the aliases reached
+        // the pickers and the free Gemma 4 models could not be chosen.
+        const c = parseCatalog({ data: [
+            { id: 'openvibe/auto', dynamic: true, name: 'Auto' },
+            { id: 'altare/gemma-4-26b', type: 'chat', display_name: 'Gemma 4 26B', retail_rate: { output_nano_usd_per_m: '300000000' } },
+            { id: 'gemini/gemma-4-31b-it', type: 'chat', display_name: 'Gemma 4 31B IT', retail_rate: { output_nano_usd_per_m: '0' } },
+            { id: 'gemini-tts/kore', type: 'tts', display_name: 'Kore', retail_rate: { output_nano_usd_per_m: '0' } },
+            { id: 'acme/reader', type: 'vision', retail_rate: { output_nano_usd_per_m: '1000000000' } },
+        ] });
+        assert.deepStrictEqual(c.models, ['gemini/gemma-4-31b-it', 'altare/gemma-4-26b', 'acme/reader'], 'free first, then AI\'s order; no voice model');
+        const free = c.entries.find((e) => e.id === 'gemini/gemma-4-31b-it');
+        assert.strictEqual(free.desc, 'Free');
+        assert.strictEqual(free.free, true);
+        assert.strictEqual(c.entries.find((e) => e.id === 'altare/gemma-4-26b').desc, '$0.30 per million output tokens');
+        assert.strictEqual(parseCatalog({ data: [{ id: 'gemini-tts/kore', type: 'tts' }] }), null, 'only voices: nothing an agent can use');
     });
 
     await check('the fetched catalog is cached about five minutes, and a flag off or a legacy answer is no catalog', async () => {
