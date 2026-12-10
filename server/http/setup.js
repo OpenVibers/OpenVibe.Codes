@@ -110,6 +110,7 @@ function createSetupRoutes(ctx, kit) {
 <ol class="c4-signin-steps"><li data-step="start">Starting on your machine</li><li data-step="link">Open the sign-in page</li><li data-step="code">Paste the code it shows</li><li data-step="done">Signed in</li></ol>
 <p class="c4-signin-say" aria-live="polite"></p>
 <a class="c4-button c4-signin-link" data-c4-signin-link target="_blank" rel="noopener" hidden>Open the sign-in page</a>
+<p class="c4-signin-device" data-c4-signin-device hidden><span>Type this code there</span><code data-c4-device-code></code><button type="button" class="c4-setup-copy" data-c4-copy>Copy</button></p>
 <form class="c4-signin-code" data-c4-signin-code hidden><label>The code the page shows<input name="code" autocomplete="one-time-code" spellcheck="false" required></label><button class="c4-button" type="submit">Send</button></form>
 </div></div>`;
     }
