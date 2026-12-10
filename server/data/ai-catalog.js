@@ -146,8 +146,10 @@ function parseCatalog(body) {
         return (ai < 0 ? ALIASES.length : ai) - (bi < 0 ? ALIASES.length : bi);
     };
     aliases.sort(order);
-    // The free models first after the aliases (a person can always start one), then AI's own order.
-    models.sort((x, y) => Number(y.free === true) - Number(x.free === true));
+    // What can answer first, the free ones first among them; then what AI lists as unavailable, last (12-09: Google's Gemma
+    // came first as Free while AI may not resell Gemini, so it could only ever be refused). AI's own order within each.
+    const rank = (m) => (m.state === 'bad' ? 2 : m.free === true ? 0 : 1);
+    models.sort((x, y) => rank(x) - rank(y));
     return {
         aliases: aliases.map((a) => a.id),
         models: models.map((m) => m.id),

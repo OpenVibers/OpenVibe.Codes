@@ -153,7 +153,8 @@ ${hasTasks ? html`<label class="run-check"><input type="checkbox" name="apply_al
         // An exact model's words are its price; a dynamic one (Auto, Economy…) says how it picks (Codex 12-09: "Price: The
         // lowest cost per successful answer" read as a price).
         const said = (c) => { const d = c && (c.detail || c.note); return d ? (c.dynamic ? d : `Price: ${d}`) : ''; };
-        const opt = (c) => html`<option value="${c.value}"${chosen === c.value ? raw(' selected') : ''}${raw(optionAttrs({ desc: c.detail || c.note || null, state: c.state || null, badge: c.badge || null }))}${said(c) ? html` data-run-line="${said(c)}"` : ''}>${c.label}</option>`;
+        // A model AI says cannot answer is shown, never chosen (12-09: a free run was refused at Start).
+        const opt = (c) => html`<option value="${c.value}"${chosen === c.value ? raw(' selected') : ''}${c.state === 'bad' && chosen !== c.value ? raw(' disabled') : ''}${raw(optionAttrs({ desc: c.detail || c.note || null, state: c.state || null, badge: c.badge || null }))}${said(c) ? html` data-run-line="${said(c)}"` : ''}>${c.label}</option>`;
         const picked = all.find((c) => c.value === chosen);
         const price = said(picked);
         return html`<label class="run-field"><span>Model</span><select name="model" data-run-model>${html`<option value=""${chosen ? '' : raw(' selected')}>The agent's own default</option>`}${[...groups].map(([g, list]) => html`<optgroup label="${g}">${list.map(opt)}</optgroup>`)}</select></label>

@@ -102,6 +102,17 @@ async function fakeAi() {
         assert.strictEqual(parseCatalog({ data: [{ id: 'gemini-tts/kore', type: 'tts' }] }), null, 'only voices: nothing an agent can use');
     });
 
+    await check('what can answer comes first, free ones first; an unavailable model goes last, however cheap', () => {
+        // 12-09: Google's Gemma came first as Free while AI may not resell Gemini (unavailable), so it was only refused.
+        const c = parseCatalog({ data: [
+            { id: 'gemini/gemma-4-31b-it', type: 'chat', availability: 'unavailable', retail_rate: { output_nano_usd_per_m: '0' } },
+            { id: 'own/big', type: 'chat', availability: 'available', retail_rate: { output_nano_usd_per_m: '2000000000' } },
+            { id: 'own/small', type: 'chat', availability: 'available', retail_rate: { output_nano_usd_per_m: '0' } },
+        ] });
+        assert.deepStrictEqual(c.models, ['own/small', 'own/big', 'gemini/gemma-4-31b-it']);
+        assert.strictEqual(c.entries.find((e) => e.id === 'gemini/gemma-4-31b-it').state, 'bad');
+    });
+
     await check('the fetched catalog is cached about five minutes, and a flag off or a legacy answer is no catalog', async () => {
         const calls = [];
         let now = 1_000_000;
