@@ -19,6 +19,15 @@
 const NANO = 1_000_000_000n;
 /** An exact id: <org>/<model>[:<quant>]@<revision> (D3). */
 const EXACT_ID = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)?@[A-Za-z0-9._-]+$/;
+/**
+ * A listed id: <provider>/<model>, no revision (12-09, plan 3.6b: every hosted model AI lists is one, so only the six
+ * aliases reached the pickers and the free Gemma 4 models were out of reach). AI runs a listed id on that model only, on
+ * any of its providers' rows that carry the name, never a substitute (AI's engine, 12-07), so it is offered and sent
+ * exactly as chosen, like an exact id.
+ */
+const LISTED_ID = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._:-]+$/;
+/** What a coding agent can think with: a chat model (a vision one reads pictures too); never a voice, picture or embedding. */
+const AGENT_TYPES = new Set(['chat', 'vision']);
 /** The dynamic policy aliases, in the order a picker offers them; legacy `openvibe` last. */
 const ALIASES = ['openvibe/auto', 'openvibe/economy', 'openvibe/balanced', 'openvibe/fast', 'openvibe/private', 'openvibe'];
 const AVAILABILITY = {
@@ -64,8 +73,11 @@ function outputNano(entry) {
 /** The retail price of one entry, as data-desc's words: the output rate per million tokens. */
 function priceDesc(entry) {
     const usd = usdPerMillion(outputNano(entry));
-    return usd == null ? null : `$${usd} per million output tokens`;
+    if (usd == null) return null;
+    return /^0\.0+$/.test(usd) ? 'Free' : `$${usd} per million output tokens`;
 }
+/** A model whose retail output rate is zero. */
+const isFree = (entry) => /^0+$/.test(String(outputNano(entry) == null ? '' : outputNano(entry)));
 
 /** One alias as a picker entry: always dynamic, never a price of its own. */
 function aliasEntry(alias) {
@@ -122,8 +134,10 @@ function parseCatalog(body) {
         const id = String(entry.id || '').trim();
         if (!id) continue;
         if (entry.dynamic === true || ALIASES.includes(id)) aliases.push(aliasEntry({ ...entry, id }));
-        else if (EXACT_ID.test(id)) models.push(modelEntry({ ...entry, id }));
-        // A row without an exact id is listed by AI but cannot be asked for by id: it is not offered here.
+        else if (EXACT_ID.test(id) || (LISTED_ID.test(id) && !id.startsWith('openvibe'))) {
+            if (entry.type && !AGENT_TYPES.has(String(entry.type))) continue;
+            models.push({ ...modelEntry({ ...entry, id }), free: isFree(entry) });
+        }
     }
     if (!aliases.length && !models.length) return null;
     const order = (a, b) => {
@@ -132,6 +146,8 @@ function parseCatalog(body) {
         return (ai < 0 ? ALIASES.length : ai) - (bi < 0 ? ALIASES.length : bi);
     };
     aliases.sort(order);
+    // The free models first after the aliases (a person can always start one), then AI's own order.
+    models.sort((x, y) => Number(y.free === true) - Number(x.free === true));
     return {
         aliases: aliases.map((a) => a.id),
         models: models.map((m) => m.id),
@@ -144,4 +160,4 @@ function catalogChoices(catalog) {
     return catalog && Array.isArray(catalog.entries) ? catalog.entries : [];
 }
 
-module.exports = { NANO, EXACT_ID, ALIASES, AVAILABILITY, parseCatalog, catalogChoices, usdPerMillion, outputNano, priceDesc, availabilityOf };
+module.exports = { NANO, EXACT_ID, LISTED_ID, AGENT_TYPES, ALIASES, AVAILABILITY, parseCatalog, catalogChoices, usdPerMillion, outputNano, priceDesc, availabilityOf };
