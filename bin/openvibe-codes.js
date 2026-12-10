@@ -348,7 +348,10 @@ async function main() {
         // What this machine has: each CLI, whether it is signed in, and the limit windows it can read. Nothing else:
         // no key, no token, no account name.
         // With each plan's windows asked of its provider (engine/usage.js), the fleet's meters (Link → Bot → Codes).
-        const rows = await probeWithUsage({ home: env.HOME, env });
+        // In the person's sandbox when Link names it (OPENVIBE_SANDBOX, 12-10): the same homes and tools a job there gets,
+        // so a sign-in made through Codes (kept in the sandbox's profile `me`) reads as signed in. Without one, as before.
+        const where = sandboxEnv(env);
+        const rows = await probeWithUsage({ home: where.HOME, env: where });
         if (o.forAgent) {
             for (const r of rows) out(agentOut.line({ event: 'login', id: r.id, installed: !!r.installed, signed_in: !!r.signed_in, windows: r.windows || [] }));
             return 0;
