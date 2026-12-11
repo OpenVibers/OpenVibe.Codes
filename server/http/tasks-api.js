@@ -107,7 +107,10 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
     /** The repository the words name: a Git address in them, or one of the person's recent repositories by its name. */
     async function repoFromWords(subject, text) {
         const hit = GIT_URL.exec(text);
-        if (hit && start.normalizeRepo(hit[0])) return hit[0];
+        // A sentence's own punctuation is not the address's (12-11, Codex: "… run-hello-1210-qa." cloned a repository
+        // with the period in its name and failed). A name may hold dots, never end in one.
+        const url = hit ? hit[0].replace(/[.,;:!?]+$/, '') : '';
+        if (url && start.normalizeRepo(url)) return url;
         let rows = [];
         try { rows = await db.many(`SELECT DISTINCT repo FROM run_tasks WHERE subject = $1 AND repo IS NOT NULL AND repo <> '' AND (mode IS NULL OR mode <> 'openvibe') ORDER BY repo LIMIT 50`, [subject]); } catch { rows = []; }
         const words = String(text).toLowerCase();

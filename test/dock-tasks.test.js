@@ -121,11 +121,14 @@ function assertSummary(s) {
             assert.strictEqual(r.json().id, null, 'something new: no task yet');
             assert.ok(String(r.json().url).startsWith('https://openvibe.space'), r.json().url);
             // A Git address in the words: work on that repository.
-            r = await api('POST', '/tasks', { as: ada, body: { text: 'Add a test for the date parser in https://github.com/octocat/Hello-World', mode: 'make' } });
+            r = await api('POST', '/tasks', { as: ada, body: { text: 'Add a test for the date parser in https://github.com/octocat/Hello-World.', mode: 'make' } });
             assert.ok(r.status === 200 || r.status === 201, r.text);
             assert.match(String(r.json().id), /^tsk_/, 'a task on the named repository');
             let row = await t.ctx.store.db.maybe('SELECT mode, repo FROM run_tasks WHERE id = $1', [r.json().id]);
             assert.strictEqual(row.mode, 'repo');
+            // The sentence's period is not part of the address (12-11: a clone of "…/Hello-World." failed).
+            assert.ok(!/\.$/.test(String(row.repo).replace(/\.git$/, '')), `no trailing period: ${row.repo}`);
+            assert.match(String(row.repo), /octocat\/Hello-World(\.git)?$/);
             // One of yours by its name (the task above made Hello-World one of ada's repositories).
             r = await api('POST', '/tasks', { as: ada, body: { text: 'Now fix the README typo in hello-world', mode: 'make' } });
             assert.ok(r.status === 200 || r.status === 201, r.text);
