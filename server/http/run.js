@@ -359,6 +359,7 @@ ${row.placement_line ? html`<p class="run-placed" data-placement>Placed: ${row.p
 <p class="run-attempt-head"><b>Attempt ${a.n}</b>${a.agent ? html` · ${a.agent}` : ''} <span class="run-pill run-pill-${a.state}">${a.state}</span></p>
 <p class="run-attempt-why" data-why>${a.why || ''}</p>
 ${a.reason ? html`<p class="run-attempt-end" data-end-why>${taskStore.attempts.wordsOf(a.reason)}</p>` : ''}
+${a.reason === 'allowance' || a.reason === 'cap' ? html`<p class="run-attempt-pay" data-pay-switch>${a.reason === 'cap' ? 'Raise the cap' : 'Let your Vibes pay for Codes'} on <a href="https://openvibe.exchange/privacy/spending">your spending switches</a>, then start it again.</p>` : ''}
 </li>`)}</ol>
 ${outcome}
 </section>`;
