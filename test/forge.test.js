@@ -120,6 +120,7 @@ function fakeGit() {
             const start = await t.get('/chat', { as: ada, form: { mode: 'code', repo: 'https://git.openvibe.codes/ada/my-site', text: 'Add a menu page' } });
             assert.match(start.headers.get('location'), /^\/tasks\/tsk_/, start.headers.get('location'));
             const sent = submits[submits.length - 1];
+            assert.strictEqual(sent.args.push && sent.args.push.pull_request, true, 'the composer asks for the pull request it promises');
             assert.strictEqual(sent.args.env.OPENVIBE_GIT_CREDENTIALS, `https://x-access-token:${TOKEN}@git.openvibe.codes`);
             assert.strictEqual(sent.args.env.OPENVIBE_GIT_LOCAL_ROOT, dataDir, 'clones from the disk, not the network');
             const minted = git.st.tokens.pop();

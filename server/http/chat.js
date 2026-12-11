@@ -715,7 +715,9 @@ function createChatRoutes(ctx) {
         const agent = who.agent || '';
         let args;
         const { parseArgs } = require('../../harness/job');
-        const jobInput = (repo, prompt) => JSON.stringify({ repo, prompt, agent: agent || null, ...(who.model ? { model: who.model } : {}), permission: 'edit', ...(b.effort ? { effort: String(b.effort) } : {}) });
+        // A pull request at the end, as the line under the box promises (12-10: Codex's first Run test made its change
+        // and left it uncommitted, because the composer never asked for the push).
+        const jobInput = (repo, prompt) => JSON.stringify({ repo, prompt, agent: agent || null, ...(who.model ? { model: who.model } : {}), permission: 'edit', ...(b.effort ? { effort: String(b.effort) } : {}), push: { pull_request: true } });
         try {
             args = parseArgs(jobInput(repoUrl, text));
         } catch (e) { return back(`Check the repository: ${e.message}.`); }
