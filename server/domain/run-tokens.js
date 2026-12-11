@@ -67,10 +67,14 @@ function envFor({ config, harness, token, provider, ownKey }) {
     const base = cliExchange ? exchangeBase(config) : aiBase(config);
     const credential = ownKey && provider ? `x-openvibe-credential: ${provider}` : null;
     if (ANTHROPIC_HARNESSES.includes(harness)) {
+        // "You start it, your Vibes pay" (12-11, OpenVibe.AI #836): Claude models are past the free tier, so a Claude
+        // harness asks that the person pay; AI charges their Vibes only if they said yes to Codes (capped a run), and
+        // otherwise answers as before. A key of their own still wins (the credential header).
+        const headers = [credential, ownKey ? null : 'x-openvibe-pay: person'].filter(Boolean).join('\n');
         return {
             ANTHROPIC_BASE_URL: base,
             ANTHROPIC_AUTH_TOKEN: token,
-            ...(credential ? { ANTHROPIC_CUSTOM_HEADERS: credential } : {}),
+            ...(headers ? { ANTHROPIC_CUSTOM_HEADERS: headers } : {}),
         };
     }
     // The OpenAI-compatible harnesses: the CLI ones read OPENAI_BASE_URL and OPENAI_API_KEY; Codes' own adapters

@@ -130,6 +130,10 @@ const collect = async (run) => { const out = []; for await (const e of run) out.
             assert.strictEqual(env.ANTHROPIC_BASE_URL, 'https://api.openvibe.exchange');
             assert.strictEqual(env.ANTHROPIC_AUTH_TOKEN, 'run-token');
             assert.strictEqual(env.ANTHROPIC_CUSTOM_HEADERS, 'x-openvibe-credential: anthropic');
+            // 12-11, "you start it, your Vibes pay": with no key of their own, a Claude harness asks that the person pay
+            // (OpenVibe.AI charges their Vibes only if they said yes to Codes).
+            const theirs = envFor({ config, harness, token: 'run-token', provider: 'anthropic', ownKey: false });
+            assert.strictEqual(theirs.ANTHROPIC_CUSTOM_HEADERS, 'x-openvibe-pay: person');
         }
         for (const harness of ['codex', 'opencode', 'command-code', 'aider', 'minimax-code', 'muse']) {
             const env = envFor({ config, harness, token: 'run-token', provider: 'openai', ownKey: true });
