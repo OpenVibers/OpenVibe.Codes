@@ -31,6 +31,7 @@ details[open]>summary .ch-caret{rotate:180deg}
 .ch-result{display:grid;gap:2px;margin:-6px}
 .ch-res-line,.ch-res-fold summary{display:flex;align-items:center;gap:9px;margin:0;padding:9px 10px;border-radius:11px;font-size:14px;min-width:0}
 .ch-res-line.is-bad{color:var(--ch-bad)}
+.ch-res-line>span{min-width:0;overflow-wrap:anywhere}
 .ch-res-fold summary{cursor:pointer;list-style:none}
 .ch-res-fold summary::-webkit-details-marker{display:none}
 .ch-res-fold summary:hover{background:var(--ch-hover)}
