@@ -675,6 +675,28 @@ function giteaHosts(env = process.env) {
 }
 
 /** Push the branch to a Gitea-compatible forge with the machine's credential for it, and open the pull request there. */
+/** The request that proposes a pushed branch: OpenVibe.Git's change, or a Gitea-shaped forge's pull request. */
+function changeRequest({ host, owner, name, branch, base, prompt, token }) {
+    const own = host === 'git.openvibe.codes';
+    const title = String(prompt || '').split('\n')[0].slice(0, 120) || 'OpenVibe.Codes task';
+    const description = `Made with OpenVibe.Codes on the requester's own machine.\n\n${String(prompt || '').slice(0, 4000)}`;
+    const api = `https://${host}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+    return {
+        url: own ? `${api}/changes` : `${api}/pulls`,
+        init: {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'openvibe-codes' },
+            body: JSON.stringify(own ? { title, body: description, base_ref: base, head_ref: branch } : { title, head: branch, base, body: description }),
+        },
+    };
+}
+/** The page of a proposed change: the forge's own address, or OpenVibe.Git's /owner/name/changes/<number>. */
+function changeUrl(doc, { host, owner, name }) {
+    if (!doc || typeof doc !== 'object') return null;
+    if (doc.html_url) return doc.html_url;
+    return host === 'git.openvibe.codes' && doc.number != null ? `https://${host}/${owner}/${name}/changes/${doc.number}` : null;
+}
+
 async function pushForge(dir, job, { env, fetchImpl, base }) {
     const cred = credentialFor(job.repo, env);
     let u;
@@ -703,14 +725,14 @@ async function pushForge(dir, job, { env, fetchImpl, base }) {
         ? `https://${host}/${owner}/${name}/tree?ref=${encodeURIComponent(branch)}`
         : `https://${host}/${owner}/${name}/src/branch/${encodeURIComponent(branch)}` };
     if (job.push.pull_request) {
-        const r = await fetchImpl(`https://${host}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls`, {
-            method: 'POST',
-            headers: { Authorization: `token ${cred.token}`, Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'openvibe-codes' },
-            body: JSON.stringify({ title: job.prompt.split('\n')[0].slice(0, 120), head: branch, base, body: `Made with OpenVibe.Codes on the requester's own machine.\n\n${job.prompt.slice(0, 4000)}` }),
-            signal: AbortSignal.timeout(30_000),
-        }).catch(() => null);
+        // OpenVibe.Git calls a pull request a change (POST …/changes { base_ref, head_ref }) and reads Basic or Bearer
+        // only (12-11: the runner asked for /pulls with "token …", Git saw nobody, and a private repository answered 404);
+        // other forges keep the Gitea shape, which takes Bearer too.
+        const req = changeRequest({ host, owner, name, branch, base, prompt: job.prompt, token: cred.token });
+        const r = await fetchImpl(req.url, { ...req.init, signal: AbortSignal.timeout(30_000) }).catch(() => null);
         const doc = r ? await r.json().catch(() => null) : null;
-        if (r && r.ok && doc && doc.html_url) out.pull_request = doc.html_url;
+        const url = changeUrl(doc, { host, owner, name });
+        if (r && r.ok && url) out.pull_request = url;
         else out.pull_request_error = r ? `${host} answered ${r.status}` : `${host} did not answer`;
     }
     return out;
@@ -1147,4 +1169,4 @@ function resultWriter(emit) {
     };
 }
 
-module.exports = { placeImport, systemBrief, briefPrompt, CONDUCTOR_AGENTS, conductorMcpLauncher, opencodeConfig, gitAuthFor, credentialFor, giteaHosts, pushForge, cloneProblem, runJob, parseArgs, compact, sessionLog, stepInput, resultWriter, scrub, githubRepo, pushTarget, jobEnv, localGitSource, ENV_NAMES, JOB_PROTOCOL, codesToken, conductorMcpConfig, writeAttachments, attachmentPrompt, agentPrompt, jobAttachments };
+module.exports = { changeRequest, changeUrl, placeImport, systemBrief, briefPrompt, CONDUCTOR_AGENTS, conductorMcpLauncher, opencodeConfig, gitAuthFor, credentialFor, giteaHosts, pushForge, cloneProblem, runJob, parseArgs, compact, sessionLog, stepInput, resultWriter, scrub, githubRepo, pushTarget, jobEnv, localGitSource, ENV_NAMES, JOB_PROTOCOL, codesToken, conductorMcpConfig, writeAttachments, attachmentPrompt, agentPrompt, jobAttachments };
