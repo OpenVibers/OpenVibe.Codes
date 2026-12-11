@@ -56,7 +56,7 @@ const REASON_TEXT = {
     context: 'the context grew too big',
     hung: 'it went quiet for too long',
     turns: 'stopped at its turn cap, mid-work',
-    allowance: 'used up the free AI allowance for today',
+    allowance: 'needs your Vibes: the free AI allowance does not cover it',
     cap: 'reached the Vibes cap you set for one task',
 };
 
@@ -80,7 +80,7 @@ function reason(text) {
     // set for one task is reached. Another runner on AI would get the same answer, so these never go to the switch: the
     // task stops and its page links to the person's spending switch (openvibe.exchange/privacy/spending).
     if (/ai\.task_cap_reached|cap you set for one task/i.test(s)) return 'cap';
-    if (/ai\.allowance_spent|free AI allowance (?:for today )?is (?:spent|switched off)|ask again with pay: 'person'/i.test(s)) return 'allowance';
+    if (/ai\.allowance_spent|ai\.free_unavailable|No free model can take this run|free AI allowance (?:for \S+ |for today )?is (?:spent|switched off)|ask again with pay: 'person'/i.test(s)) return 'allowance';
     if (/usage limit|reached your [\w -]*limit|limit (exceeded|reached)|rate.?limit|quota|insufficient[ _]balance|insufficient_quota|plan_allowance_exhausted|out of credits|\b402\b|(?:HTTP(?: status)?|status(?: code)?|Request rejected)\s*[:=(]?\s*429\b/i.test(s)) return 'limit';
     if (/authenticat|log ?in again|run .?cmd login|\b401\b|api key (has )?expired|invalid api key|unauthori[sz]ed|not signed in/i.test(s)) return 'auth';
     if (/at capacity|overloaded|\b529\b|\b503\b|temporarily unavailable|server is busy/i.test(s)) return 'capacity';

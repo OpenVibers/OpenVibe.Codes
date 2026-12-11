@@ -21,6 +21,7 @@ const CASES = [
     ['test failed: expected HTTP 200, got 404', 'error'],
     // OpenVibe.AI's answers for a person's task (12-11): not a runner's limit, so never the switch's business.
     ['API Error: 402 {"code":"ai.allowance_spent","detail":"The free AI allowance for today is spent (100000 of 100000 tokens). It resets at midnight UTC, or use your own key. They let this service spend their Vibes: ask again with pay: \'person\'."}', 'allowance'],
+    ['API Error: 402 {"code":"ai.free_unavailable","detail":"No free model can take this run right now (the ones that can do what it needs are outside the free tier), and the calling service has no budget to cover it."}', 'allowance'],
     ['API Error: 402 {"code":"ai.task_cap_reached","detail":"This task has spent the cap you set for one task (50 Vibes)."}', 'cap'],
 ];
 
