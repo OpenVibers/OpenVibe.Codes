@@ -523,7 +523,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         }
         let args;
         try {
-            args = parseArgs(JSON.stringify({ repo: repoUrl, prompt: text, permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}) }));
+            args = parseArgs(JSON.stringify({ repo: repoUrl, prompt: text, permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}),
+                ...(b.push === false ? {} : { push: { pull_request: b.pull_request !== false } }) }));
         } catch (e) {
             return problem(req, res, 422, 'codes.task_invalid', e.message);
         }
@@ -542,7 +543,10 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
                 args = { ...args, plan: selected.plan, plan_source: selected.source, preset: selected.preset, model_fallbacks: selected.fallbacks };
             } catch (e) { return problem(req, res, e.status || 500, e.code || 'codes.model_plan_invalid', e.message); }
         }
-        const jobInput = (repo, prompt) => JSON.stringify({ repo, prompt, permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}) });
+        // A pull request at the end, as the composer promises (12-11: the page's messenger starts tasks here, and Codex's
+        // Run test on ov-node-01 made its change and left it uncommitted twice); a caller that says push: false keeps it.
+        const jobInput = (repo, prompt) => JSON.stringify({ repo, prompt, permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}),
+            ...(b.push === false ? {} : { push: { pull_request: b.pull_request !== false } }) });
         // The person's computer: Link checks it is theirs and can run coding tasks, then the task is pinned to it.
         let pin = null;
         const machineIn = String(first(b.machine) || '').trim();

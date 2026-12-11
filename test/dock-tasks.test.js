@@ -85,6 +85,16 @@ function assertSummary(s) {
             assert.strictEqual(row.subject, ada.subject);
             const byBearer = await startRepo({ text: 'Fix the off-by-one in the pager.' }, { bearer: adaToken() });
             assert.strictEqual(byBearer.status, 201, byBearer.text);
+            // A pull request at the end, as the composer promises (12-11: Codex's Run test on ov-node-01 left its change
+            // uncommitted twice); a caller that says push: false keeps it.
+            const pushed = await t.ctx.store.db.maybe('SELECT push, pull_request FROM run_tasks WHERE id = $1', [firstId]);
+            assert.deepStrictEqual([pushed.push, pushed.pull_request], [true, true], 'a Dock task pushes and opens a pull request');
+            const job = calls.filter((c) => c[0] === 'submit').pop()[1];
+            assert.strictEqual(job.args.push && job.args.push.pull_request, true, 'the job asks for it');
+            const kept = await startRepo({ text: 'Only look, change nothing.', push: false }, { as: ada });
+            assert.strictEqual(kept.status, 201, kept.text);
+            const keptRow = await t.ctx.store.db.maybe('SELECT push FROM run_tasks WHERE id = $1', [kept.json().id]);
+            assert.strictEqual(keptRow.push, false, 'push: false keeps the change local');
         });
 
         await check('the start is validated like the site: words, mode and repository', async () => {
