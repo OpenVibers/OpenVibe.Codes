@@ -148,7 +148,7 @@ function createRunTokens({ config, store = null, fetchImpl = globalThis.fetch, l
         require('./redact').remember(token);
         // The budget of the token: OpenVibe.AI holds the counter for it. A token with a budget that cannot be
         // registered is not handed out: a run that spends without a cap is a hole in the owner's money.
-        if (budget && (Number(budget.usd) > 0 || Number(budget.tokens) > 0)) await registerBudget(out.jti, budget, out.expiresAt);
+        if (budget && (Number(budget.usd) > 0 || Number(budget.tokens) > 0)) await registerBudget(out.jti, budget, out.expiresAt, task);
         await record({ subject, task, attempt, provider, jti: out.jti, expiresAt: out.expiresAt, budget });
         return out;
     }
@@ -157,7 +157,11 @@ function createRunTokens({ config, store = null, fetchImpl = globalThis.fetch, l
      * Register the budget of a run token with OpenVibe.AI, under the token's jti. The budget is a row there: the
      * holder of the token cannot change it, and only Codes (with its own token) writes it.
      */
-    async function registerBudget(jti, budget, expiresAt) {
+    /**
+     * 12-12 (plan item 17): the budget names the task this token is an attempt of (task_ref codes:<task>), so the person's
+     * Vibes cap at OpenVibe.AI counts the whole task, not each attempt on its own.
+     */
+    async function registerBudget(jti, budget, expiresAt, task = null) {
         if (!jti) throw Object.assign(new Error('the run token has no id, so its budget cannot be registered'), { status: 503, code: 'run_token.budget_unavailable' });
         if (!tokens) throw Object.assign(new Error('Codes has no Network client secret, so it cannot register a run budget'), { status: 503, code: 'run_token.budget_unavailable' });
         const expires = expiresAt ? Math.floor(Date.parse(expiresAt) / 1000) : Math.floor(Date.now() / 1000) + ttl;
@@ -166,7 +170,7 @@ function createRunTokens({ config, store = null, fetchImpl = globalThis.fetch, l
             res = await fetchImpl(`${aiInternal(config)}/api/v1/run-budgets/${encodeURIComponent(jti)}`, {
                 method: 'PUT',
                 headers: { ...(await tokens.authHeaders()), Accept: 'application/json', 'Content-Type': 'application/json' },
-                body: JSON.stringify({ budget_usd: Number(budget.usd) > 0 ? Number(budget.usd) : null, budget_tokens: Number(budget.tokens) > 0 ? Math.round(Number(budget.tokens)) : null, expires_at: expires }),
+                body: JSON.stringify({ budget_usd: Number(budget.usd) > 0 ? Number(budget.usd) : null, budget_tokens: Number(budget.tokens) > 0 ? Math.round(Number(budget.tokens)) : null, expires_at: expires , ...(task && /^[A-Za-z0-9_.:-]{1,160}$/.test(String(task)) ? { task_ref: `codes:${task}` } : {}) }),
                 signal: AbortSignal.timeout(20_000),
             });
         } catch (e) {
