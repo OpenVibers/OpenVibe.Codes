@@ -71,6 +71,8 @@ const { boot, check, done } = require('./helpers/boot');
             assert.strictEqual(registered[0].body.budget_tokens, 1000);
             assert.strictEqual(registered[0].body.budget_usd, 2);
             assert.ok(registered[0].jti, 'the budget is registered under the token\'s own id');
+            // 12-12 (plan item 17): and names its task, so the person's Vibes cap at OpenVibe.AI counts the whole task.
+            assert.strictEqual(registered[0].body.task_ref, `codes:${taskId}`, 'the budget names the task');
         });
 
         await check('the token row keeps the budget, and the attempt knows it', async () => {
