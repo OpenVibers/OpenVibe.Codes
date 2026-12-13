@@ -23,7 +23,7 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
-const { reviewTwoAxes, familyOf } = require('../engine/review');
+const { reviewTwoAxes, familyOf, HARNESS_FAMILY } = require('../engine/review');
 
 const MAX_OUTPUT = 8000;
 const MAX_PATCH = 200000;
@@ -274,11 +274,18 @@ function runTokenOf(jobEnv = {}) {
  * OPENAI_API_KEY is not Codes' to spend at OpenVibe.AI. Without a token there is no second opinion, and the adapter
  * says so rather than pretending one happened.
  */
-function reviewAdapter({ env = {}, jobEnv = {}, fetchImpl = globalThis.fetch, baseUrl, models = [], standards = '' } = {}) {
-    return async function review({ patch = '', summary = '', tests = null, model = null, family = null, prior = [] } = {}) {
+function reviewAdapter({ env = {}, jobEnv = {}, fetchImpl = globalThis.fetch, baseUrl, models = [], standards = '', local = null } = {}) {
+    return async function review({ patch = '', summary = '', tests = null, model = null, family = null, author = null, prior = [] } = {}) {
         // The token the attempt's own harness carries: only the job's own input, under the name C3 gave that harness.
         // The machine's own OPENVIBE_AI_TOKEN names its owner, not this task's person, so it is never spent here.
         const token = runTokenOf(jobEnv);
+        if (!token && typeof local === 'function') {
+            // A task on the person's own signed-in machine (no run token): another family's agent signed in there
+            // reviews it on their own plan. Never Vibes (12-13, the owner). Verification needs OpenVibe.AI: skipped.
+            const reviewed = await reviewTwoAxes({ patch, summary, tests, prior, standards, model, family,
+                ask: (prompt) => local({ prompt, family, author }) });
+            return { ...reviewed, verifications: [], verification_line: 'reviewed on this machine by its own signed-in agent; no verifier pass' };
+        }
         if (!token) {
             const err = new Error('no task token is connected yet, so no model could review this change');
             err.code = 'review.no_token';
@@ -318,6 +325,38 @@ function reviewAdapter({ env = {}, jobEnv = {}, fetchImpl = globalThis.fetch, ba
 }
 
 /**
+ * A reviewer on the person's own machine: an agent CLI signed in there, of another family than the author's (the
+ * chosen family first), run read-only on the review prompt. -> async ({ prompt, family, author }) => { text, model,
+ * family, agent }. Throws review.no_token when no such agent is here, review.local_failed when it could not answer.
+ */
+function localReviewer(harness, { cwd = process.cwd(), timeoutMs = 10 * 60_000, stallMs = 5 * 60_000 } = {}) {
+    if (!harness || typeof harness.run !== 'function' || typeof harness.agents !== 'function') return null;
+    return async function ask({ prompt, family = null, author = null } = {}) {
+        let here = [];
+        try { here = (harness.agents() || []).filter((a) => a && a.available && HARNESS_FAMILY[a.id] && HARNESS_FAMILY[a.id] !== author); } catch { here = []; }
+        here.sort((a, b) => (HARNESS_FAMILY[b.id] === family) - (HARNESS_FAMILY[a.id] === family));
+        const pick = here[0];
+        if (!pick) {
+            const err = new Error('this task ran on your own plan, and no agent of another family is signed in on this machine to review it for free (sign in to another one, e.g. Codex or Claude Code)');
+            err.code = 'review.no_token';
+            throw err;
+        }
+        let final = null;
+        try {
+            const it = harness.run({ prompt, agent: pick.id, permission: 'read', handoff: false, maxAttempts: 1, cwd, timeoutMs, stallMs });
+            for await (const e of it) if (e && e.type === 'result') final = e;
+        } catch (e) { final = { is_error: true, result: (e && e.message) || String(e) }; }
+        if (!final || final.is_error || !String(final.result || '').trim()) {
+            const err = new Error(`${pick.name || pick.id} on this machine could not review this change: ${String((final && final.result) || 'it gave no answer').slice(0, 200)}`);
+            err.code = 'review.local_failed';
+            throw err;
+        }
+        const model = final.model || (pick.agents && pick.agents[0] && pick.agents[0].model) || pick.id;
+        return { text: String(final.result), model, family: HARNESS_FAMILY[pick.id], agent: pick.id };
+    };
+}
+
+/**
  * The adapters, for one repo.
  *
  * @param {object} what
@@ -328,7 +367,7 @@ function reviewAdapter({ env = {}, jobEnv = {}, fetchImpl = globalThis.fetch, ba
  * @param {string} [what.outDir] where the screenshots are written
  * @returns {object} the adapters
  */
-function createProofAdapters({ cwd, env = process.env, jobEnv = {}, fetchImpl = globalThis.fetch, chromePath = null, outDir = null, playwright = null, models = null, startSiteFn = startSite } = {}) {
+function createProofAdapters({ cwd, env = process.env, jobEnv = {}, fetchImpl = globalThis.fetch, chromePath = null, outDir = null, playwright = null, models = null, startSiteFn = startSite, harness = null } = {}) {
     const run = commandRunner({ env });
     run.cwd = cwd;
     const pw = playwright || findPlaywright(env);
@@ -340,7 +379,7 @@ function createProofAdapters({ cwd, env = process.env, jobEnv = {}, fetchImpl = 
         run,
         diff: diffAdapter(run),
         screenshot: screenshotAdapter({ run, playwright: pw, chromePath: chrome, outDir: out, env, fetchImpl, startSiteFn }),
-        review: reviewAdapter({ env, jobEnv, fetchImpl, models: named,
+        review: reviewAdapter({ env, jobEnv, fetchImpl, models: named, local: localReviewer(harness, { cwd }),
             standards: fs.existsSync(path.join(cwd, 'AGENTS.md')) ? fs.readFileSync(path.join(cwd, 'AGENTS.md'), 'utf8').slice(0, 8000) : '' }),
         models: named,
         env,
@@ -348,6 +387,6 @@ function createProofAdapters({ cwd, env = process.env, jobEnv = {}, fetchImpl = 
 }
 
 module.exports = {
-    createProofAdapters, commandRunner, diffAdapter, screenshotAdapter, reviewAdapter,
+    createProofAdapters, commandRunner, diffAdapter, screenshotAdapter, reviewAdapter, localReviewer,
     findPlaywright, shootPage, freePort, waitForSite, startSite,
 };

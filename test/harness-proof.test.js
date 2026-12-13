@@ -12,7 +12,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const {
-    diffAdapter, screenshotAdapter, reviewAdapter, waitForSite, freePort,
+    diffAdapter, screenshotAdapter, reviewAdapter, localReviewer, waitForSite, freePort,
 } = require('../harness/proof');
 const { check, done } = require('./helpers/boot');
 
@@ -196,6 +196,78 @@ const OK = async () => ({ status: 200, ok: true, json: async () => ({ choices: [
         await check('a personal provider key in the environment is not spent as a run token', async () => {
             const review = reviewAdapter({ env: { OPENAI_API_KEY: 'a-personal-key', OPENVIBE_AI_TOKEN: 'the-owner' }, fetchImpl: OK, models: ['deepseek-chat'] });
             await assert.rejects(() => review({ patch: '+x', family: 'anthropic' }), (e) => e.code === 'review.no_token');
+        });
+
+        // 12-13 (the owner: "If it's running on the user's own machine, why would it spend vibes?"): a task on the
+        // person's own plan carries no run token; another family's agent signed in on that machine reviews it, free.
+        const machine = ({ agents, answer = '{"verdict":"approved","summary":"It holds together."}', fail = false }) => {
+            const calls = [];
+            return {
+                calls,
+                agents: () => agents,
+                run: (o) => { calls.push({ agent: o.agent, permission: o.permission, handoff: o.handoff, prompt: o.prompt });
+                    return (async function* events() { yield { type: 'assistant' }; yield { type: 'result', is_error: fail, result: fail ? 'not signed in' : answer }; }()); },
+            };
+        };
+        const noFetch = async () => { throw new Error('OpenVibe.AI must not be called for a review on the person\'s own plan'); };
+
+        await check('a task on the person\'s own plan is reviewed by another family\'s agent signed in there, at no cost', async () => {
+            const m = machine({ agents: [
+                { id: 'claude-code', name: 'Claude Code', available: true, agents: [{ model: 'claude-sonnet-4' }] },
+                { id: 'codex', name: 'Codex', available: true, agents: [{ model: 'gpt-5-codex' }] },
+            ] });
+            const review = reviewAdapter({ env: { OPENVIBE_AI_TOKEN: 'the-machine-owner' }, fetchImpl: noFetch, models: ['gpt-5-codex'], local: localReviewer(m, { cwd: '/tmp' }) });
+            const verdict = await review({ patch: '+x', summary: 'make the button work', model: 'gpt-5-codex', family: 'openai', author: 'anthropic' });
+            assert.strictEqual(verdict.verdict, 'approved');
+            assert.strictEqual(verdict.family, 'openai');
+            assert.strictEqual(verdict.local, true);
+            assert.strictEqual(verdict.cost_usd, 0);
+            assert.strictEqual(m.calls.length, 2, 'both axes: standards and the spec');
+            for (const c of m.calls) {
+                assert.strictEqual(c.agent, 'codex', 'never the author\'s own family');
+                assert.strictEqual(c.permission, 'read', 'the reviewer only reads');
+                assert.strictEqual(c.handoff, false);
+                assert.ok(c.prompt.includes('+x'), 'the reviewer sees the diff');
+            }
+            assert.match(verdict.verification_line, /on this machine/);
+        });
+
+        await check('the chosen family is asked first when more than one other family is signed in', async () => {
+            const m = machine({ agents: [
+                { id: 'codex', available: true, agents: [] },
+                { id: 'antigravity', available: true, agents: [] },
+            ] });
+            const review = reviewAdapter({ fetchImpl: noFetch, local: localReviewer(m) });
+            const verdict = await review({ patch: '+x', model: 'gemini-3-pro', family: 'google', author: 'anthropic' });
+            assert.strictEqual(m.calls[0].agent, 'antigravity');
+            assert.strictEqual(verdict.family, 'google');
+        });
+
+        await check('with no other family signed in, or only ones that are not available, the review is a skip that says what to do', async () => {
+            const only = machine({ agents: [
+                { id: 'claude-code', available: true, agents: [] },
+                { id: 'codex', available: false, agents: [] },
+            ] });
+            const review = reviewAdapter({ fetchImpl: noFetch, local: localReviewer(only) });
+            await assert.rejects(() => review({ patch: '+x', model: 'gpt-5-codex', family: 'openai', author: 'anthropic' }),
+                (e) => e.code === 'review.no_token' && /no agent of another family is signed in/.test(e.message));
+            assert.strictEqual(only.calls.length, 0);
+        });
+
+        await check('a local agent that cannot answer is a skip, never a refusal of the change', async () => {
+            const m = machine({ agents: [{ id: 'codex', name: 'Codex', available: true, agents: [] }], fail: true });
+            const review = reviewAdapter({ fetchImpl: noFetch, local: localReviewer(m) });
+            await assert.rejects(() => review({ patch: '+x', model: 'gpt-5-codex', family: 'openai', author: 'anthropic' }),
+                (e) => e.code === 'review.local_failed' && /Codex on this machine could not review/.test(e.message));
+        });
+
+        await check('a run token still goes to OpenVibe.AI even when an agent is signed in here', async () => {
+            const m = machine({ agents: [{ id: 'codex', available: true, agents: [] }] });
+            const review = reviewAdapter({ jobEnv: { OPENVIBE_AI_TOKEN: 'test-token' }, fetchImpl: OK, local: localReviewer(m) });
+            const verdict = await review({ patch: '+x', model: 'deepseek-chat', family: 'deepseek', author: 'anthropic' });
+            assert.strictEqual(verdict.verdict, 'approved');
+            assert.strictEqual(m.calls.length, 0);
+            assert.notStrictEqual(verdict.local, true);
         });
 
         await check('an OpenAI-compatible harness\'s run token and endpoint are the ones the job carries', async () => {

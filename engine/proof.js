@@ -279,11 +279,11 @@ async function collectProof({ cwd, files = [], adapters = {}, author = null, spe
                 verdict = await adapters.review({
                     patch, summary: spec,
                     tests: tests ? tests.summary : null,
-                    model: chosen.model, family: chosen.family,
+                    model: chosen.model, family: chosen.family, author: family,
                 });
             } catch (e) {
                 // A reviewer that is not connected is a skip, not a failure: the change was not refused, nobody looked.
-                if (e && (e.code === 'review.no_token' || e.code === 'review.no_model')) {
+                if (e && (e.code === 'review.no_token' || e.code === 'review.no_model' || e.code === 'review.local_failed')) {
                     await say({ kind: 'review', label: 'review', ok: true, skipped: true, summary: e.message });
                     return { items, outcome: outcomeOf(items), review: null };
                 }

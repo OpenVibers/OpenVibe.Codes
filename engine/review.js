@@ -179,11 +179,17 @@ async function reviewWithAi({
     axis = null,
     standards = '',
     fetchImpl = globalThis.fetch,
+    ask = null,
 } = {}) {
+    const prompt0 = reviewPrompt({ patch, summary, tests, prior, reviewedHead, head, axis, standards });
+    // 12-13 (the owner: "If it's running on the user's own machine, why would it spend vibes?"): a task on the person's
+    // own signed-in machine carries no run token; an agent of another family signed in there answers instead, on their
+    // own plan. `ask(prompt)` -> { text, model, family }.
+    if (typeof ask === 'function') return reviewLocally({ ask, prompt: prompt0, model, family, prior, reviewedHead, head });
     if (!token) throw new Error('the review needs the task\'s token');
     if (!model) throw new Error('the review needs a model');
     const root = String(baseUrl).replace(/\/+$/, '');
-    const prompt = reviewPrompt({ patch, summary, tests, prior, reviewedHead, head, axis, standards });
+    const prompt = prompt0;
     const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };
     let res = await fetchImpl(`${root}/chat/completions`, {
         method: 'POST', headers, body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }] }),
@@ -227,6 +233,31 @@ async function reviewWithAi({
         raw_findings: read.findings,
         reviewed: !!String(text || '').trim(),
         // The persisted lifecycle: ACTIVE/RESOLVED records and the addressed/reappeared/still open/new line.
+        findings: ledger.findings,
+        lifecycle: ledger.lifecycle,
+        lifecycle_line: lifecycleLine(ledger.lifecycle),
+    };
+}
+
+/** The review by an agent on the person's own machine: the same prompt and reading, no token and no cost. */
+async function reviewLocally({ ask, prompt, model, family, prior = [], reviewedHead = null, head = null }) {
+    const answer = await ask(prompt);
+    const text = String((answer && answer.text) || '');
+    const read = readReview(text);
+    const ledger = text.trim() ? fromReview(text, prior) : { findings: Array.isArray(prior) ? prior : [], lifecycle: null, line: null };
+    const ran = (answer && answer.model) || model || null;
+    return {
+        family: (answer && answer.family) || familyOf(ran) || family || null,
+        model: ran,
+        requested_model: model || ran,
+        local: true,
+        ...(answer && answer.agent ? { agent: answer.agent } : {}),
+        ...(reviewedHead && head ? { reviewed_head: reviewedHead, head } : {}),
+        cost_usd: 0,
+        verdict: read.verdict,
+        summary: read.summary.trim().split(/\s+/).slice(0, 400).join(' '),
+        raw_findings: read.findings,
+        reviewed: !!text.trim(),
         findings: ledger.findings,
         lifecycle: ledger.lifecycle,
         lifecycle_line: lifecycleLine(ledger.lifecycle),
