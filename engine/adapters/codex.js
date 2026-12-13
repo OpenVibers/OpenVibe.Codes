@@ -34,9 +34,18 @@ const SANDBOX = { read: 'read-only', edit: 'workspace-write', full: 'danger-full
  * @param {string[]} [ctx.config] extra -c key=value overrides
  * @returns {{cmd: string, argv: string[], env: object, stdin: string|null}} what to run
  */
+/**
+ * Inside OpenVibe Link's job sandbox on Linux (every Link job has OPENVIBE_JOB_ID): that sandbox refuses new namespaces by
+ * design (its seccomp filter), so Codex's own bubblewrap sandbox cannot start there, and every command failed before it ran
+ * (12-13, ov-node-01: "cat .openvibe/OPENVIBE.md failed before execution because Bubblewrap could not create a user
+ * namespace"). Link's sandbox is the boundary there (a private root thrown away after the job, its own network namespace,
+ * the seccomp allowlist), so Codex runs without a second one inside it.
+ */
+const insideLinkSandbox = (env = process.env, platform = process.platform) => platform === 'linux' && !!env.OPENVIBE_JOB_ID;
+
 function build(ctx = {}) {
     const effort = effortFor('codex', ctx.effort);
-    const sandbox = SANDBOX[ctx.permission] || SANDBOX.read;
+    const sandbox = insideLinkSandbox(ctx.env || process.env, ctx.platform || process.platform) ? 'danger-full-access' : (SANDBOX[ctx.permission] || SANDBOX.read);
     const argv = ['exec'];
     if (ctx.resume) {
         // A resume takes its own flag set: no -C, no -s, no --add-dir. The sandbox and the extra writable roots go in
@@ -159,4 +168,4 @@ function feed({ model, onEvent }) {
 
 const codex = { id: 'codex', name: 'Codex', kind: 'cli', bin: 'codex', portal: 'cx-run.sh', effortLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], build, feed, SANDBOX };
 
-module.exports = { codex, SANDBOX, TOOL_NAMES };
+module.exports = { insideLinkSandbox, codex, SANDBOX, TOOL_NAMES };
