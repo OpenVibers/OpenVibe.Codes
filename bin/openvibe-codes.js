@@ -493,6 +493,8 @@ async function main() {
             jobEnv: (({ OPENVIBE_GIT_CREDENTIALS: _drop, ...rest }) => rest)(wanted),
             // The models this machine can offer a reviewer: the catalog's own.
             models: (jobHarness.agents() || []).flatMap((a) => (a.agents || []).map((x) => x.model)).filter(Boolean),
+            // A task on the person's own plan (no run token): another family's agent signed in here reviews it, free.
+            harness: jobHarness,
         });
         await runJob({ input, harness: jobHarness, emit: out, writeResult: resultWriter(out), proof, env: { ...forAgents, ...(gitCredentials ? { OPENVIBE_GIT_CREDENTIALS: gitCredentials } : {}) } });
         return 0;
