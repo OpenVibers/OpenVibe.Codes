@@ -26,6 +26,37 @@
     var NEEDLE = new TextEncoder().encode('"compact_boundary"');
     var MAX_SEND = 40 * 1024 * 1024;
 
+    // The send, with the network's own upload meter (openvibe-shared ov-upload.js, loaded by the navbar) while the
+    // packed file goes up: a 40 MB session sent with no sign of life (12-13). Without the meter it sends the same way.
+    var meterEl = null, meter = null;
+    function meterFor() {
+        if (meter || !window.OVUpload || typeof window.OVUpload.progress !== 'function') return meter;
+        meterEl = document.createElement('div');
+        drop.insertAdjacentElement('afterend', meterEl);
+        meter = window.OVUpload.progress(meterEl, { compact: true, labels: { processing: 'Reading the session' } });
+        return meter;
+    }
+    function sendPacked(url, body, headers) {
+        return new Promise(function (resolve, reject) {
+            var m = meterFor();
+            var xhr = new XMLHttpRequest();
+            xhr.open('POST', url);
+            xhr.withCredentials = true;
+            Object.keys(headers).forEach(function (k) { xhr.setRequestHeader(k, headers[k]); });
+            xhr.upload.onprogress = function (e) { if (m && e.lengthComputable) m.update({ state: 'sending', done: e.loaded, total: e.total }); };
+            xhr.upload.onload = function () { if (m) m.update({ state: 'processing', done: body.size, total: body.size }); };
+            xhr.onload = function () {
+                var json = null;
+                try { json = JSON.parse(xhr.responseText); } catch (e) { json = null; }
+                var ok = xhr.status >= 200 && xhr.status < 300;
+                if (m) m.update(ok ? { state: 'done', message: 'Imported.' } : { state: 'failed', message: (json && (json.detail || json.title)) || 'That file could not be imported.' });
+                resolve({ ok: ok, json: json });
+            };
+            xhr.onerror = function () { if (m) m.update({ state: 'failed', message: 'The connection dropped.' }); reject(new Error('the connection dropped')); };
+            xhr.send(body);
+        });
+    }
+
     function say(text, href) {
         status.textContent = text;
         if (href) {
@@ -91,11 +122,9 @@
             var body = await gzip(part);
             if (body.size > MAX_SEND) { say('Even packed, this is over 40 MB. Compact the session first (/compact), or use the command above.'); return; }
             say('Sending…');
-            var res = await fetch('/api/v1/sessions/imports', {
-                method: 'POST', credentials: 'same-origin', body: body,
-                headers: { 'Content-Type': 'application/octet-stream', Accept: 'application/json', 'X-OV-Filename': file.name.replace(/[^A-Za-z0-9._ -]/g, '').slice(0, 120) },
-            });
-            var json = await res.json().catch(function () { return null; });
+            var res = await sendPacked('/api/v1/sessions/imports', body,
+                { 'Content-Type': 'application/octet-stream', Accept: 'application/json', 'X-OV-Filename': file.name.replace(/[^A-Za-z0-9._ -]/g, '').slice(0, 120) });
+            var json = res.json;
             if (!res.ok) { say((json && (json.detail || json.title)) || 'That file could not be imported.'); return; }
             say('Imported "' + json.import.title + '".', json.continue_url || ('/conductor?import=' + json.import.id));
             setTimeout(function () { window.location.reload(); }, 2500);
