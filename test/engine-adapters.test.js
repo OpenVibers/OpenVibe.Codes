@@ -115,8 +115,15 @@ function dry(adapter, ctx = {}) {
         assert.equal(d.argv[d.argv.length - 1], '-', 'the prompt comes on stdin');
         assert.equal(d.stdin, 'do the thing');
         // A read-only job stays in Codex's own sandbox.
-        assert.ok(dry(codex, { permission: 'read' }).argv.includes('read-only'));
-        assert.ok(dry(codex, { permission: 'full' }).argv.includes('danger-full-access'));
+        assert.ok(dry(codex, { permission: 'read', env: {}, platform: 'linux' }).argv.includes('read-only'));
+        assert.ok(dry(codex, { permission: 'full', env: {} }).argv.includes('danger-full-access'));
+        // 12-13 (ov-node-01: "Bubblewrap could not create a user namespace"): inside Link's Linux job sandbox, which refuses
+        // new namespaces, Codex runs without a second sandbox of its own; Link's is the boundary. Elsewhere, unchanged.
+        const inLink = { OPENVIBE_JOB_ID: 'job-1' };
+        assert.ok(dry(codex, { permission: 'read', env: inLink, platform: 'linux' }).argv.includes('danger-full-access'), 'inside Link on Linux');
+        assert.ok(!dry(codex, { permission: 'read', env: inLink, platform: 'linux' }).argv.includes('read-only'));
+        assert.ok(dry(codex, { permission: 'read', env: inLink, platform: 'darwin' }).argv.includes('read-only'), 'a Mac keeps its own (Seatbelt needs no namespace)');
+        assert.ok(dry(codex, { resume: 't', permission: 'edit', env: inLink, platform: 'linux', cwd: '/tmp/work' }).argv.includes('sandbox_mode=danger-full-access'), 'a resume too');
     });
 
     await check('Codex on a resume: the same session, its own flag set', () => {
