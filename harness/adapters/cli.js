@@ -120,12 +120,21 @@ const CODEX_TOOL = (it) => {
     if (it.type === 'web_search') return ['WebSearch', { query: it.query || '' }];
     return [`codex:${it.type || 'item'}`, {}];
 };
+/**
+ * Inside OpenVibe Link's job sandbox on Linux (every Link job has OPENVIBE_JOB_ID), which refuses new namespaces by design:
+ * Codex's own bubblewrap sandbox cannot start there, and every command failed before it ran (12-13, ov-node-01: "bwrap
+ * could not create a user namespace"; runner 0.22.0 fixed only the engine's adapter, and `openvibe-codes job` runs this
+ * one). Link's sandbox is the boundary there, so Codex runs without a second one; a Mac and anything outside Link keep it.
+ */
+const insideLinkSandbox = (env = process.env, platform = process.platform) => platform === 'linux' && !!env.OPENVIBE_JOB_ID;
+
 const codex = {
     id: 'codex', name: 'Codex', kind: 'cli', bin: 'codex',
     start(t, ctx = {}) {
-        const sandbox = { read: 'read-only', edit: 'workspace-write', full: 'danger-full-access' }[t.permission] || 'read-only';
+        const inLink = insideLinkSandbox({ ...process.env, ...(ctx.env || {}) }, ctx.platform || process.platform);
+        const sandbox = inLink ? 'danger-full-access' : ({ read: 'read-only', edit: 'workspace-write', full: 'danger-full-access' }[t.permission] || 'read-only');
         const args = t.resume
-            ? ['exec', 'resume', t.resume, '--json', '--skip-git-repo-check']
+            ? ['exec', 'resume', t.resume, '--json', '--skip-git-repo-check', ...(inLink ? ['-c', 'sandbox_mode="danger-full-access"'] : [])]
             : ['exec', '--json', '--skip-git-repo-check', '-C', t.cwd, '-s', sandbox];
         if (t.model) args.push('-m', t.model);
         { const effort = effortFor('codex', t.effort); if (effort) args.push('-c', `model_reasoning_effort="${effort}"`); }
@@ -546,4 +555,4 @@ const claudeOther = {
     },
 };
 
-module.exports = { claudeCode, claudeOther, codex, opencode, commandCode, aider, minimaxCode, muse, antigravity, jsonLines, versionOf };
+module.exports = { insideLinkSandbox, claudeCode, claudeOther, codex, opencode, commandCode, aider, minimaxCode, muse, antigravity, jsonLines, versionOf };
