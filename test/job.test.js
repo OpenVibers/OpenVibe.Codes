@@ -11,7 +11,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync, spawnSync } = require('child_process');
-const { runJob, parseArgs, compact, sessionLog, scrub, githubRepo, JOB_PROTOCOL } = require('../harness/job');
+const { runJob, commitLeft, headOf, parseArgs, compact, sessionLog, scrub, githubRepo, JOB_PROTOCOL } = require('../harness/job');
 const { check, done } = require('./helpers/boot');
 
 const sh = (cwd, ...args) => execFileSync('git', args, { cwd, env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
@@ -112,6 +112,44 @@ function fakeHarness({ fail = false } = {}) {
         assert.deepStrictEqual(fs.readdirSync(tmp), [], 'the scratch directory is gone');
         // The source repository is untouched.
         assert.strictEqual(fs.readFileSync(path.join(src.dir, 'README.md'), 'utf8'), '# Demo\n');
+    });
+
+    await check('an agent that commits its own work still changed files: they are reported, reviewed and pushable (12-13)', async () => {
+        // ov-node-01, 12-13: the agent committed hello.txt on a branch of its own; the index then matched HEAD, the task
+        // said "No files changed", the review had nothing and the push step's commit failed with nothing to commit.
+        const src = repository();
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-tmp-'));
+        const committing = {
+            run(opts) {
+                return (async function* run() {
+                    yield { type: 'system', subtype: 'init', agent: 'claude-code', model: 'test-model' };
+                    fs.writeFileSync(path.join(opts.cwd, 'hello.txt'), 'hello\n');
+                    sh(opts.cwd, 'checkout', '-q', '-b', 'agent-own-branch');
+                    sh(opts.cwd, 'add', '-A');
+                    sh(opts.cwd, '-c', 'user.name=Agent', '-c', 'user.email=agent@example.test', 'commit', '-q', '-m', 'agent commit');
+                    yield { type: 'result', is_error: false, result: 'Committed hello.txt.', duration_ms: 10, total_cost_usd: 0 };
+                })();
+            },
+        };
+        const doc = await runJob({ input: JSON.stringify({ repo: src.url, prompt: 'Add hello.txt' }), harness: committing, emit: () => {}, writeResult: () => {}, env, tmp });
+        assert.strictEqual(doc.ok, true, JSON.stringify(doc).slice(0, 300));
+        assert.deepStrictEqual(doc.files, [{ path: 'hello.txt', added: 1, removed: 0 }], 'the committed file counts');
+        assert.ok(doc.patch.includes('+hello'), 'and its patch is the one reviewed');
+        // The push step commits only what is left: nothing after the agent's own commit, something after a plain edit.
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-left-'));
+        sh(dir, 'init', '-q', '-b', 'main');
+        fs.writeFileSync(path.join(dir, 'a.txt'), 'a\n');
+        sh(dir, 'add', '-A');
+        sh(dir, '-c', 'user.name=T', '-c', 'user.email=t@example.test', 'commit', '-q', '-m', 'a');
+        const who = { GIT_AUTHOR_NAME: 'C', GIT_AUTHOR_EMAIL: 'c@example.test', GIT_COMMITTER_NAME: 'C', GIT_COMMITTER_EMAIL: 'c@example.test' };
+        const head = await headOf(dir);
+        assert.strictEqual(await commitLeft(dir, 'nothing', who), false, 'nothing left: no commit, no error');
+        assert.strictEqual(await headOf(dir), head);
+        fs.writeFileSync(path.join(dir, 'b.txt'), 'b\n');
+        assert.strictEqual(await commitLeft(dir, 'b', who), true);
+        assert.notStrictEqual(await headOf(dir), head, 'a plain edit is committed');
+        assert.strictEqual(await headOf(path.join(dir, 'no-such-folder')), null);
+        fs.rmSync(dir, { recursive: true, force: true });
     });
 
     await check('a conversation\'s next turn starts from the work of the turns before it (L31 CH4)', async () => {

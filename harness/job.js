@@ -474,16 +474,34 @@ function sessionLog(lines) {
     return kept;
 }
 
-/** What changed: per-file counts and the patch (new files included), cut to fit the result channel. */
-async function changes(dir) {
+/**
+ * What changed: per-file counts and the patch (new files included), cut to fit the result channel. Measured against
+ * since, the commit the agent started from, when there is one (12-13, ov-node-01: the agent committed its own work, the
+ * index then matched HEAD, and the task said "No files changed", so nothing was reviewed or pushed).
+ */
+async function changes(dir, since = null) {
     await git(['add', '-A'], { cwd: dir });
-    const numstat = await git(['diff', '--cached', '--numstat'], { cwd: dir });
+    const from = since ? [since] : [];
+    const numstat = await git(['diff', '--cached', '--numstat', ...from], { cwd: dir });
     const files = numstat.split('\n').filter(Boolean).slice(0, 500).map((line) => {
         const [added, removed, ...p] = line.split('\t');
         return { path: p.join('\t'), added: added === '-' ? null : Number(added), removed: removed === '-' ? null : Number(removed) };
     });
-    const patch = files.length ? await git(['diff', '--cached', '--no-color'], { cwd: dir }) : '';
+    const patch = files.length ? await git(['diff', '--cached', '--no-color', ...from], { cwd: dir }) : '';
     return { files, patch: patch.length > MAX_PATCH ? patch.slice(0, MAX_PATCH) : patch, patch_truncated: patch.length > MAX_PATCH };
+}
+
+/** The commit a folder is at, or null (not a repository, or no commit yet). */
+async function headOf(dir) {
+    try { return (await git(['rev-parse', '--verify', 'HEAD'], { cwd: dir })).trim() || null; } catch { return null; }
+}
+
+/** Commit what is left uncommitted; an agent may have committed its work already, and then there is nothing to add. */
+async function commitLeft(dir, message, who) {
+    if (!(await git(['status', '--porcelain'], { cwd: dir })).trim()) return false;
+    await git(['add', '-A'], { cwd: dir });
+    await git(['commit', '-m', message], { cwd: dir, env: who });
+    return true;
 }
 
 /** github.com/<owner>/<name> of an https URL, or null. */
@@ -718,7 +736,7 @@ async function pushForge(dir, job, { env, fetchImpl, base }) {
         GIT_COMMITTER_NAME: env.GIT_AUTHOR_NAME || 'OpenVibe.Codes', GIT_COMMITTER_EMAIL: env.GIT_AUTHOR_EMAIL || 'codes@openvibe.codes',
     };
     await git(['checkout', '-b', branch], { cwd: dir });
-    await git(['commit', '-m', job.prompt.split('\n')[0].slice(0, 72) || 'OpenVibe.Codes task'], { cwd: dir, env: who });
+    await commitLeft(dir, job.prompt.split('\n')[0].slice(0, 72) || 'OpenVibe.Codes task', who);
     await git(['push', job.repo, `HEAD:refs/heads/${branch}`], { cwd: dir, timeout: 180_000, env: auth });
     const own = host === 'git.openvibe.codes';
     const out = { pushed: true, branch, branch_url: own
@@ -763,7 +781,7 @@ async function pushBranch(dir, job, { env, fetchImpl, base }) {
     // A follow-up is already on the PR branch it cloned (branch === ref === base): committing there and pushing
     // (never forced, so a branch someone rewrote meanwhile is rejected, not overwritten).
     if (branch !== base) await git(['checkout', '-b', branch], { cwd: dir });
-    await git(['commit', '-m', job.prompt.split('\n')[0].slice(0, 72) || 'OpenVibe.Codes task'], { cwd: dir, env: who });
+    await commitLeft(dir, job.prompt.split('\n')[0].slice(0, 72) || 'OpenVibe.Codes task', who);
     await git(['push', remoteUrl, `HEAD:refs/heads/${branch}`], { cwd: dir, timeout: 180_000 });
     const out = { pushed: true, branch, branch_url: `https://github.com/${gh.owner}/${gh.name}/tree/${encodeURIComponent(branch)}` };
     if (job.push.pull_request) {
@@ -993,12 +1011,14 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                 say({ t: 'step', text: `Code mode: the agent works in scripts${strict ? '' : ' beside its own tools'} (${permission})` });
             }
         }
+        // The commit the agent starts from: what it changes is measured from here, committed by it or not.
+        const startedAt = job.kind === 'code' ? await headOf(work) : null;
         const run = job.plan ? {
             runId: job.taskId || 'plan',
             async *[Symbol.asyncIterator]() {
                 yield await runModelPlan({
                     plan: job.plan, task: agentPrompt(job, work), harness, cwd: work,
-                    diff: async () => (await changes(work)).patch,
+                    diff: async () => (await changes(work, startedAt)).patch,
                     say, compact, permission: job.permission, sandboxed: !!env.OPENVIBE_JOB_ID,
                 });
             },
@@ -1068,7 +1088,7 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         // The session the next message resumes: a conductor's turn ends, its conversation does not.
         if (job.kind === 'conductor' && last && last.session_id) result.session = String(last.session_id).slice(0, 200);
         // A conductor works in the owner's own folder: its changes are theirs, not a patch for a pull request.
-        Object.assign(result, job.kind === 'code' ? await changes(work) : { files: [], patch: '', patch_truncated: false });
+        Object.assign(result, job.kind === 'code' ? await changes(work, startedAt) : { files: [], patch: '', patch_truncated: false });
         if (checkpoints) {
             try {
                 checkpoints.capture('final');
@@ -1169,4 +1189,4 @@ function resultWriter(emit) {
     };
 }
 
-module.exports = { changeRequest, changeUrl, placeImport, systemBrief, briefPrompt, CONDUCTOR_AGENTS, conductorMcpLauncher, opencodeConfig, gitAuthFor, credentialFor, giteaHosts, pushForge, cloneProblem, runJob, parseArgs, compact, sessionLog, stepInput, resultWriter, scrub, githubRepo, pushTarget, jobEnv, localGitSource, ENV_NAMES, JOB_PROTOCOL, codesToken, conductorMcpConfig, writeAttachments, attachmentPrompt, agentPrompt, jobAttachments };
+module.exports = { commitLeft, headOf, changeRequest, changeUrl, placeImport, systemBrief, briefPrompt, CONDUCTOR_AGENTS, conductorMcpLauncher, opencodeConfig, gitAuthFor, credentialFor, giteaHosts, pushForge, cloneProblem, runJob, parseArgs, compact, sessionLog, stepInput, resultWriter, scrub, githubRepo, pushTarget, jobEnv, localGitSource, ENV_NAMES, JOB_PROTOCOL, codesToken, conductorMcpConfig, writeAttachments, attachmentPrompt, agentPrompt, jobAttachments };
