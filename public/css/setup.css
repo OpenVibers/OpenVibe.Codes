@@ -115,6 +115,6 @@ html[data-ov-motion="off"] .c4-signin-live, html[data-ov-motion="off"] .c4-signi
 .c4-home-log { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-secondary, #a9b6cb); overflow-wrap: anywhere; }
 .c4-home-log li { animation: c4-home-line .24s ease-out both; }
 .c4-home-log li:last-child { color: var(--c4-ink, inherit); }
-.c4-signin-say.is-bad { color: var(--danger, #ef4444); }
+.c4-signin-say.is-bad { color: var(--danger-text, var(--danger, #ef4444)); }
 @keyframes c4-home-line { from { opacity: 0; transform: translateY(calc(6px * var(--ov-move, 1))); } }
 html[data-ov-motion=off] .c4-home-log li { animation: none; }
