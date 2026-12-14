@@ -392,7 +392,13 @@ function createChatRoutes(ctx) {
         const [word, tone] = stateOf(row);
         const fold = (icon, head, body) => `<details class="ch-res-fold"><summary>${ico(icon)}${head}${ico('chevron', 'ch-caret')}</summary>${body}</details>`;
         const parts = [];
-        if (tone === 'bad') parts.push(`<p class="ch-res-line is-bad">${ico('bad')}<span><b>${esc(word)}</b> ${esc(require('./outcome-words').peopleNote(word, row.outcome_note || row.error || ''))}</span></p>`);
+        if (tone === 'bad') {
+            const note = row.outcome_note || row.error || '';
+            const words = require('./outcome-words');
+            parts.push(`<p class="ch-res-line is-bad">${ico('bad')}<span><b>${esc(word)}</b> ${esc(words.peopleNote(word, note))}</span></p>`);
+            // An AI refusal in words above; its status and code here, folded (UI note #824).
+            if (words.aiReason(note)) parts.push(`<details class="ch-why"><summary>Details</summary><pre tabindex="0">${esc(String(note).trim())}</pre></details>`);
+        }
         if (files.length || patch) {
             const added = files.reduce((n, f) => n + (Number(f.added) || 0), 0), removed = files.reduce((n, f) => n + (Number(f.removed) || 0), 0);
             parts.push(fold('files', `<b>${files.length} file${files.length === 1 ? '' : 's'} changed</b><span class="ch-add">+${added}</span><span class="ch-del">−${removed}</span>`,

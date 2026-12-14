@@ -95,6 +95,20 @@ const TASK3 = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FAX';
             assert.ok(!page.text.includes('/run/tasks/' + TASK), 'no panel links back to Run');
         });
 
+        await check('a task that did not finish says why in plain words, the code in Details (UI note #824)', async () => {
+            const T4 = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FAZ';
+            const raw = 'HTTP 402 ai.allowance_spent: The free AI allowance for today is spent (200000 of 200000 tokens). It resets at midnight UTC, or use your own key.';
+            await db.exec(`INSERT INTO run_tasks (id, subject, project_id, repo, ref, prompt, agent, state, result, outcome, outcome_note, created_at, updated_at)
+                VALUES ($1,$2,'prj_01ARZ3NDEKTSV4RRFFQ69G5FAW','https://github.com/OpenVibers/OpenVibe.Codes','main','Fix the footer','codex','failed','{}'::jsonb,'unfinished',$3,$4,$4)`,
+                [T4, ada.subject, raw, Date.now()]);
+            const page = await t.get(`/tasks/${T4}`, { as: ada });
+            assert.strictEqual(page.status, 200, page.text.slice(0, 200));
+            const line = (/<p class="ch-res-line is-bad">[\s\S]*?<span><b>[^<]*<\/b> ([\s\S]*?)<\/span><\/p>/.exec(page.text) || [])[1] || '';
+            assert.match(line, /^Today(&#39;|&#x27;|')s free AI is used up\. It comes back at midnight UTC; run it on your own plan or key meanwhile\.$/, `the reason in words: ${line}`);
+            assert.ok(!/ai\.allowance_spent|HTTP 402/.test(line), 'no code or status in the reason');
+            assert.match(page.text, /<details class="ch-why"><summary>Details<\/summary><pre[^>]*>HTTP 402 ai\.allowance_spent/, 'the code and status are in Details');
+        });
+
         await check('a task without proof says so instead of pretending', async () => {
             const page = await t.get(`/tasks/${TASK2}`, { as: ada });
             assert.strictEqual(page.status, 200);
