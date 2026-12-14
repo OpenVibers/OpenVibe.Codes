@@ -82,7 +82,7 @@ const { createPlacementContext } = require('./domain/placement-context');
 const { createGitHub } = require('./domain/github');
 const { createUsage } = require('./domain/usage');
 const { assetVersion, send } = require('./render/layout');
-const { html } = require('./render/html');
+const { html, raw } = require('./render/html');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const VERSION = require('../package.json').version;
@@ -412,7 +412,16 @@ async function createApp(opts = {}) {
     app.use(c4Routes);
     app.use(pageRoutes);
     app.use(createRunRoutes({ config, store, sso, harnesses, run, tasks, sessions, keys, sharing, races: ctx.races, fleet, aiCatalog, fetchImpl: fetchImpl || globalThis.fetch, log }));
-    app.use((req, res) => send(res, 404, { viewer: req.viewer, config, path: req.originalUrl, title: 'Not found', body: html`<h1>Not found</h1><p>No page here. Try <a href="/harnesses">the agents</a>, <a href="/improve">Improve OpenVibe</a>, or the developer platform at <a href="https://openvibe.services">openvibe.services</a>.</p>` }));
+    // The shared not-found card (12-13, the owner, of a not-found page on a phone: "the button styles are lame, need icons,
+    // and the overall layout and design for these kinda pages needs overhaul").
+    app.use((req, res) => send(res, 404, { viewer: req.viewer, config, path: req.originalUrl, title: 'Page not found', styles: ['kit.css'],
+        body: html`${raw(require('openvibe-shared/kit').gone({
+            status: 404, title: 'Page not found', icon: 'link-off',
+            text: 'Nothing lives at this address on OpenVibe.Codes. The link may be old or mistyped.',
+            actions: [{ href: '/harnesses', label: 'The agents', icon: 'user' }, { href: '/improve', label: 'Improve OpenVibe', icon: 'code' }, { href: 'https://openvibe.services', label: 'Developer platform', icon: 'link' }],
+            search: { action: '/improve', name: 'q', placeholder: 'Find a repository', label: 'Find a repository' },
+            report: { href: 'https://openvibe.help/tickets/new?site=openvibe.codes', label: 'Report a broken link' },
+        }))}` }));
 
     // eslint-disable-next-line no-unused-vars
     app.use((err, req, res, _next) => {
