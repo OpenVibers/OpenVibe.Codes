@@ -201,6 +201,18 @@ function createC4Routes(ctx) {
         return `<div class="c4-chips" aria-label="Task details">${chips.join('')}</div>`;
     };
 
+    /** Why a task or a turn did not finish: an AI refusal in words, its status and code in Details (UI note #824). */
+    const plainReason = (text) => {
+        const t = String(text || '').trim();
+        const ai = require('./outcome-words').aiReason(t);
+        return ai ? { words: ai, raw: t } : { words: t, raw: null };
+    };
+    const reasonWords = (text, fallback) => esc(plainReason(text).words || fallback);
+    const reasonDetails = (text) => {
+        const r = plainReason(text);
+        return r.raw ? `<details class="c4-why"><summary>Details</summary><pre tabindex="0" class="c4-code c4-code-small">${esc(r.raw)}</pre></details>` : '';
+    };
+
     // ── The outcome row: one calm row, with pill actions ────────────────────────────────────────────────────────
     const outcomeRow = (row) => {
         const hasOutcome = row.outcome === 'unfinished' || Boolean(row.error);
@@ -208,7 +220,7 @@ function createC4Routes(ctx) {
         const prompt = encodeURIComponent(row.prompt || '');
         const retry = `/run?prompt=${prompt}&repo=${encodeURIComponent(row.repo || '')}&agent=${encodeURIComponent(row.agent || '')}`;
         const switchAgent = `/run?prompt=${prompt}&repo=${encodeURIComponent(row.repo || '')}`;
-        return `<div class="c4-outcome" data-c4-outcome><span class="c4-obadge" aria-hidden="true">${icon('<path d="m18 6-12 12M6 6l12 12"/>')}</span><div class="c4-outcome-copy"><b>Didn't finish</b><span data-outcome-reason>${esc(row.outcome_note || row.error || 'The task stopped before it was complete.')}</span></div><div class="c4-outcome-actions"><a class="c4-opill c4-opill-primary" href="${retry}">${icon('<path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.6 9a7 7 0 0 1 11.7-2L20 12M4 12l2.7 5a7 7 0 0 0 11.7-2"/>')}<span>Retry</span></a><a class="c4-opill" href="${switchAgent}">${icon('<path d="m16 3 4 4-4 4M4 7h16M8 21l-4-4 4-4m12 4H4"/>')}<span>Switch</span></a><a class="c4-opill" href="/tasks">${icon('<path d="m5 12 4 4L19 6"/>')}<span>Fine</span></a></div></div>`;
+        return `<div class="c4-outcome" data-c4-outcome><span class="c4-obadge" aria-hidden="true">${icon('<path d="m18 6-12 12M6 6l12 12"/>')}</span><div class="c4-outcome-copy"><b>Didn't finish</b><span data-outcome-reason>${reasonWords(row.outcome_note || row.error, 'The task stopped before it was complete.')}</span>${reasonDetails(row.outcome_note || row.error)}</div><div class="c4-outcome-actions"><a class="c4-opill c4-opill-primary" href="${retry}">${icon('<path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.6 9a7 7 0 0 1 11.7-2L20 12M4 12l2.7 5a7 7 0 0 0 11.7-2"/>')}<span>Retry</span></a><a class="c4-opill" href="${switchAgent}">${icon('<path d="m16 3 4 4-4 4M4 7h16M8 21l-4-4 4-4m12 4H4"/>')}<span>Switch</span></a><a class="c4-opill" href="/tasks">${icon('<path d="m5 12 4 4L19 6"/>')}<span>Fine</span></a></div></div>`;
     };
 
     /** One proof line: a calm row that folds out to its detail. ok / skipped / failed is on the row itself. */
@@ -343,7 +355,7 @@ ${pr.problem ? `<p class="c4-hint">${esc(pr.problem.detail)}</p>` : `<dl class="
             ? `<p class="c4-turn-files">${m.attachments.map((a) => `<a class="c4-chip" href="/api/v1/tasks/${encodeURIComponent(taskId)}/messages/${encodeURIComponent(m.id)}/attachments/${m.attachments.indexOf(a)}" rel="noopener">${esc(a.name)}</a>`).join('')}</p>`
             : '';
         const answer = m.result && m.result.summary ? `<pre class="c4-turn-answer" tabindex="0">${esc(m.result.summary)}</pre>` : '';
-        const error = m.error ? `<p class="c4-turn-error">${esc(m.error)}</p>` : '';
+        const error = m.error ? `<p class="c4-turn-error">${reasonWords(m.error, '')}</p>${reasonDetails(m.error)}` : '';
         // Which agent answered: said on every turn once the conversation has more than one (the failover).
         const ranOn = m.agent && (m.agent !== 'claude-code' || m.switch_note)
             ? `<span class="c4-chip c4-turn-agent">${esc(m.agent_name || m.agent)}${m.model ? ` · ${esc(modelLabel(m.model))}` : ''}</span>` : '';
