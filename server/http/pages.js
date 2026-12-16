@@ -84,8 +84,9 @@ function createPageRoutes(ctx) {
     const page = (req, res, o, status = 200) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, ...o });
     const modelPlansPage = () => ({
         agent: true, index: true, cache: PUBLIC_CACHE, title: 'Model plans',
-        // The page's own title once: the doc's leading "# Model plans" is the same words (12-16, UI note #1256).
-        body: html`<h1>Model plans</h1><article class="prose">${raw(markdown(fs.readFileSync(path.join(ROOT, 'docs/model-plans.md'), 'utf8').replace(/^#\s+[^\n]*\n+/, '')))}</article>`,
+        // The page's own title once: the doc's leading "# Model plans" is the same words (12-16, UI note #1256); its
+        // sections move up a level so the page still goes h1, h2 (the renderer puts a doc's "#" at h2).
+        body: html`<h1>Model plans</h1><article class="prose">${raw(markdown(fs.readFileSync(path.join(ROOT, 'docs/model-plans.md'), 'utf8').replace(/^#\s+[^\n]*\n+/, '').replace(/^#(#+)(?=\s)/gm, '$1')))}</article>`,
     });
     r.get('/model-plans', (req, res) => page(req, res, modelPlansPage()));
     // OpenVibe Git's public repositories for the home (read in the background, never awaited here); tests set ctx.git.
