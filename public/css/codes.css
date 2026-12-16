@@ -36,9 +36,9 @@ ul.cards li { border: 1px solid var(--border, #1f2d47); border-radius: 10px; pad
 ul.cards span { color: var(--text-secondary, #96a7c2); font-size: .9rem; }
 ol.steps li { margin: .4rem 0; }
 .badge { display: inline-block; font-size: .75rem; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border-light, #2c3d5c); white-space: nowrap; }
-.badge.ok { border-color: var(--success, #22c55e); color: var(--success-text, var(--success, #22c55e)); }
-.badge.warn { border-color: var(--warning, #f59e0b); color: var(--warning-text, var(--warning, #f59e0b)); }
-.badge.bad { border-color: var(--error, #ef4444); color: var(--error-text, var(--error, #ef4444)); }
+.badge.ok { border-color: color-mix(in srgb, var(--success, #22c55e) 45%, transparent); color: var(--success-text, var(--success, #22c55e)); }
+.badge.warn { border-color: color-mix(in srgb, var(--warning, #f59e0b) 45%, transparent); color: var(--warning-text, var(--warning, #f59e0b)); }
+.badge.bad { border-color: color-mix(in srgb, var(--error, #ef4444) 45%, transparent); color: var(--error-text, var(--error, #ef4444)); }
 /* API explorer: one block per route, the method as a badge */
 .api-op { border: 1px solid var(--border, #1f2d47); border-radius: 10px; padding: 10px 14px; margin: 12px 0; background: var(--bg-card, #131c2e); scroll-margin-top: 72px; }
 .api-op h3 { margin: 0 0 4px; font-size: 1rem; overflow-wrap: anywhere; }
@@ -48,7 +48,7 @@ ol.steps li { margin: .4rem 0; }
 .badge.method-delete { border-color: var(--error, #ef4444); color: var(--error-text, var(--error, #ef4444)); }
 .notice, .problem, .result { border-left: 3px solid var(--info, #38bdf8); padding: 8px 12px; margin: 12px 0; background: var(--bg-card, #131c2e); border-radius: 0 8px 8px 0; }
 .notice.ok, .result.ok { border-left-color: var(--success, #22c55e); }
-.notice.warn { border-left-color: var(--warning, #f59e0b); }
+.notice.warn { border-left-color: color-mix(in srgb, var(--warning, #f59e0b) 60%, transparent); }
 .notice.bad, .problem, .result.bad { border-left-color: var(--error, #ef4444); }
 .problem p, .result p, .notice p { margin: .3rem 0; }
 button, .button { font: inherit; display: inline-block; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border-light, #2c3d5c); background: var(--bg-tertiary, #172238); color: var(--text-primary, #e6edf7); cursor: pointer; text-decoration: none; }
