@@ -41,7 +41,7 @@ function createSkillPageRoutes({ config, skills }) {
         try { return new URL(origin).origin === new URL(config.baseUrl).origin; } catch { return false; }
     };
     const form = express.urlencoded({ extended: false, limit: '200kb' });
-    const page = (req, res, o, status = 200) => res ? send(res, status, { viewer: req.viewer, config, path: req.originalUrl, ...o }) : o;
+    const page = (req, res, o, status = 200) => res ? send(res, status, { viewer: req.viewer, config, path: req.originalUrl, bodyClass: 'skills-page', ...o }) : o;
 
     const toolsText = (tools) => (tools && tools.length ? tools.map((t) => TOOL_LABELS[t] || t).join(', ') : 'every tool');
     const skillCard = (s, extra = '') => html`<li>
