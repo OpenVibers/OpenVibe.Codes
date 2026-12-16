@@ -50,6 +50,9 @@ const { boot, check, done } = require('./helpers/boot');
             assert.strictEqual((r.text.match(/data-ov-share-sheet/g) || []).length, 1, 'one Share button');
             assert.ok(r.text.includes('data-url="https://openvibe.codes/improve/OpenVibers/OpenVibe.Codes"'), 'the repository page address');
             assert.ok(r.text.includes('data-title="Improve OpenVibe.Codes"'), 'its title');
+            // The form is /run's, so its stylesheet comes too (UI note #1341: without it the labels ran into the selects
+            // and Start sat beside the last choice's words).
+            assert.ok(r.text.includes('class="run-card run-form"') && /href="\/css\/run\.css(\?v=[^"]*)?"/.test(r.text), 'the form with its layout');
         });
 
         await check('a repository page shows the guided path and asks guests to sign in', async () => {
