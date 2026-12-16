@@ -147,3 +147,12 @@ meter.headroom { width: 8rem; max-width: 100%; vertical-align: middle; }
 .cmd pre code { overflow-wrap: anywhere; }
 .cmd .copy { min-height: 40px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--border, #1f2d47); background: var(--bg-secondary, #0f1729); color: var(--text-primary, #e6edf7); font: inherit; font-weight: 600; cursor: pointer; }
 .cmd .copy:hover { border-color: var(--accent, #60a5fa); }
+
+
+@media (pointer: coarse) {
+  .skills-page .inline-form :is(input, select, button, .ov-sel),
+  .skills-page form.stack :is(input, select, textarea, button, .run-btn),
+  .skills-page .ov-sel { min-height: 44px !important; }
+  .skills-page form.stack label:has(input[type=checkbox]),
+  .skills-page .inline-form label:has(input[type=checkbox]) { min-height: 44px; align-items: center; }
+}

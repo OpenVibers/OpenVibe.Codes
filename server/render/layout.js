@@ -127,7 +127,7 @@ function renderPage(o) {
         name: SITE_NAME,
         lang: 'en',
         // The workspace pages carry their own phone tab bar, so the page's bottom inset is theirs (C4c).
-        bodyClass: c4Workspace ? 'ov-workspace' : '',
+        bodyClass: o.bodyClass || (c4Workspace ? 'ov-workspace' : ''),
         title: o.title || `${SITE_NAME}: code with any agent`,
         titleSuffix: o.title ? ` · ${SITE_NAME}` : '',
         siteName: SITE_NAME,

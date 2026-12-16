@@ -62,3 +62,8 @@
   .run-race-sides { grid-template-columns: minmax(0, 1fr); }
   .run-race-side { padding: 12px; }
 }
+
+
+@media (pointer: coarse) {
+  .run-field select, .run-field .ov-sel, .run-field [data-ov-select] { min-height: 44px; }
+}
