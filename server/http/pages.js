@@ -403,7 +403,9 @@ ${gitError ? html`<p class="run-notice run-notice-error" role="alert">OpenVibe G
             title: `Improve ${name}`,
             description: `Contribute to ${meta.name}: describe a change and run it on your machine through OpenVibe.Codes.`,
             crumbs: [{ label: 'Improve OpenVibe', href: '/improve' }, { label: meta.name }],
-            styles: ['kit.css', 'kit-data.css'], sharedScripts: ['kit-web.js'],
+            // The form is /run's (run-card, run-field, run-check): its stylesheet too (12-16, UI note #1341: without it
+            // the labels ran into the selects, the two choices ran together and Start sat beside their last word).
+            styles: ['kit.css', 'kit-data.css'], css: ['css/run.css'], sharedScripts: ['kit-web.js'],
             body: html`${raw(kit.head({ title: meta.name, sub: tagline(meta), sticky: false }))}
 <p>${raw(kit.share({ title: `Improve ${meta.name}`, url: `${config.baseUrl}/improve/${owner}/${name}`, text: `Contribute to ${meta.name}: describe a change and run it on your machine through OpenVibe.Codes.` }))}</p>
 ${raw(improveSteps(1))}
