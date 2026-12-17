@@ -53,7 +53,7 @@ function createSetupRoutes(ctx, kit) {
         let keys = null;
         try { keys = connections ? await sso.asViewer(req, res, (token) => connections.mine(token)) : null; } catch { keys = null; }
         let git = null;
-        try { git = forge && forge.enabled ? await forge.repos({ subject, username: req.viewer.username || '' }) : null; } catch { git = null; }
+        try { git = forge && forge.enabled ? await forge.repos({ subject }) : null; } catch { git = null; }
         const settings = await userSettings.get(subject);
         const saved = !!(await db.maybe('SELECT 1 AS one FROM codes_user_settings WHERE subject = $1', [subject]));
         const home = homes ? await homes.get(subject).catch(() => null) : null;

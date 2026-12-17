@@ -132,7 +132,6 @@ async function within(promise, ms) {
 
 function createRepoPicker({ config, store, forge = null, github = null, log = console, fetchImpl = globalThis.fetch, fetchCustom = null, now = () => Date.now() }) {
     const db = store.db;
-    const publicUrl = String((config.git && config.git.publicUrl) || 'https://git.openvibe.codes').replace(/\/+$/, '');
 
     // ── The owner's sources ─────────────────────────────────
     async function sources() {
@@ -227,11 +226,11 @@ function createRepoPicker({ config, store, forge = null, github = null, log = co
         }), q, limit);
     }
 
-    async function gitSource(source, { subject, username, q, limit }) {
-        if (!forge || !forge.enabled || !username) return [];
-        const out = await forge.repos({ subject, username }, { timeoutMs: source.timeout_ms });
+    async function gitSource(source, { subject, q, limit }) {
+        if (!forge || !forge.enabled) return [];
+        const out = await forge.repos({ subject }, { timeoutMs: source.timeout_ms });
         return filterItems((out || []).map((x) => item(source, {
-            full_name: x.full_name, url: `${publicUrl}/${String(x.full_name).replace(/^\//, '')}.git`,
+            full_name: x.full_name, url: x.clone_url,
             private: x.private, updated_at: x.updated_at, description: x.description,
         })), q, limit);
     }

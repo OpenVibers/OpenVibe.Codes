@@ -198,7 +198,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
      * (openvibe.network) and, when the Network is asked for the Codes audience, for openvibe.codes: either is accepted
      * here. A person token carries no capability claim: being that person is what authorizes their own tasks.
      */
-    /** A person's Network access token → { subject, username } (the username is their OpenVibe Git namespace), or null. */
+    /** A person's Network access token → { subject, username } (username is a label, not Git namespace authority), or null. */
     const personInfo = async (token) => {
         if (!keys.loaded()) await keys.ensure();
         const v = await keys.verifyUser(token, { issuer: config.networkIssuer, audience: [config.oauth.sessionAudience, config.serviceAudience] });
