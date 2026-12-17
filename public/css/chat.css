@@ -261,3 +261,6 @@ html.co-has-messenger, html.co-has-messenger body { overflow: hidden; }
 /* Task 66 (12-16): the practice prompts' resting border was 1.43:1 against the page, so it read as plain text.
    A stronger mix of the secondary text keeps the edge visible without turning every idea into a selection (#912). */
 .ch-idea { border-color: color-mix(in srgb, var(--ch-soft) 65%, var(--ch-line)); }
+
+/* Task 95 (12-16): the setup rail filter shows its focus ring (#2015, #2178). */
+#ch-rail-q:focus-visible { outline: 2px solid var(--accent, #7c6cff); outline-offset: 2px; }
