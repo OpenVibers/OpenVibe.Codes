@@ -438,6 +438,7 @@ function compact(e, ctx) {
             t: 'done', ok: !e.is_error, text: cut(e.result), duration_ms: e.duration_ms || 0, cost_usd: e.total_cost_usd || 0, turns: e.num_turns || 0,
             ...(e.model ? { model: String(e.model).slice(0, 300) } : {}),
             ...(e.resolved_model ? { resolved_model: String(e.resolved_model).slice(0, 300) } : {}),
+            ...(e.reported_model ? { reported_model: String(e.reported_model).slice(0, 300) } : {}),
             ...(e.disclosure && typeof e.disclosure === 'object' ? { disclosure: e.disclosure } : {}),
         };
     }
@@ -1081,6 +1082,7 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         // OpenVibe.AI's own disclosure: the model that actually ran, inside x_openvibe. Kept where Codes keeps a
         // run's result, so the attempt records the resolved model, not only the one that was asked for.
         if (last && last.resolved_model) result.resolved_model = String(last.resolved_model).slice(0, 300);
+        if (last && last.reported_model) result.reported_model = String(last.reported_model).slice(0, 300);
         if (last && last.disclosure && typeof last.disclosure === 'object') result.disclosure = last.disclosure;
         const usage = last && last.usage && typeof last.usage === 'object' ? last.usage : {};
         result.tokens = Number(last && (last.total_tokens || last.tokens)) || (Number(usage.input_tokens) || 0) + (Number(usage.output_tokens) || 0);
