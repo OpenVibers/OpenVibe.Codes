@@ -37,7 +37,7 @@ const DEVICE = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2S1';
             const res = await t.get('/setup', { as: ada });
             assert.strictEqual(res.status, 200, res.text);
             for (const id of ['machine', 'agents', 'keys', 'accounts', 'choices']) assert.match(res.text, new RegExp(`id="step-${id}"`));
-            assert.match(res.text, /0 of 6 done/);   // six since your agent home (2026-11-17)
+            assert.match(res.text, /0 of 3 required steps done/);   // three required since the optional steps were labeled (UI note #2240)
             assert.match(res.text, /id="step-home"/, "your agent home is a step");
             assert.match(res.text, /data-c4-home/, "with its form");
             assert.match(res.text, /class="c4-card c4-setup-step is-next" id="step-machine"/, 'the machine is next');
