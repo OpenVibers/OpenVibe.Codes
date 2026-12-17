@@ -257,3 +257,7 @@ html.co-has-messenger, html.co-has-messenger body { overflow: hidden; }
 .ch-replay-acts .ovk-btn { min-height: 40px; }
 .ch-replay-note { margin: 0; padding: 8px 16px 10px; font-size: 13.5px; color: var(--ch-soft, var(--text-secondary)); border-bottom: 1px solid var(--border, rgba(127,127,127,.18)); }
 .ch-is-replay .ovt-dock:empty { display: none; }
+
+/* Task 66 (12-16): the practice prompts' resting border was 1.43:1 against the page, so it read as plain text.
+   A stronger mix of the secondary text keeps the edge visible without turning every idea into a selection (#912). */
+.ch-idea { border-color: color-mix(in srgb, var(--ch-soft) 65%, var(--ch-line)); }
