@@ -55,14 +55,14 @@ function createGitRoutes(ctx) {
             : kit.empty({ icon: 'code', title: 'No repositories yet', text: 'Make your first one below: it starts with a README on main and opens straight in a new chat.' });
         return page(req, res, `${head}${flash(req)}
 <section class="c4-card"><div class="c4-card-head"><h2>A new repository</h2></div>
-<p class="c4-sub">It starts with a README on <code class="c4-code-inline">main</code>, in your name (${esc(who.username)}), and opens straight in a new chat.</p>
+<p class="c4-sub">It starts with a README on <code class="c4-code-inline">main</code>, under your OpenVibe account, and opens straight in a new chat.</p>
 <form class="c4-form" method="post" action="/git/repos">
 <p><label for="git-name">Name</label><br><input id="git-name" name="name" required maxlength="100" pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,99}" autocomplete="off" spellcheck="false" placeholder="my-first-site"></p>
 <p><label for="git-desc">What it is <small class="c4-muted">(optional)</small></label><br><input id="git-desc" name="description" maxlength="500" placeholder="A site for my bakery"></p>
 <p><label class="c4-check"><input type="checkbox" name="private" value="1"> Private: only you can see it</label></p>
 <p><button class="c4-button" type="submit">Make it and start</button></p>
 </form></section>
-<section class="c4-card"><div class="c4-card-head"><h2>Your repositories</h2><a href="${esc(forge.publicUrl)}/${encodeURIComponent(who.username)}" rel="noopener">On OpenVibe Git</a></div>${list}</section>`);
+<section class="c4-card"><div class="c4-card-head"><h2>Your repositories</h2><a href="${esc(forge.publicUrl)}/explore?mine=1" rel="noopener">On OpenVibe Git</a></div>${list}</section>`);
     });
 
     r.post('/git/repos', form, async (req, res) => {

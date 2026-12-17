@@ -10,7 +10,7 @@
  *     publicUrl, host                           where OpenVibe Git is
  *     repo(owner, name)                         → one repository (default_branch, …) or null
  *     createRepo({ subject, username }, { name, description, isPrivate }) → { full_name, html_url, clone_url, private }
- *     repos({ subject, username })              → their repositories, last changed first (up to 50)
+ *     repos({ subject })                        → their repositories, last pushed first (up to 50)
  *     jobEnv(subject, repoUrl)                  → { OPENVIBE_GIT_CREDENTIALS, OPENVIBE_GIT_LOCAL_ROOT? } or null
  *
  * The loopback address is config.git.internalUrl (the default port is OpenVibe.Git's 5270), so no call leaves the
@@ -69,6 +69,14 @@ function createForge({ config, fetchImpl = globalThis.fetch, log = console }) {
         return r && r.status === 200 ? r.doc : null;
     }
 
+    // A repository namespace may predate a rename or be a stable Git-assigned slug.
+    // Use Git's own URLs and check the immutable owner, not the path's mutable-looking prefix.
+    function ownedBy(row, subject) {
+        return Boolean(row && row.owner && row.owner.subject === subject && typeof row.full_name === 'string'
+            && /^[a-z0-9][a-z0-9._-]{0,39}\/[a-z0-9][a-z0-9._-]{0,99}$/.test(row.full_name)
+            && row.html_url === `${publicUrl}/${row.full_name}` && row.clone_url === `${row.html_url}.git`);
+    }
+
     async function createRepo(actor, { name, description = '', isPrivate = false } = {}) {
         const n = String(name || '').trim().toLowerCase();
         if (!REPO_NAME.test(n) || /\.git$/i.test(n)) throw fail(422, 'git.name_invalid', 'A name is letters, digits, dots, dashes or underscores (up to 100), and not ending in .git');
@@ -78,22 +86,24 @@ function createForge({ config, fetchImpl = globalThis.fetch, log = console }) {
         const r = await call('POST', '/api/v1/repos', {
             subject: actor.subject,
             json: {
-                name: n, owner_username: actor.username, description: String(description || '').slice(0, 500),
+                name: n, description: String(description || '').slice(0, 500),
                 visibility: isPrivate ? 'private' : 'public', starter: 'empty',
             },
         });
         if (r.status === 409) throw fail(409, 'git.name_taken', r.doc && r.doc.detail && /username/.test(r.doc.detail) ? r.doc.detail : `You already have a repository called ${n}`);
-        if (r.status !== 201 || !r.doc) throw fail(502, 'git.create_failed', `OpenVibe Git did not make the repository (${r.status})`);
+        if (r.status !== 201 || !ownedBy(r.doc, actor.subject) || r.doc.full_name.split('/')[1] !== n
+            || r.doc.visibility !== (isPrivate ? 'private' : 'public')) {
+            throw fail(502, 'git.create_failed', `OpenVibe Git did not confirm the requested repository (${r.status})`);
+        }
         return { full_name: r.doc.full_name, html_url: r.doc.html_url, clone_url: r.doc.clone_url, private: r.doc.visibility === 'private' };
     }
 
     async function repos(actor, { timeoutMs = 8000 } = {}) {
         if (!isEnabled() || !USER.test(String(actor && actor.subject || ''))) return [];
-        if (!LOGIN.test(String(actor.username || ''))) return [];
-        const r = await call('GET', `/api/v1/profile/${encodeURIComponent(actor.username.toLowerCase())}`, { subject: actor.subject, timeoutMs }).catch(() => null);
+        const r = await call('GET', '/api/v1/repos?mine=1&sort=pushed&limit=50', { subject: actor.subject, timeoutMs }).catch(() => null);
         if (!r || r.status !== 200 || !r.doc || !Array.isArray(r.doc.repositories)) return [];
-        return r.doc.repositories.map((x) => ({
-            full_name: x.full_name, html_url: x.html_url, private: x.visibility === 'private',
+        return r.doc.repositories.filter((x) => ownedBy(x, actor.subject)).map((x) => ({
+            full_name: x.full_name, html_url: x.html_url, clone_url: x.clone_url, private: x.visibility === 'private',
             updated_at: x.pushed_at || x.updated_at || null, description: x.description || '',
         })).sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
     }
