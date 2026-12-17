@@ -124,7 +124,7 @@ Added test/date.test.js: three cases, all pass.
             styles: [showcase.STYLESHEET],
             body: html`${raw(showcase.hero({
                 eyebrow: 'OpenVibe.Codes · the open coding-agent harness · alpha',
-                title: 'Code with', accent: 'any agent',
+                title: 'Run coding agents such as Claude Code and Codex', accent: 'in one conversation, using your existing account or API key.',
                 lede: 'One open harness for Claude Code, Codex, OpenCode, Command Code, Aider, Muse Code, the DeepSeek API and models you host yourself: send a coding task to the agent that fits it, hand it over when one gets stuck, and keep the whole run in one place. Then point it at OpenVibe itself.',
                 // Two, so they sit side by side on a phone; the agents are the next section.
                 actions: [{ label: 'Install the harness', href: '/start', primary: true }, { label: 'Run locally from the web', href: '/run' }],
