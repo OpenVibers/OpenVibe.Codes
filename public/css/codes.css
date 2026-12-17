@@ -161,4 +161,4 @@ meter.headroom { width: 8rem; max-width: 100%; vertical-align: middle; }
 .sc-card small { overflow-wrap: anywhere; }
 
 /* Task 119 (12-16): optional setup chips are visibly marked (#2240). */
-.c4-setup-chip-opt { margin-left: 2px; font-size: 11px; opacity: .78; }
+.c4-setup-chip-opt { margin-left: 2px; font-size: 12px; opacity: .78; }
