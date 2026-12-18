@@ -139,30 +139,29 @@ function reasonOf(state, text) {
 function usageOf(result) {
     const d = asObject(result) || {};
     const log = Array.isArray(d.log) ? d.log : [];
-    let tokens = 0; let steps = 0; let session = null; let model = d.resolved_model ? String(d.resolved_model) : null;
+    let tokens = null; let steps = 0; let init = null; let done = null; let clipped = false;
     for (const line of log) {
         if (!line || typeof line !== 'object') continue;
-        if (line.t === 'usage') tokens += (Number(line.input_tokens) || 0) + (Number(line.output_tokens) || 0);
+        if (line.t === 'agent' || line.t === 'handoff') {
+            // Old jobs may have only the log; a handoff invalidates the earlier
+            // harness's init, calls and usage as evidence for the final result.
+            tokens = null; steps = 0; init = line.t === 'agent' ? line : null; done = null;
+        } else if (line.t === 'usage') tokens = (tokens || 0) + (Number(line.input_tokens) || 0) + (Number(line.output_tokens) || 0);
         else if (line.t === 'tool') steps++;
-        else if (line.t === 'agent') {
-            if (!session && line.session) session = String(line.session);
-            // OpenVibe.AI's x_openvibe.resolved_model is the model that really ran; it wins over the one asked for.
-            if (line.resolved_model) model = String(line.resolved_model);
-            else if (!model && line.model) model = String(line.model);
-        } else if (line.t === 'done' && line.resolved_model) model = String(line.resolved_model);
+        else if (line.t === 'done') done = line;
+        else if (line.t === 'note' && line.text === 'The rest of this session was too long to keep.') clipped = true;
     }
-    const turns = Number.isFinite(Number(d.turns)) ? Number(d.turns) : (() => {
-        const done = log.filter((l) => l && l.t === 'done' && Number.isFinite(Number(l.turns))).slice(-1)[0];
-        return done ? Number(done.turns) : null;
-    })();
+    if (clipped && !done) { init = null; tokens = null; steps = 0; }
+    const modelOf = (v) => v && (str(v.resolved_model, 300) || str(v.reported_model, 300) || str(v.model, 300));
+    const n = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim())) ? count(Number(v)) : null;
     return {
         cost_usd: typeof d.cost_usd === 'number' && Number.isFinite(d.cost_usd) ? d.cost_usd : null,
-        // The harness's own token count when its log has no usage lines (the CLI agents report it on the result).
-        tokens: tokens || (Number.isFinite(Number(d.tokens)) ? Number(d.tokens) : null),
-        steps: steps || null,
-        turns: turns || null,
-        session: session || null,
-        model: model || null,
+        tokens: n(d.tokens) ?? tokens,
+        steps: (n(d.steps) ?? steps) || null,
+        turns: (n(d.turns) ?? n(done && done.turns)) || null,
+        session: str(d.session, 200) || str(done && done.session, 200) || str(init && init.session, 200) || null,
+        // Prefer structured terminal evidence, then the terminal line, then that harness's init.
+        model: modelOf(d) || modelOf(done) || modelOf(init) || null,
     };
 }
 
