@@ -14,9 +14,10 @@ const server = http.createServer((req, res) => { if (req.url === '/chat.css') { 
         for (const width of [390, 1280]) {
             const p = await h.openPage(b, await b.newContext(), { width, height: 844 });
             await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 8000 });
-            const r = await p.evaluate(`(() => { const b=document.querySelector('.ovse-yai-r .ovse-yai-t b'), h=document.querySelector('.c4-hero'); const br=b.getBoundingClientRect(), hr=h.getBoundingClientRect(); return { button:{w:br.width,h:br.height,sw:b.scrollWidth,cw:b.clientWidth}, hero:{text:h.textContent,w:hr.width,sw:h.scrollWidth,cw:h.clientWidth}, doc:document.documentElement.scrollWidth, client:document.documentElement.clientWidth }; })()`);
-            assert.ok(r.button.w > 0 && r.button.h > 20, `${width}: overlay label has a box`);
-            assert.ok(r.button.sw <= r.button.cw + 1, `${width}: overlay label is not clipped`);
+            const r = await p.evaluate(`(() => { const b=document.querySelector('.ovse-yai-r .ovse-yai-t b'), h=document.querySelector('.c4-hero'); const br=b.getBoundingClientRect(), hr=h.getBoundingClientRect(); return { label:{w:br.width,h:br.height,sw:b.scrollWidth,cw:b.clientWidth,line:parseFloat(getComputedStyle(b).lineHeight)}, hero:{text:h.textContent,w:hr.width,sw:h.scrollWidth,cw:h.clientWidth}, doc:document.documentElement.scrollWidth, client:document.documentElement.clientWidth }; })()`);
+            assert.ok(r.label.w > 0 && r.label.h >= r.label.line, `${width}: overlay label has a line`);
+            assert.ok(r.label.sw <= r.label.cw + 1, `${width}: overlay label is not clipped`);
+            if (width === 390) assert.ok(r.label.h > r.label.line * 1.5, `${width}: the long label wraps`);
             assert.match(r.hero.text, /Run coding agents such as Claude Code and Codex/);
             assert.ok(r.hero.sw <= r.hero.cw + 1, `${width}: hero headline is not clipped`);
             assert.strictEqual(r.doc, r.client, `${width}: no horizontal overflow`);
