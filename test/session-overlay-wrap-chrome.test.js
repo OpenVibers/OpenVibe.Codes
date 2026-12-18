@@ -4,11 +4,8 @@ const h = require('openvibe-shared/browser-harness');
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('session-overlay-wrap-chrome: skipped (no Chrome)'); process.exit(0); }
 const title = 'Run coding agents such as Claude Code and Codex in one conversation, using your existing account or API key.';
 const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'chat.css'), 'utf8');
-// The production overlay gets its look from openvibe-shared's ov-session.js, which injects this sheet into the page.
-const session = fs.readFileSync(require.resolve('openvibe-shared/ov-session'), 'utf8');
-const from = session.indexOf('const css = `'), to = session.indexOf('`;\n        const st = document.createElement', from);
-assert.ok(from > 0 && to > from, 'the Shared overlay sheet is found');
-const sharedCss = session.slice(from + 13, to);
+// The production overlay gets its look from openvibe-shared's ov-session.css, loaded beside ov-session.js.
+const sharedCss = fs.readFileSync(path.join(path.dirname(require.resolve('openvibe-shared/ov-session')), 'ov-session.css'), 'utf8');
 assert.ok(sharedCss.includes('.ovse-yai-t b'), 'the Shared sheet styles the overlay row');
 const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/ov-session.css"><link rel="stylesheet" href="/chat.css"></head><body style="margin:0"><h1 class="c4-hero">${title}</h1><div class="ovse is-drawer" style="height:844px"><aside class="ovse-drawer"><div class="ovse-yai"><section class="ovse-yai-sec"><h3 class="ovse-yai-h"><span>Your AI</span></h3><button class="ovse-yai-r" type="button"><span class="ovse-yai-tile"></span><span class="ovse-yai-t"><b>${title}</b><small>the session overlay label</small></span><svg class="ovse-yai-go" aria-hidden="true"></svg></button></section></div></aside></div></body></html>`;
 const server = http.createServer((req, res) => {
