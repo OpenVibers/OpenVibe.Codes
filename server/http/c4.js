@@ -420,7 +420,7 @@ ${pr.problem ? `<p class="c4-hint">${esc(pr.problem.detail)}</p>` : `<dl class="
         const composer = `<section class="c4-card c4-composer c4-composer-front"><form method="post" action="/start"><label for="c4-prompt">What should an agent do?</label><textarea id="c4-prompt" name="prompt" placeholder="Describe the change, question or fix" required></textarea><div class="c4-composer-foot"><span class="c4-muted">Free with your own plans and keys. Sign in to start.</span><button class="c4-button" type="submit">Start a task</button></div></form></section>`;
         return `${showcase.hero({
             eyebrow: 'OpenVibe.Codes · alpha',
-            title: 'Every coding agent.', accent: 'One place.',
+            title: 'Run coding agents such as Claude Code and Codex', accent: 'in one conversation, using your existing account or API key.',
             lede: 'Claude Code, Codex, OpenCode, Command Code, Muse Code, DeepSeek and models you run yourself, in one conversation. Bring the plans and keys you already pay for, run on your computer or ours, and follow the work from your phone.',
             actions: [{ label: 'Start a task', href: '#c4-prompt', primary: true }, { label: 'How it works', href: '#how' }],
             note: 'Open source (AGPL-3.0). No fee on your own plans and keys.',

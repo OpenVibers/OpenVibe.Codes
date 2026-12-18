@@ -1,0 +1,27 @@
+'use strict';
+const assert = require('assert'), fs = require('fs'), os = require('os'), path = require('path'), http = require('http');
+const h = require('openvibe-shared/browser-harness');
+if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('session-overlay-wrap-chrome: skipped (no Chrome)'); process.exit(0); }
+const title = 'Run coding agents such as Claude Code and Codex in one conversation, using your existing account or API key.';
+const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'chat.css'), 'utf8');
+const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/chat.css"></head><body><h1 class="c4-hero">${title}</h1><button class="ovse-yai-r">${title}</button></body></html>`;
+const server = http.createServer((req, res) => { if (req.url === '/chat.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(css); } res.writeHead(200, { 'content-type': 'text/html' }); res.end(page); });
+(async () => {
+    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-label-'));
+    const b = await h.launch({ tmpDir: tmp });
+    try {
+        for (const width of [390, 1280]) {
+            const p = await h.openPage(b, await b.newContext(), { width, height: 844 });
+            await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 8000 });
+            const r = await p.evaluate(`(() => { const b=document.querySelector('.ovse-yai-r'), h=document.querySelector('.c4-hero'); const br=b.getBoundingClientRect(), hr=h.getBoundingClientRect(); return { button:{w:br.width,h:br.height,sw:b.scrollWidth,cw:b.clientWidth}, hero:{text:h.textContent,w:hr.width,sw:h.scrollWidth,cw:h.clientWidth}, doc:document.documentElement.scrollWidth, client:document.documentElement.clientWidth }; })()`);
+            assert.ok(r.button.w > 0 && r.button.h > 20, `${width}: overlay label has a box`);
+            assert.ok(r.button.sw <= r.button.cw + 1, `${width}: overlay label is not clipped`);
+            assert.match(r.hero.text, /Run coding agents such as Claude Code and Codex/);
+            assert.ok(r.hero.sw <= r.hero.cw + 1, `${width}: hero headline is not clipped`);
+            assert.strictEqual(r.doc, r.client, `${width}: no horizontal overflow`);
+            await p.close();
+        }
+        console.log('session-overlay-wrap-chrome: 390 and 1280 label/headline fit');
+    } finally { await b.close(); server.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
+})().catch((e) => { console.error(e); process.exit(1); });

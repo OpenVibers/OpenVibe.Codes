@@ -264,3 +264,6 @@ html.co-has-messenger, html.co-has-messenger body { overflow: hidden; }
 
 /* Task 95 (12-16): the setup rail filter shows its focus ring (#2015, #2178). */
 #ch-rail-q:focus-visible { outline: 2px solid var(--accent, #7c6cff); outline-offset: 2px; }
+
+/* Task 186 UI note #1136: the session overlay is on chat pages, which do not load run.css. */
+button.ovse-yai-r { white-space: normal; overflow: visible; text-overflow: clip; max-width: 100%; }
