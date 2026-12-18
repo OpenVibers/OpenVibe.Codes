@@ -71,3 +71,4 @@
 /* Task 186 UI note #1136: the default Agent explanation wraps on its own row instead of truncating. */
 .run-field-row .run-field:has(select[name="agent"]) { grid-column: 1 / -1; }
 button.ovse-yai-r { white-space: normal; overflow: visible; text-overflow: clip; max-width: 100%; }
+.ovse-yai-r .ovse-yai-t b { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
