@@ -439,6 +439,8 @@ function compact(e, ctx) {
             ...(e.model ? { model: String(e.model).slice(0, 300) } : {}),
             ...(e.resolved_model ? { resolved_model: String(e.resolved_model).slice(0, 300) } : {}),
             ...(e.reported_model ? { reported_model: String(e.reported_model).slice(0, 300) } : {}),
+            ...(e.session_id ? { session: String(e.session_id).slice(0, 200) } : {}),
+            ...(e.receipt_id ? { receipt_id: String(e.receipt_id).slice(0, 200) } : {}),
             ...(e.disclosure && typeof e.disclosure === 'object' ? { disclosure: e.disclosure } : {}),
         };
     }
@@ -1050,6 +1052,7 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
             }
         }
         let last = null;
+        const stepsByAttempt = new Map();
         // What the pictures may take of the result's room.
         const pictures = { left: MAX_RESULT_BYTES };
         for await (const e of run) {
@@ -1065,7 +1068,10 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                 }
             }
             const c = compact(e, { pictures });
-            for (const line of Array.isArray(c) ? c : c ? [c] : []) say(line);
+            for (const line of Array.isArray(c) ? c : c ? [c] : []) {
+                if (line.t === 'tool') stepsByAttempt.set(e._attempt, (stepsByAttempt.get(e._attempt) || 0) + 1);
+                say(line);
+            }
             if (e.type === 'system' && e.subtype === 'init' && e.agent && !result.agents.includes(e.agent)) result.agents.push(e.agent);
         }
         // The agent is done: code mode's project files go back before the diff and the push see the tree.
@@ -1079,16 +1085,23 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
             result.role_runs = last.role_runs;
             result.escalation_reasons = last.escalation_reasons || [];
         }
-        // OpenVibe.AI's own disclosure: the model that actually ran, inside x_openvibe. Kept where Codes keeps a
-        // run's result, so the attempt records the resolved model, not only the one that was asked for.
-        if (last && last.resolved_model) result.resolved_model = String(last.resolved_model).slice(0, 300);
-        if (last && last.reported_model) result.reported_model = String(last.reported_model).slice(0, 300);
-        if (last && last.disclosure && typeof last.disclosure === 'object') result.disclosure = last.disclosure;
-        const usage = last && last.usage && typeof last.usage === 'object' ? last.usage : {};
-        result.tokens = Number(last && (last.total_tokens || last.tokens)) || (Number(usage.input_tokens) || 0) + (Number(usage.output_tokens) || 0);
-        if (last && Number.isFinite(Number(last.turns))) result.turns = Number(last.turns);
-        // The session the next message resumes: a conductor's turn ends, its conversation does not.
-        if (job.kind === 'conductor' && last && last.session_id) result.session = String(last.session_id).slice(0, 200);
+        // Store terminal attribution separately from the bounded history, which can end before
+        // a handoff. All of these fields describe the result that supplied the answer and cost.
+        if (last && last.type === 'result') {
+            if (last.model) result.model = String(last.model).slice(0, 300);
+            if (last.session_id) result.session = String(last.session_id).slice(0, 200);
+            if (last.resolved_model) result.resolved_model = String(last.resolved_model).slice(0, 300);
+            if (last.reported_model) result.reported_model = String(last.reported_model).slice(0, 300);
+            if (last.receipt_id) result.receipt_id = String(last.receipt_id).slice(0, 200);
+            if (last.disclosure && typeof last.disclosure === 'object') result.disclosure = last.disclosure;
+            const usage = last.usage && typeof last.usage === 'object' ? last.usage : {};
+            const total = last.total_tokens ?? last.tokens;
+            result.tokens = total != null && Number.isFinite(Number(total)) ? Number(total)
+                : (Number(usage.input_tokens) || 0) + (Number(usage.output_tokens) || 0);
+            const turns = last.num_turns ?? last.turns;
+            if (turns != null && Number.isFinite(Number(turns))) result.turns = Number(turns);
+            result.steps = job.plan ? log.filter((line) => line.t === 'tool').length : stepsByAttempt.get(last._attempt) || 0;
+        }
         // A conductor works in the owner's own folder: its changes are theirs, not a patch for a pull request.
         Object.assign(result, job.kind === 'code' ? await changes(work, startedAt) : { files: [], patch: '', patch_truncated: false });
         if (checkpoints) {

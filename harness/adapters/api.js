@@ -612,7 +612,7 @@ function apiAgent(spec) {
                 yield ev.init(sessionId, spec.id, model);
                 const u = { input: 0, output: 0, cacheRead: 0 };
                 const reported = { usd: 0, any: false };
-                let lastText = '';
+                let finalText = '';
                 let turns = 0;
                 let failure = null;
                 /** One call without tools for the summary tier, through the same transport; its tokens and cost count. */
@@ -746,9 +746,19 @@ function apiAgent(spec) {
                         u.cacheRead += +(usage.prompt_cache_hit_tokens || (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens)) || 0;
                         const msg = body.choices[0].message || {};
                         messages.push({ role: 'assistant', content: msg.content || '', ...(msg.tool_calls ? { tool_calls: msg.tool_calls } : {}) });
-                        if (String(msg.content || '').trim()) { lastText = msg.content; yield ev.text(msg.content, answerModel()); }
+                        const text = typeof msg.content === 'string' && msg.content.trim() ? msg.content : '';
+                        if (text) yield ev.text(text, answerModel());
                         const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-                        if (!calls.length) break;
+                        if (!calls.length) {
+                            // Earlier tool turns may have prose, but none can supply the answer
+                            // for this completion's model and receipt.
+                            if (text) finalText = text;
+                            else {
+                                failure = `${spec.name} returned an empty final answer`;
+                                yield ev.error(failure);
+                            }
+                            break;
+                        }
                         for (const call of calls) {
                             const name = call.function && call.function.name;
                             let args = {};
@@ -806,14 +816,19 @@ function apiAgent(spec) {
                             messages.push({ role: 'tool', tool_call_id: call.id, content: String(out[0]).slice(0, 16_000) });
                         }
                     }
-                    if (!failure && !cancelled && turns >= maxTurns && !lastText) failure = `${spec.name} reached its turn limit (${maxTurns}) without an answer`;
+                    if (!failure && !cancelled && !finalText) {
+                        failure = `${spec.name} reached its turn limit (${maxTurns}) without an answer`;
+                        yield ev.error(failure);
+                    }
                 } catch (err) {
                     failure = cancelled ? `${spec.name} was stopped` : `${spec.name} could not be reached: ${err.message}`;
                     yield ev.error(failure);
                 }
+                const answered = Boolean(finalText && !failure && !cancelled);
+                if (!answered) resolvedModel = reportedModel = disclosure = receiptId = null;
                 if (ctx.sessions) ctx.sessions.save(sessionId, { agent: spec.id, model: answerModel(), messages: forResume(messages, 200) });
                 const cost = reported.any ? reported.usd : (u.input * (spec.priceIn || 0) + u.output * (spec.priceOut || 0)) / 1000;
-                yield ev.result({ ok: !failure && !cancelled, text: failure || lastText, sessionId, model: answerModel(), startedAt, turns, costUsd: cost,
+                yield ev.result({ ok: answered, text: answered ? finalText : (failure || `${spec.name} was stopped`), sessionId, model: answerModel(), startedAt, turns, costUsd: cost,
                     ...(resolvedModel ? { resolved_model: resolvedModel } : {}),
                     ...(reportedModel ? { reported_model: reportedModel } : {}),
                     ...(receiptId ? { receipt_id: receiptId } : {}),
