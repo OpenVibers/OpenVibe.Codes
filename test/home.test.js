@@ -37,7 +37,8 @@ const { boot, check, done } = require('./helpers/boot');
         await check('a visitor gets the front door: the product shown, the composer, never empty panels', async () => {
             const r = await t.get('/');
             assert.strictEqual(r.status, 200);
-            assert.match(r.text, /<h1>Every coding agent\.<span class="sc-accent"> One place\.<\/span><\/h1>/);
+            assert.match(r.text, /Run coding agents such as Claude Code and Codex/);
+            assert.match(r.text, /in one conversation, using your existing account or API key/);
             assert.match(r.text, /What should an agent do\?/);
             assert.ok(r.text.includes('class="c4-demo"') && r.text.includes('Codex took over'), 'a hand-over shown');
             assert.ok(r.text.includes('id="how"') && r.text.includes('id="yours"') && r.text.includes('id="conductor"'), 'how it works, yours, the conductor');
