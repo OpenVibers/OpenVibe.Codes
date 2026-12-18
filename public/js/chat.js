@@ -172,7 +172,7 @@
             app.querySelectorAll('[data-ch-saved-repo]').forEach((b) => b.addEventListener('click', () => { if (repo) { repo.value = b.dataset.chSavedRepo; if (!matchMedia('(pointer: coarse)').matches) text.focus(); } }));
             // The keyboard hint only where Enter sends (a phone keyboard's return is a new line).
             if (status && !status.textContent && !matchMedia('(pointer: coarse)').matches) status.textContent = 'Enter sends · Shift+Enter for a new line';
-            if ($('.ovt.is-start', app) && !matchMedia('(pointer: coarse)').matches) text.focus({ preventScroll: true });
+            if ($('.ovt.is-start', app) && !matchMedia('(pointer: coarse)').matches && (document.activeElement === document.body || document.activeElement === document.documentElement)) text.focus({ preventScroll: true });
         }
         if (form) {
             // ── The files: the kit's chips, Codes' way of sending them ──────────────────────────────────────

@@ -132,6 +132,16 @@ function createDiscoveryRoutes(ctx) {
     const site = String(config.baseUrl).replace(/\/+$/, '');
     const abs = (p) => `${site}${p}`;
     const TEXT = cache.htmlHeaders({ maxAge: 3600 });
+    const commandLine = () => `## Command line
+
+Public harness JSON and Markdown with curl and jq:
+
+\`\`\`sh
+curl -fsS "${abs('/api/v1/harnesses')}" | jq '.harnesses | length'
+curl -fsS "${abs('/api/v1/harnesses/models')}" | jq '.agents | length'
+curl -fsS -H "Accept: text/markdown" "${abs('/start')}" | head -20
+\`\`\`
+`;
     const allPages = async () => {
         const skills = ctx.skills && ctx.skills.publicPages ? await ctx.skills.publicPages() : [];
         const updates = ctx.updateDate ? await ctx.updateDate() : null;
@@ -151,7 +161,7 @@ function createDiscoveryRoutes(ctx) {
     });
 
     r.get('/llms.txt', async (_req, res) => {
-        res.type('text/plain').set('Cache-Control', TEXT).send(llmsTxt({
+        const llms = llmsTxt({
             name: SITE_NAME,
             base: site,
             summary: 'OpenVibe.Codes: the open coding-agent harness. openvibe-codes runs a coding task on Claude Code, Codex, OpenCode, Command Code, Aider, Muse Code, the DeepSeek API or your own OpenAI-compatible model, hands it to the next agent when one fails, and keeps every run; plus a public catalog and routing API, and the way to improve OpenVibe itself.',
@@ -172,6 +182,8 @@ function createDiscoveryRoutes(ctx) {
                 { title: 'Machine-readable', links: [
                     { title: 'The agent catalog (JSON)', url: abs('/api/v1/harnesses'), note: 'every harness with its agents (platform.harness-offer@1 rows)' },
                     { title: 'The agent manifest (JSON)', url: abs('/.well-known/agent.json'), note: 'what this site tells an agent about itself' },
+                    { title: 'MCP servers', url: abs('/.well-known/mcp.json'), note: 'the OpenVibe network MCP server' },
+                    { title: 'OpenAPI 3.1 document', url: abs('/openapi.json'), note: 'the public coding-agent API' },
                 ], notes: [
                     'POST /api/v1/harnesses/route — pick a harness for a task: send { task, requirements? } and get { selected, reasons, candidates }. It answers POST only, so there is no page here to fetch; the catalog and the router are described at /harnesses and /start.',
                 ] },
@@ -182,8 +194,11 @@ function createDiscoveryRoutes(ctx) {
                 { title: 'Full text for language models', url: abs('/llms-full.txt'), note: 'the complete public pages as Markdown' },
                 { title: 'Release metadata (JSON)', url: abs('/release.json'), note: 'this service\'s current release, per ADR-016' },
                 { title: 'OpenVibe.Services', url: SERVICES_ORIGIN, note: 'the developer platform: projects, keys, grants and the API docs of every service' },
+                { title: 'The OpenVibe network for agents', url: 'https://openvibe.network/agents', note: 'every site and tool, MCP tools and CLI recipes' },
             ],
-        }));
+        });
+        const body = llms.includes('\n## Optional\n') ? llms.replace('\n## Optional\n', `\n${commandLine()}\n## Optional\n`) : `${llms}\n${commandLine()}`;
+        res.type('text/plain').set('Cache-Control', TEXT).send(body);
     });
 
     // Full text comes from the same anonymous renderers as HTML and negotiated Markdown.

@@ -174,7 +174,7 @@ ${error ? html`<p class="run-notice run-notice-error" role="alert">${error}</p>`
 <label class="run-field"><span>Branch <small>(optional: the default branch)</small></span><input name="ref" value="${values.ref || ''}" autocomplete="off" spellcheck="false" placeholder="main"></label>
 <label class="run-field"><span>What should the agent do?</span><textarea name="prompt" rows="5" required maxlength="16000" placeholder="Add a test for the date parser and fix what it finds">${values.prompt || ''}</textarea></label>
 <div class="run-field-row">
-<label class="run-field"><span>Agent</span><select name="agent">${opt('', 'Any: the best fit, with hand-offs', !values.agent)}${agents.map((a) => opt(a.id, agentLabel(a), values.agent === a.id, optionAttrs(aware.get(a.id))))}</select></label>
+<label class="run-field"><span>Agent</span><select name="agent">${opt('', 'Any: best fit', !values.agent)}${agents.map((a) => opt(a.id, agentLabel(a), values.agent === a.id, optionAttrs(aware.get(a.id))))}</select></label>
 <label class="run-field"><span>It may</span><select name="permission">${opt('edit', 'Edit files', values.permission !== 'full')}${opt('full', 'Run anything (tests, installs)', values.permission === 'full')}</select></label>
 <label class="run-field"><span>Project</span><select name="project">${projects.map((p) => opt(p.id, p.name, values.project === p.id))}</select></label>
 </div>

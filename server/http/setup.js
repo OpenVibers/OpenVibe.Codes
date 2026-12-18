@@ -53,7 +53,7 @@ function createSetupRoutes(ctx, kit) {
         let keys = null;
         try { keys = connections ? await sso.asViewer(req, res, (token) => connections.mine(token)) : null; } catch { keys = null; }
         let git = null;
-        try { git = forge && forge.enabled ? await forge.repos({ subject, username: req.viewer.username || '' }) : null; } catch { git = null; }
+        try { git = forge && forge.enabled ? await forge.repos({ subject }) : null; } catch { git = null; }
         const settings = await userSettings.get(subject);
         const saved = !!(await db.maybe('SELECT 1 AS one FROM codes_user_settings WHERE subject = $1', [subject]));
         const home = homes ? await homes.get(subject).catch(() => null) : null;
@@ -221,6 +221,8 @@ ${rows ? `<ul class="c4-rows">${rows}</ul>` : d.keys ? ovkKit.empty({ icon: 'key
         const steps = stepsOf(d);
         const next = (steps.find((s) => !s.done && s.required) || steps.find((s) => !s.done && !s.optional) || {}).id || null;
         const done = steps.filter((s) => s.done).length;
+        const requiredDone = steps.filter((s) => s.required && s.done).length;
+        const requiredTotal = steps.filter((s) => s.required).length;
         const requiredLeft = steps.filter((s) => s.required && !s.done).length;
         const pctDone = Math.round((done / steps.length) * 100);
         const subs = {
@@ -232,13 +234,13 @@ ${rows ? `<ul class="c4-rows">${rows}</ul>` : d.keys ? ovkKit.empty({ icon: 'key
             choices: 'What Codes uses when you do not say.',
         };
         const bodies = { machine: machineBody(d), agents: agentsBody(d), home: homeBody(d), keys: keysBody(d), accounts: accountsBody(d), choices: choicesBody(d, d.machines, String(req.query.machine || '')) };
-        const nav = steps.map((s, i) => `<li><a class="c4-setup-chip${s.done ? ' is-done' : ''}${s.id === next ? ' is-next' : ''}" href="#step-${s.id}"><span class="c4-setup-chip-n" aria-hidden="true">${s.done ? CHECK : i + 1}</span>${esc(s.short)}<span class="c4-sr-only">${s.done ? ', done' : s.optional ? ', optional' : ''}</span></a></li>`).join('');
+        const nav = steps.map((s, i) => `<li><a class="c4-setup-chip${s.done ? ' is-done' : ''}${s.id === next ? ' is-next' : ''}" href="#step-${s.id}"><span class="c4-setup-chip-n" aria-hidden="true">${s.done ? CHECK : i + 1}</span>${esc(s.short)}<span class="c4-sr-only">${s.done ? ', done' : s.optional ? ', optional' : ''}</span>${s.optional ? '<span class="c4-setup-chip-opt">optional</span>' : ''}</a></li>`).join('');
         const ready = requiredLeft === 0
             ? `<section class="c4-card c4-setup-ready"><h2>You are set</h2><p>Your machine, an agent and your choices are in place.${steps.some((s) => s.optional && !s.done) ? ' The optional steps can wait.' : ''}</p><div class="c4-setup-actions"><a class="c4-button" href="/">Start a task</a><a class="c4-opill" href="/conductor">Start your orchestrator</a></div></section>`
             : '';
         const content = `<div class="c4-setup">
 <div class="c4-setup-head"><div class="c4-title"><div><h1>Set up Codes</h1><p>${requiredLeft ? `${requiredLeft} step${requiredLeft === 1 ? '' : 's'} left before your first task.` : 'Everything your tasks need is ready.'} Each step checks itself; come back any time.</p></div></div>
-<div class="c4-setup-progress"><div class="c4-setup-bar" role="progressbar" aria-label="Setup" aria-valuemin="0" aria-valuemax="${steps.length}" aria-valuenow="${done}"><span style="width:${pctDone}%"></span></div><span class="c4-setup-count">${done} of ${steps.length} done</span></div>
+<div class="c4-setup-progress"><div class="c4-setup-bar" role="progressbar" aria-label="Setup" aria-valuemin="0" aria-valuemax="${steps.length}" aria-valuenow="${done}"><span style="width:${pctDone}%"></span></div><span class="c4-setup-count">${requiredDone} of ${requiredTotal} required steps done</span></div>
 <nav aria-label="Setup steps"><ol class="c4-setup-nav">${nav}</ol></nav></div>
 ${flash(req)}${ready}${steps.map((s, i) => stepCard(s, i + 1, next, bodies[s.id], subs[s.id])).join('')}</div>`;
         page(req, res, 'Set up Codes', wrap(content));

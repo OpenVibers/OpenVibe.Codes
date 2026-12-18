@@ -33,16 +33,17 @@ function listen(handler) {
     const git = await listen((req, raw, json) => {
         git.calls.push([req.method, req.url, raw]);
         if (req.url === '/oauth/token') return json(200, { access_token: 'tok', token_type: 'Bearer', expires_in: 3600 });
-        if (req.method === 'GET' && req.url.startsWith('/api/v1/profile/')) {
-            return json(200, { repositories: [{ full_name: 'ada/one', html_url: 'https://git.openvibe.codes/ada/one', visibility: 'public', pushed_at: '2026-11-09T10:00:00Z' }] });
+        if (req.method === 'GET' && req.url === '/api/v1/repos?mine=1&sort=pushed&limit=50') {
+            return json(200, { repositories: [{ owner: { subject: req.headers['x-ov-subject'] }, full_name: 'ada/one', html_url: 'https://git.openvibe.codes/ada/one', clone_url: 'https://git.openvibe.codes/ada/one.git', visibility: 'public', pushed_at: '2026-11-09T10:00:00Z' }] });
         }
         if (req.method === 'POST' && req.url === '/api/v1/repos') {
             const body = JSON.parse(raw || '{}');
             if (body.name === 'taken') return json(409, { code: 'repo.exists', detail: 'That repository already exists.' });
             if (!/^[a-z0-9][a-z0-9._-]{0,99}$/.test(body.name || '')) return json(422, { code: 'repo.invalid_name', detail: 'That name cannot be used.' });
             return json(201, {
-                full_name: `${body.owner_username}/${body.name}`, html_url: `https://git.openvibe.codes/${body.owner_username}/${body.name}`,
-                clone_url: `https://git.openvibe.codes/${body.owner_username}/${body.name}.git`, visibility: body.visibility,
+                owner: { subject: req.headers['x-ov-subject'] },
+                full_name: `ada/${body.name}`, html_url: `https://git.openvibe.codes/ada/${body.name}`,
+                clone_url: `https://git.openvibe.codes/ada/${body.name}.git`, visibility: body.visibility,
             });
         }
         return json(404, { code: 'repo.not_found' });
@@ -242,7 +243,7 @@ function listen(handler) {
             assert.deepStrictEqual(good.json(), { url: 'https://git.openvibe.codes/ada/new-site.git', label: 'ada/new-site' });
             const sent = git.calls.filter((c) => c[0] === 'POST' && c[1] === '/api/v1/repos').pop();
             assert.strictEqual(JSON.parse(sent[2]).visibility, 'private');
-            assert.strictEqual(JSON.parse(sent[2]).owner_username, 'ada');
+            assert.strictEqual(JSON.parse(sent[2]).owner_username, undefined);
             const taken = await call('/repos', { as: ada, method: 'POST', body: { name: 'taken' } });
             assert.strictEqual(taken.status, 409);
             assert.strictEqual(taken.json().code, 'repo.name_taken');

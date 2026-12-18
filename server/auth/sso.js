@@ -23,6 +23,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const cache = require('openvibe-shared/cache-policy');
+const { usernames } = require('openvibe-contracts');
 const { createSsoClient, COOKIES, parseCookies, sanitizeNext } = require('openvibe-sdk/sso');
 
 const ACCESS_COOKIE = 'codes_at';
@@ -90,6 +91,15 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
     const cookieBase = () => ({ sameSite: 'lax', secure: config.cookies.secure !== false, httpOnly: true, path: '/' });
     const nextOf = (value) => sanitizeNext(value, { baseUrl: config.baseUrl, networkUrl: config.networkUrl });
 
+    // Older tokens can contain an unrelated display name. Keep their sessions, not arbitrary labels.
+    function labelOf(claims) {
+        const name = typeof claims.username === 'string' ? claims.username.slice(0, 64) : null;
+        if (!name) return null;
+        if (usernames) return usernames.displayUsername(name, claims.display_name);
+        const label = claims.display_name;
+        return typeof label === 'string' && /^[A-Za-z0-9_.-]+$/.test(label) && label.toLowerCase() === name.toLowerCase() ? label : name;
+    }
+
     /** The person, in the shape this site's pages read (req.viewer). */
     function viewerFrom(claims, token) {
         const subject = typeof claims.subject_id === 'string' ? claims.subject_id : null;
@@ -99,7 +109,7 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
             kind: 'user',
             subject,
             username,
-            displayName: typeof claims.display_name === 'string' ? claims.display_name.slice(0, 80) : (username || 'you'),
+            displayName: labelOf(claims) || 'you',
             role,
             githubLogin: typeof claims.github_login === 'string' && /^[A-Za-z0-9-]{1,39}$/.test(claims.github_login) ? claims.github_login : null,
             avatarUrl: typeof claims.avatar_url === 'string' && /^https:\/\/[^\s"'<>]{1,500}$/.test(claims.avatar_url) ? claims.avatar_url : null,
@@ -111,7 +121,7 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
     /** The public profile the navbar and the API read. */
     const meOf = (claims) => ({
         username: typeof claims.username === 'string' ? claims.username.slice(0, 64) : null,
-        display_name: typeof claims.display_name === 'string' ? claims.display_name.slice(0, 80) : null,
+        display_name: labelOf(claims),
         subject_id: typeof claims.subject_id === 'string' ? claims.subject_id : null,
         role: typeof claims.role === 'string' ? claims.role : 'user',
         avatar_url: typeof claims.avatar_url === 'string' ? claims.avatar_url.slice(0, 500) : null,

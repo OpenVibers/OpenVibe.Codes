@@ -20,7 +20,7 @@ function claimsOf(header) {
 }
 
 function fakeGit() {
-    const st = { repos: [], tokens: [], calls: [] };
+    const st = { repos: [], tokens: [], calls: [], namespace: 'ada' };
     const srv = http.createServer((req, res) => {
         let raw = '';
         req.on('data', (c) => { raw += c; });
@@ -32,12 +32,13 @@ function fakeGit() {
             st.calls.push({ method: req.method, path: u.pathname, subject, body, claims: claimsOf(req.headers.authorization) });
             if (req.method === 'POST' && u.pathname === '/api/v1/repos') {
                 if (!req.headers.authorization || !subject) return send(401, { code: 'auth.subject_required', detail: 'name the person' });
-                if (st.repos.some((r) => r.full_name === `${body.owner_username}/${body.name}`)) return send(409, { code: 'repo.exists', detail: 'That repository already exists.' });
+                const namespace = st.namespace;
+                if (st.repos.some((r) => r.full_name === `${namespace}/${body.name}`)) return send(409, { code: 'repo.exists', detail: 'That repository already exists.' });
                 const row = {
-                    name: body.name, full_name: `${body.owner_username}/${body.name}`, visibility: body.visibility,
-                    html_url: `https://git.openvibe.codes/${body.owner_username}/${body.name}`,
-                    clone_url: `https://git.openvibe.codes/${body.owner_username}/${body.name}.git`,
-                    default_branch: 'main', owner: { username: body.owner_username, subject },
+                    name: body.name, full_name: `${namespace}/${body.name}`, visibility: body.visibility,
+                    html_url: `https://git.openvibe.codes/${namespace}/${body.name}`,
+                    clone_url: `https://git.openvibe.codes/${namespace}/${body.name}.git`,
+                    default_branch: 'main', owner: { username: namespace, subject },
                 };
                 st.repos.push(row);
                 return send(201, row);
@@ -47,10 +48,9 @@ function fakeGit() {
                 const row = st.repos.find((r) => r.full_name === `${repoMatch[1]}/${repoMatch[2]}`);
                 return row ? send(200, row) : send(404, { code: 'repo.not_found' });
             }
-            const who = u.pathname.match(/^\/api\/v1\/profile\/([^/]+)$/);
-            if (req.method === 'GET' && who) {
+            if (req.method === 'GET' && u.pathname === '/api/v1/repos' && u.search === '?mine=1&sort=pushed&limit=50') {
                 if (!req.headers.authorization || !subject) return send(401, { code: 'auth.required' });
-                return send(200, { username: who[1], repositories: st.repos.filter((r) => r.full_name.startsWith(`${who[1]}/`)) });
+                return send(200, { repositories: st.repos.filter((r) => r.owner.subject === subject) });
             }
             if (req.method === 'POST' && u.pathname === '/api/v1/tokens') {
                 if (!req.headers.authorization || !subject) return send(401, { code: 'auth.subject_required' });
@@ -84,7 +84,7 @@ function fakeGit() {
             assert.doesNotMatch(page.text, /Link OpenVibe Git/);
             assert.match(page.text, /A new repository/);
             assert.match(page.text, /No repositories yet/);
-            const call = git.st.calls.find((c) => c.path === '/api/v1/profile/ada');
+            const call = git.st.calls.find((c) => c.path === '/api/v1/repos' && c.method === 'GET');
             assert.ok(call, 'the page read ada\'s repositories');
             assert.strictEqual(call.subject, ada.subject, 'named in X-OV-Subject');
             assert.strictEqual(call.claims.sub, 'svc:codes', 'the service token, not a person\'s');
@@ -106,13 +106,27 @@ function fakeGit() {
             assert.strictEqual(made.headers.get('location'), `/?mode=code&repo=${encodeURIComponent('https://git.openvibe.codes/ada/my-site')}`);
             const call = git.st.calls.filter((c) => c.method === 'POST' && c.path === '/api/v1/repos').pop();
             assert.strictEqual(call.subject, ada.subject);
-            assert.deepStrictEqual([call.body.name, call.body.owner_username, call.body.visibility, call.body.starter], ['my-site', 'ada', 'private', 'empty']);
+            assert.deepStrictEqual([call.body.name, call.body.owner_username, call.body.visibility, call.body.starter], ['my-site', undefined, 'private', 'empty']);
         });
 
         await check('their repositories are listed, private ones too, with a way to work on each', async () => {
             const page = await t.get('/git', { as: ada });
             assert.match(page.text, /ada\/my-site<\/a>[\s\S]*?Private[\s\S]*?href="\/\?mode=code&amp;repo=https%3A%2F%2Fgit\.openvibe\.codes%2Fada%2Fmy-site">Work on it/);
             assert.ok(!page.text.includes(TOKEN), 'no token on a page');
+        });
+
+        await check('renames keep historic repositories and Git chooses the namespace even for a stale token', async () => {
+            const renamed = { ...ada, username: 'adadev', display_name: 'AdaDev' };
+            const page = await t.get('/git', { as: renamed });
+            assert.match(page.text, /ada\/my-site/);
+            assert.match(page.text, /explore\?mine=1/);
+            const other = t.network.addUser('ada');
+            assert.doesNotMatch((await t.get('/git', { as: other })).text, /ada\/my-site/);
+            git.st.namespace = 'adadev';
+            const made = await t.get('/git/repos', { as: ada, form: { name: 'after-rename', private: '1' } });
+            assert.strictEqual(made.headers.get('location'), `/?mode=code&repo=${encodeURIComponent('https://git.openvibe.codes/adadev/after-rename')}`);
+            assert.equal((await t.get('/auth/me', { as: renamed })).json().user.display_name, 'AdaDev');
+            assert.equal((await t.get('/auth/me', { as: { ...renamed, display_name: 'Unrelated' } })).json().user.display_name, 'adadev');
         });
 
         await check('a task on the repository gets a Git token for the person, and the local disk when Codes shares it', async () => {

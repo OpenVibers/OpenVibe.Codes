@@ -8,7 +8,10 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const { boot, check, done } = require('./helpers/boot');
+
+const jq = (selector, body) => JSON.parse(execFileSync('jq', ['-c', selector], { input: body, encoding: 'utf8' }).trim());
 
 const STATUS_UPDATED = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'STATUS.json'), 'utf8')).updated;
 const PRIVATE = ['/projects', '/staff', '/auth/', '/oauth/test-callback'];
@@ -78,6 +81,45 @@ const PRIVATE = ['/projects', '/staff', '/auth/', '/oauth/test-callback'];
             assert.ok(!described.includes(']('), 'the described POST endpoint is a link');
             assert.ok(!described.includes('http'), 'the described POST endpoint names a URL to fetch');
         });
+        await check('documented CLI recipes run on Codes fixtures; MCP card and descriptor are exposed', async () => {
+            const harnesses = await t.get('/api/v1/harnesses');
+            assert.strictEqual(harnesses.status, 200);
+            const hBody = harnesses.json();
+            assert.ok(hBody.harnesses.length > 0);
+            assert.strictEqual(jq('.harnesses | length', harnesses.text), hBody.harnesses.length, 'harness recipe selector returns the catalog count');
+            const models = await t.get('/api/v1/harnesses/models');
+            assert.strictEqual(models.status, 200);
+            const mBody = models.json();
+            assert.ok(Array.isArray(mBody.agents));
+            assert.strictEqual(jq('.agents | length', models.text), mBody.agents.length, 'models recipe selector returns the agent count');
+            const md = await t.get('/start', { headers: { Accept: 'text/markdown' } });
+            assert.strictEqual(md.status, 200);
+            assert.match(md.headers.get('content-type') || '', /^text\/markdown/);
+            assert.ok(md.text.includes('Permission levels'), 'Markdown request returns the documented twin');
+
+            const agent = await t.get('/.well-known/agent.json');
+            assert.strictEqual(agent.status, 200);
+            const manifest = agent.json();
+            assert.strictEqual(manifest.mcp.url, 'https://openvibe.services/mcp');
+            assert.strictEqual(manifest.mcp.transport, 'streamable-http');
+            const mcp = await t.get('/.well-known/mcp.json');
+            assert.strictEqual(mcp.status, 200);
+            const card = mcp.json();
+            assert.strictEqual(card.site, 'openvibe.codes');
+            assert.ok(card.servers.some((x) => x.url === 'https://openvibe.services/mcp' && x.transport === 'streamable-http'));
+            assert.strictEqual(card.agentCard, 'https://openvibe.codes/.well-known/agent.json');
+
+            const llms = (await t.get('/llms.txt')).text;
+            assert.strictEqual((llms.match(/## Command line/g) || []).length, 1, 'one Command line section');
+            assert.ok(llms.includes('curl -fsS "https://openvibe.codes/api/v1/harnesses" | jq \'.harnesses | length\''), 'harnesses recipe');
+            assert.ok(llms.includes('curl -fsS "https://openvibe.codes/api/v1/harnesses/models" | jq \'.agents | length\''), 'models recipe');
+            assert.ok(llms.includes('-H "Accept: text/markdown" "https://openvibe.codes/start" | head -20'), 'Markdown recipe');
+            assert.ok(llms.includes('https://openvibe.codes/.well-known/agent.json'));
+            assert.ok(llms.includes('https://openvibe.codes/.well-known/mcp.json'));
+            assert.ok(llms.includes('https://openvibe.codes/openapi.json'));
+            assert.ok(llms.includes('https://openvibe.network/agents'));
+        });
+
         await check('llms-full.txt: 200 text/plain, the site title, and every page the sitemap lists', async () => {
             const r = await t.get('/llms-full.txt');
             assert.strictEqual(r.status, 200);

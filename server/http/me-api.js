@@ -244,7 +244,7 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         return res.json({ q, sections, create });
     });
 
-    // A new repository on OpenVibe Git, under the person signed in (their Network username is the Git namespace):
+    // A new repository on OpenVibe Git, under the person signed in (Git resolves their namespace from the subject):
     // ask 348's "Create …" row. The name is validated, the call is same-origin, and it counts as one of their writes.
     r.post('/repos', actorLimits.budget('codes.repo.create'), json, async (req, res) => {
         if (!signedIn(req)) return problem(req, res, 401, 'auth.required', 'sign in to make a repository');
