@@ -9,6 +9,8 @@
   'use strict';
   var app = document.querySelector('[data-chat]');
   if (!app) return;
+  // The phone box is ~170 px wide: these examples fit whole at the 14 px the shared suggestion line uses.
+  var PHONE_EXAMPLES = ['Fix a failing test', 'Explain this codebase', 'Add tests for a change', 'Make a small web page', 'Review my last commit'];
   var STARTERS = [
     ['code', 'Make me a one-page site for my stream'],
     ['code', 'Fix a bug in one of my repositories'],
@@ -108,6 +110,9 @@
     app.replaceWith(host);
     document.documentElement.classList.add('co-has-messenger');
     var opened = /^[a-z][a-z0-9-]{0,30}:[A-Za-z0-9._~-]{1,160}$/.test(open) ? open : null;
+    // 12-18 (the owner's phone shot, 390 px): the box is one short line between the + and send buttons, so the long
+    // coding examples were cut (or slid under the controls). On a phone the examples are short enough to fit whole.
+    var phone = !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches);
     var s = S.mount(host, {
       base: 'https://openvibe.network/api/frame',
       token: function () { var N = window.OpenVibeNavbar; return (N && N.token && N.token()) || token; },
@@ -122,6 +127,20 @@
       placeholder: 'Describe what to build, or ask about code',
       onEvent: function (type, d) { if (type === 'session.opened' && d && d.ref) place({ ref: d.ref }); else if (type === 'session.blank') place({ blank: true }); },
     });
+    if (phone) {
+      var n = 0;
+      (function shorten() {
+        var ta = host.querySelector('textarea[data-ov-trending="own"]');
+        var after = ta && ta.nextElementSibling;
+        var T = window.OVTrending;
+        if (ta && after && after.classList.contains('ovt-ghost') && T && typeof T.attach === 'function') {
+          T.attach(ta, { items: function () { return PHONE_EXAMPLES; }, chips: true, prefix: '' });
+          if (ta.form) ta.form.dataset.ovcExamples = JSON.stringify(PHONE_EXAMPLES);
+          return;
+        }
+        if (n++ < 200) setTimeout(shorten, 40);
+      })();
+    }
     if (prompt && s && typeof s.prefill === 'function') s.prefill(prompt);
   }
 
