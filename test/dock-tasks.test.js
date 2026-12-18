@@ -299,7 +299,8 @@ function assertSummary(s) {
     }
 
     // The quota: its own boot with the limiter counting, so the other checks stay uncounted.
-    const q = await boot({ run, actorLimits: true });
+    // Keep all seven requests in one fixed minute bucket, regardless of runner timing.
+    const q = await boot({ run, actorLimits: true, limitsNow: () => Date.UTC(2026, 11, 18, 17, 42, 30) });
     try {
         const cara = q.network.addUser('cara');
         await check('the start quota refuses the seventh task in a minute, before any work', async () => {

@@ -514,6 +514,13 @@ function extraHeaders(env) {
     return out;
 }
 
+// Dynamic route names and placeholders are not evidence of which model answered.
+function modelLabel(value) {
+    const id = typeof value === 'string' ? value.trim() : '';
+    if (!id || id.length > 300 || !/^[a-z0-9][a-z0-9._:+@/-]*$/i.test(id)) return null;
+    return /^(?:unknown|undefined|default|none|null|n\/a|auto|openvibe(?:\/(?:auto|balanced|economy|fast|private))?)$/i.test(id) ? null : id;
+}
+
 /**
  * One turn through OpenVibe.Exchange's compatible API, using the SDK's Exchange client: the same Chat Completions body
  * and tool loop as the direct path, with the Exchange's key, timeout and receipt. `key` is the person's or the
@@ -605,7 +612,7 @@ function apiAgent(spec) {
                 yield ev.init(sessionId, spec.id, model);
                 const u = { input: 0, output: 0, cacheRead: 0 };
                 const reported = { usd: 0, any: false };
-                let lastText = '';
+                let finalText = '';
                 let turns = 0;
                 let failure = null;
                 /** One call without tools for the summary tier, through the same transport; its tokens and cost count. */
@@ -629,7 +636,9 @@ function apiAgent(spec) {
                 };
                 // The model AI says ran, and its route disclosure (x_openvibe), recorded on the run's result.
                 let resolvedModel = null;
+                let reportedModel = null;
                 let disclosure = null;
+                const answerModel = () => resolvedModel || reportedModel || model;
                 // The latest turn's AI run, advise asks against; the advice spent on this task; and the Exchange's
                 // receipt for the answer (x_openvibe.receipt_id), carried on the result for the check and the page.
                 let adviceRunId = null;
@@ -638,6 +647,8 @@ function apiAgent(spec) {
                 try {
                     turnLoop: while (turns < maxTurns && !cancelled) {
                         turns++;
+                        // A refused next completion must not keep a tool turn's receipt either.
+                        resolvedModel = reportedModel = disclosure = receiptId = null;
                         const dropped = trimContext(messages, budget);
                         if (dropped) yield ev.warning(`older tool output (${dropped} characters) was dropped to keep the conversation under ${budget} characters`);
                         // The second tier: still over the limit, the earlier turns become a summary the model writes.
@@ -711,13 +722,6 @@ function apiAgent(spec) {
                             if (cancelled) break turnLoop;
                         }
                         const x = body && body.x_openvibe && typeof body.x_openvibe === 'object' ? body.x_openvibe : null;
-                        if (x) {
-                            if (x.resolved_model) resolvedModel = String(x.resolved_model);
-                            if (x.run_id) adviceRunId = String(x.run_id);
-                            if (x.receipt_id) receiptId = String(x.receipt_id);
-                            disclosure = { ...(disclosure || {}), ...x };
-                        }
-                        if (!adviceRunId && body && typeof body.id === 'string' && body.id.startsWith('chatcmpl-')) adviceRunId = body.id.slice('chatcmpl-'.length);
                         if ((res && !res.ok) || !body || !Array.isArray(body.choices) || !body.choices[0]) {
                             // An exact id AI refused (ai.model_not_found / ai.model_unavailable) is its own answer:
                             // it is reported as it is, and this loop never asks for a different model instead.
@@ -727,20 +731,39 @@ function apiAgent(spec) {
                             yield ev.error(failure);
                             break;
                         }
+                        // Attribution belongs to this completion, not a previous tool turn. With the
+                        // catalog off AI still names its answer in body.model; keep it distinct from
+                        // a resolved artifact, and keep sending the original model on later requests.
+                        resolvedModel = modelLabel(x?.resolved_model);
+                        reportedModel = !resolvedModel && (spec.exchange || spec.id === 'openvibe-ai' || x) ? modelLabel(body.model) : null;
+                        disclosure = x;
+                        receiptId = x?.receipt_id ? String(x.receipt_id) : null;
+                        if (x?.run_id) adviceRunId = String(x.run_id);
+                        if (!adviceRunId && typeof body.id === 'string' && body.id.startsWith('chatcmpl-')) adviceRunId = body.id.slice('chatcmpl-'.length);
                         const usage = body.usage || {};
                         if (x && Number.isFinite(+x.cost_usd)) { reported.usd += +x.cost_usd; reported.any = true; }
                         u.input += +usage.prompt_tokens || 0; u.output += +usage.completion_tokens || 0;
                         u.cacheRead += +(usage.prompt_cache_hit_tokens || (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens)) || 0;
                         const msg = body.choices[0].message || {};
                         messages.push({ role: 'assistant', content: msg.content || '', ...(msg.tool_calls ? { tool_calls: msg.tool_calls } : {}) });
-                        if (String(msg.content || '').trim()) { lastText = msg.content; yield ev.text(msg.content, resolvedModel || model); }
+                        const text = typeof msg.content === 'string' && msg.content.trim() ? msg.content : '';
+                        if (text) yield ev.text(text, answerModel());
                         const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-                        if (!calls.length) break;
+                        if (!calls.length) {
+                            // Earlier tool turns may have prose, but none can supply the answer
+                            // for this completion's model and receipt.
+                            if (text) finalText = text;
+                            else {
+                                failure = `${spec.name} returned an empty final answer`;
+                                yield ev.error(failure);
+                            }
+                            break;
+                        }
                         for (const call of calls) {
                             const name = call.function && call.function.name;
                             let args = {};
                             try { args = JSON.parse((call.function && call.function.arguments) || '{}'); } catch { /* answered as an error below */ }
-                            yield ev.toolUse(call.id, SHOWN_AS[name] || name, shownInput(name, args), resolvedModel || model);
+                            yield ev.toolUse(call.id, SHOWN_AS[name] || name, shownInput(name, args), answerModel());
                             let out;
                             const def = defs[name];
                             if (!def) out = [`unknown tool ${name}`, true];
@@ -793,15 +816,21 @@ function apiAgent(spec) {
                             messages.push({ role: 'tool', tool_call_id: call.id, content: String(out[0]).slice(0, 16_000) });
                         }
                     }
-                    if (!failure && !cancelled && turns >= maxTurns && !lastText) failure = `${spec.name} reached its turn limit (${maxTurns}) without an answer`;
+                    if (!failure && !cancelled && !finalText) {
+                        failure = `${spec.name} reached its turn limit (${maxTurns}) without an answer`;
+                        yield ev.error(failure);
+                    }
                 } catch (err) {
                     failure = cancelled ? `${spec.name} was stopped` : `${spec.name} could not be reached: ${err.message}`;
                     yield ev.error(failure);
                 }
-                if (ctx.sessions) ctx.sessions.save(sessionId, { agent: spec.id, model: resolvedModel || model, messages: forResume(messages, 200) });
+                const answered = Boolean(finalText && !failure && !cancelled);
+                if (!answered) resolvedModel = reportedModel = disclosure = receiptId = null;
+                if (ctx.sessions) ctx.sessions.save(sessionId, { agent: spec.id, model: answerModel(), messages: forResume(messages, 200) });
                 const cost = reported.any ? reported.usd : (u.input * (spec.priceIn || 0) + u.output * (spec.priceOut || 0)) / 1000;
-                yield ev.result({ ok: !failure && !cancelled, text: failure || lastText, sessionId, model: resolvedModel || model, startedAt, turns, costUsd: cost,
+                yield ev.result({ ok: answered, text: answered ? finalText : (failure || `${spec.name} was stopped`), sessionId, model: answerModel(), startedAt, turns, costUsd: cost,
                     ...(resolvedModel ? { resolved_model: resolvedModel } : {}),
+                    ...(reportedModel ? { reported_model: reportedModel } : {}),
                     ...(receiptId ? { receipt_id: receiptId } : {}),
                     ...(disclosure ? { disclosure } : {}),
                     usage: ev.usage({ input: u.input - u.cacheRead, output: u.output, cacheRead: u.cacheRead }) });

@@ -11,6 +11,8 @@ const os = require('os');
 const path = require('path');
 const { createHarness, exchangeKeyOf, exchangeModelOf, platformHost } = require('../harness');
 const { createStore } = require('../harness/sessions');
+const { compact, runJob } = require('../harness/job');
+const { usageOf } = require('../server/domain/run-tasks');
 const { load: loadConfig } = require('../server/config');
 const { check, done } = require('./helpers/boot');
 
@@ -28,14 +30,17 @@ function mockExchange({ script = [] } = {}) {
         if (step && step.status) {
             return new Response(JSON.stringify(step.body || { error: { message: 'refused' } }), { status: step.status, headers: { 'content-type': 'application/json' } });
         }
-        const message = step && step.calls
-            ? { role: 'assistant', content: '', tool_calls: step.calls.map((c, i) => ({ id: `call_${requests.length}_${i}`, type: 'function', function: { name: c[0], arguments: JSON.stringify(c[1]) } })) }
-            : { role: 'assistant', content: (step && step.content) || 'all done' };
+        const message = {
+            role: 'assistant',
+            content: step && 'content' in step ? step.content : step?.calls ? '' : 'all done',
+            ...(step?.calls ? { tool_calls: step.calls.map((c, i) => ({ id: `call_${requests.length}_${i}`, type: 'function', function: { name: c[0], arguments: JSON.stringify(c[1]) } })) } : {}),
+        };
         return new Response(JSON.stringify({
             id: 'chatcmpl-run_test', object: 'chat.completion',
             choices: [{ index: 0, message, finish_reason: 'stop' }],
             usage: { prompt_tokens: 1000, completion_tokens: 100, prompt_cache_hit_tokens: 400 },
-            x_openvibe: { run_id: 'run_test', model: 'deepseek-chat', cost_usd: 0.00042, receipt_id: 'rcpt_test' },
+            model: step?.model,
+            x_openvibe: step && 'x' in step ? step.x : { run_id: 'run_test', model: 'deepseek-chat', cost_usd: 0.00042, receipt_id: 'rcpt_test' },
         }), { status: 200, headers: { 'content-type': 'application/json' } });
     };
     return { requests, fetchImpl };
@@ -72,6 +77,165 @@ const collect = async (run) => { const out = []; for await (const e of run) out.
         assert.strictEqual(r.receipt_id, 'rcpt_test', 'the Exchange receipt is on the result');
         assert.strictEqual(r.total_cost_usd, 0.00084, 'the reported costs are summed');
         assert.deepStrictEqual([r.usage.input_tokens, r.usage.cache_read_input_tokens, r.usage.output_tokens], [1200, 800, 200]);
+    });
+
+    async function answer(script) {
+        const api = mockExchange({ script });
+        const env = { ...baseEnv, OPENVIBE_EXCHANGE_KEY: EXCHANGE_KEY };
+        const store = createStore({ env });
+        const h = createHarness({ env, fetch: api.fetchImpl, store });
+        const events = await collect(h.run({ prompt: 'say hello', agent: 'deepseek', cwd: work, permission: 'read', handoff: false }));
+        const result = events.at(-1);
+        assert.strictEqual(result.is_error, false, result.result);
+        assert.ok(api.requests.every((r) => r.body.model === 'deepseek-chat'), 'a report never changes the requested model');
+        const log = events.flatMap((e) => compact(e) || []);
+        return { result, models: events.filter((e) => e.type === 'assistant').map((e) => e.message.model),
+            saved: store.load(result.session_id).model, attempt: usageOf({ log }).model };
+    }
+
+    await check('without a catalog disclosure the completion model reaches the answer, session and attempt', async () => {
+        const x = { run_id: 'run_a', provider: 'example', fallback_used: true, cost_usd: 0.005, receipt_id: 'rcpt_a' };
+        const { result, models, saved, attempt } = await answer([{ model: 'example/writer@v3', x }]);
+        assert.deepStrictEqual([result.model, ...models, saved, attempt], Array(4).fill('example/writer@v3'));
+        assert.strictEqual(result.reported_model, 'example/writer@v3');
+        assert.strictEqual(result.resolved_model, undefined, 'a reported name is not a catalog resolution');
+        assert.strictEqual(result.total_cost_usd, 0.005);
+        assert.deepStrictEqual(result.disclosure, x);
+        assert.strictEqual(usageOf({ reported_model: result.reported_model }).model, result.model, 'also with a trimmed log');
+    });
+
+    await check('a plain completion without x_openvibe keeps its model through a bench job, even without the log', async () => {
+        const env = { ...baseEnv, OPENVIBE_EXCHANGE_KEY: EXCHANGE_KEY };
+        const api = mockExchange({ script: [{ model: ' writer-v3 ', x: null }] });
+        const harness = createHarness({ env, fetch: api.fetchImpl, store: createStore({ env }) });
+        const job = await runJob({ input: JSON.stringify({ kind: 'bench', prompt: 'say hello', agent: 'deepseek' }),
+            harness, emit: () => {}, writeResult: () => {}, env, tmp: dir });
+        assert.strictEqual(job.ok, true, job.error);
+        assert.strictEqual(job.reported_model, 'writer-v3');
+        assert.strictEqual(job.resolved_model, undefined);
+        assert.strictEqual(usageOf({ ...job, log: [] }).model, 'writer-v3');
+    });
+
+    await check('a resolved artifact takes precedence over a different provider label', async () => {
+        const { result, saved, attempt } = await answer([{ model: 'provider-label', x: { resolved_model: 'acme/m1@rev' } }]);
+        assert.deepStrictEqual([result.model, result.resolved_model, saved, attempt], Array(4).fill('acme/m1@rev'));
+        assert.strictEqual(result.reported_model, undefined);
+    });
+
+    await check('generic, missing and malformed labels leave the request intact, not a made-up resolution', async () => {
+        for (const model of [undefined, null, {}, 123, ' ', 'UNKNOWN', 'n/a', 'undefined', 'model with spaces', 'auto', 'openvibe', 'OpenVibe/Auto', 'openvibe/private', 'openvibe/balanced', 'openvibe/fast', 'openvibe/economy']) {
+            const { result, saved, attempt } = await answer([{ model, x: null }]);
+            assert.deepStrictEqual([result.model, saved, attempt], Array(3).fill('deepseek-chat'));
+            assert.strictEqual(result.resolved_model, undefined);
+            assert.strictEqual(result.reported_model, undefined);
+        }
+    });
+
+    await check('the final answer never inherits a tool turn’s model, receipt or disclosure', async () => {
+        const first = { calls: [['read_file', { path: 'src/a.js' }]], x: { resolved_model: 'example/tool@v1', receipt_id: 'rcpt_tool', cost_usd: 0.001 } };
+        const last = { model: 'writer-v3', x: { run_id: 'run_b', cost_usd: 0.002 } };
+        const { result, models, saved, attempt } = await answer([first, last]);
+        assert.deepStrictEqual(models, ['example/tool@v1', 'writer-v3']);
+        assert.deepStrictEqual([result.model, saved, attempt], Array(3).fill('writer-v3'));
+        assert.strictEqual(result.resolved_model, undefined);
+        assert.strictEqual(result.receipt_id, undefined);
+        assert.deepStrictEqual(result.disclosure, last.x);
+        assert.strictEqual(result.total_cost_usd, 0.003);
+    });
+
+    await check('a blank final answer or tool-only final turn is a failure, not a draft under someone else’s receipt', async () => {
+        const env = { ...baseEnv, OPENVIBE_EXCHANGE_KEY: EXCHANGE_KEY };
+        const first = { model: 'writer-a', content: 'The earlier tool draft.', calls: [['read_file', { path: 'src/a.js' }]],
+            x: { resolved_model: 'writer-a', receipt_id: 'rcpt_a', cost_usd: 0.001 } };
+        for (const [script, maxTurns, expected, total] of [
+            [[first, { model: 'writer-b', content: '   ', x: { receipt_id: 'rcpt_b', cost_usd: 0.002 } }], undefined, /empty final answer/i, 0.003],
+            [[first], 1, /turn limit.*without an answer/i, 0.001],
+        ]) {
+            const api = mockExchange({ script });
+            const store = createStore({ env });
+            const h = createHarness({ env, fetch: api.fetchImpl, store });
+            const result = (await collect(h.run({ prompt: 'finish', agent: 'deepseek', cwd: work, permission: 'read', handoff: false, maxTurns }))).at(-1);
+            assert.strictEqual(result.is_error, true);
+            assert.match(result.result, expected);
+            assert.ok(!result.result.includes('The earlier tool draft.'));
+            assert.deepStrictEqual([result.model, store.load(result.session_id).model], ['deepseek-chat', 'deepseek-chat']);
+            assert.deepStrictEqual([result.receipt_id, result.reported_model, result.resolved_model, result.disclosure], [undefined, undefined, undefined, undefined]);
+            assert.strictEqual(result.total_cost_usd, total, 'unsuccessful completion costs are still accounted for');
+        }
+    });
+
+    await check('the chosen text and receipt survive an Exchange tool turn and agree in the job and compact result', async () => {
+        const env = { ...baseEnv, OPENVIBE_EXCHANGE_KEY: EXCHANGE_KEY };
+        const winner = { run_id: 'winner', receipt_id: 'rcpt_winner', cost_usd: 0.002 };
+        const api = mockExchange({ script: [
+            { model: 'writer-a', content: 'draft', calls: [['read_file', { path: 'src/a.js' }]], x: { receipt_id: 'rcpt_other', cost_usd: 0.001 } },
+            { model: 'writer-b', content: 'final answer', x: winner },
+        ] });
+        const h = createHarness({ env, fetch: api.fetchImpl, store: createStore({ env }) });
+        const job = await runJob({ input: JSON.stringify({ kind: 'bench', prompt: 'finish', agent: 'deepseek' }), harness: h, emit: () => {}, writeResult: () => {}, env, tmp: dir });
+        assert.strictEqual(job.ok, true, job.error);
+        const terminal = job.log.find((l) => l.t === 'done');
+        assert.strictEqual(job.output, 'final answer');
+        assert.deepStrictEqual([job.model, job.reported_model, job.receipt_id, job.disclosure, job.cost_usd],
+            ['writer-b', 'writer-b', 'rcpt_winner', winner, 0.003]);
+        assert.deepStrictEqual([terminal.text, terminal.model, terminal.session, terminal.receipt_id, terminal.disclosure],
+            [job.output, job.model, job.session, job.receipt_id, job.disclosure]);
+        assert.ok(api.requests.every((r) => r.body.model === 'deepseek-chat'));
+    });
+
+    await check('legacy handoff logs never let a losing harness override the terminal model, session or usage', () => {
+        const previous = [{ t: 'agent', agent: 'first', model: 'requested-first', session: 'sess-failed', resolved_model: 'failed-artifact' },
+            { t: 'usage', input_tokens: 80, output_tokens: 20 }, { t: 'tool' }, { t: 'handoff', from: 'first' }];
+        const log = [...previous, { t: 'agent', agent: 'second', model: 'requested-second', session: 'sess-winning' },
+            { t: 'usage', input_tokens: 44, output_tokens: 1 }, { t: 'done', ok: true, model: 'final-writer', turns: 2, disclosure: { receipt_id: 'receipt-final' } }];
+        assert.deepStrictEqual(usageOf({ log, tokens: 450, cost_usd: 0.002 }),
+            { model: 'final-writer', session: 'sess-winning', tokens: 450, cost_usd: 0.002, steps: null, turns: 2 });
+        assert.strictEqual(usageOf({ log }).tokens, 45, 'legacy fallback uses the current harness only');
+        assert.strictEqual(usageOf({ log, tokens: 0 }).tokens, 0, 'authoritative zero does not borrow historical usage');
+        const clipped = [previous[0], previous[1], { t: 'note', text: 'The rest of this session was too long to keep.' }];
+        assert.deepStrictEqual(usageOf({ log: clipped, tokens: 450, cost_usd: 0.002 }),
+            { model: null, session: null, tokens: 450, cost_usd: 0.002, steps: null, turns: null }, 'no winner is inferred from a lost log tail');
+    });
+
+    await check('a bench job keeps terminal attribution after the transcript cuts off before a local handoff', async () => {
+        const ev = require('../harness/events');
+        const harness = { async *run() {
+            yield { ...ev.init('sess-failed', 'first', 'failed-artifact'), _attempt: 1 };
+            yield { ...ev.usageEvent('first', ev.usage({ input: 80, output: 20 })), _attempt: 1 };
+            yield { ...ev.toolUse('tool_first', 'Read', {}, 'failed-artifact'), _attempt: 1 };
+            for (let i = 0; i < 150; i++) yield { ...ev.text('x'.repeat(5000), 'failed-artifact'), _attempt: 1 };
+            yield { type: 'system', subtype: 'handoff', from: 'first', _attempt: 1 };
+            yield { ...ev.init('sess-winning', 'second', 'requested-second'), _attempt: 2 };
+            yield { ...ev.toolUse('tool_final', 'Read', {}, 'final-writer'), _attempt: 2 };
+            yield { ...ev.result({ ok: true, text: 'winner’s answer', model: 'final-writer', sessionId: 'sess-winning', turns: 2,
+                costUsd: 0.002, usage: ev.usage({ input: 400, output: 50 }), reported_model: 'final-writer', receipt_id: 'receipt-final',
+                disclosure: { receipt_id: 'receipt-final' } }), _attempt: 2 };
+        } };
+        const job = await runJob({ input: JSON.stringify({ kind: 'bench', prompt: 'finish' }), harness, emit: () => {}, writeResult: () => {}, env: baseEnv, tmp: dir });
+        assert.strictEqual(job.ok, true);
+        assert.strictEqual(job.output, 'winner’s answer');
+        assert.ok(job.log.some((l) => l.t === 'agent' && l.session === 'sess-failed'));
+        assert.ok(!job.log.some((l) => l.t === 'handoff' || l.t === 'done'), 'the terminal attribution is not present in the log');
+        assert.deepStrictEqual([job.receipt_id, job.disclosure.receipt_id], ['receipt-final', 'receipt-final']);
+        const expected = { model: 'final-writer', session: 'sess-winning', tokens: 450, cost_usd: 0.002, steps: 1, turns: 2 };
+        assert.deepStrictEqual(usageOf(job), expected);
+        assert.deepStrictEqual(usageOf({ ...job, log: [] }), expected);
+    });
+
+    await check('a refused completion does not claim an earlier tool receipt', async () => {
+        const env = { ...baseEnv, OPENVIBE_EXCHANGE_KEY: EXCHANGE_KEY };
+        const api = mockExchange({ script: [
+            { calls: [['read_file', { path: 'src/a.js' }]], x: { resolved_model: 'example/tool@v1', receipt_id: 'rcpt_tool', cost_usd: 0.001 } },
+            { status: 400 },
+        ] });
+        const h = createHarness({ env, fetch: api.fetchImpl, store: createStore({ env }) });
+        const events = await collect(h.run({ prompt: 'say hello', agent: 'deepseek', cwd: work, permission: 'read', handoff: false }));
+        const result = events.at(-1);
+        assert.strictEqual(result.is_error, true);
+        assert.strictEqual(result.total_cost_usd, 0.001);
+        assert.strictEqual(result.receipt_id, undefined);
+        assert.strictEqual(result.disclosure, undefined);
+        assert.strictEqual(result.resolved_model, undefined);
     });
 
     await check('the agent\'s model id goes as it is; OPENVIBE_EXCHANGE_MODEL can name an Exchange catalog id', () => {

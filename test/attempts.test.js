@@ -108,6 +108,23 @@ const TASK = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
             assert.strictEqual(read.json.attempts[0].state, 'done');
         });
 
+        await check('the stored attempt uses a failover winner’s terminal usage even when the log only retained the loser', async () => {
+            const id = await startTask();
+            await endAttempt(id, { state: 'succeeded', result: {
+                ok: true, summary: 'final answer', files: [],
+                model: 'final-writer', session: 'sess-winning', tokens: 450, turns: 2, steps: 1, cost_usd: 0.002,
+                log: [
+                    { t: 'agent', agent: 'first', model: 'requested-first', session: 'sess-failed', resolved_model: 'failed-artifact' },
+                    { t: 'usage', input_tokens: 80, output_tokens: 20 },
+                    { t: 'note', level: 'warning', text: 'The rest of this session was too long to keep.' },
+                ],
+            } });
+            const [attempt] = await attemptsOf(id);
+            assert.deepStrictEqual([attempt.model, attempt.session, Number(attempt.tokens), Number(attempt.cost_usd)],
+                ['final-writer', 'sess-winning', 450, 0.002]);
+            assert.deepStrictEqual([Number(attempt.steps), Number(attempt.turns)], [1, 2]);
+        });
+
         await check('a crash: the same conversation continues, with the session to resume', async () => {
             const id = await startTask();
             const result = {
