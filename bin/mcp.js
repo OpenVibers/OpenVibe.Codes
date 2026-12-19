@@ -206,7 +206,12 @@ async function actorTask(args) {
         await sleep(Math.min(ACTOR_POLL_MS, Math.max(0, until - Date.now())));
         const left = until - Date.now();
         if (left <= 0) break;
-        try { t = (await call(c, 'GET', `/api/v1/me/actor/tasks/${encodeURIComponent(t.id)}`, undefined, left)).task || t; } catch { /* read again next time */ }
+        try {
+            // The read is bound by the time the run has left and by the per-request cap (30 s).
+            const got = await call(c, 'GET', `/api/v1/me/actor/tasks/${encodeURIComponent(t.id)}`, undefined, Math.min(30_000, left));
+            // A read that answered after the deadline is not an answer.
+            if (Date.now() < until) t = got.task || t;
+        } catch { /* read again next time */ }
     }
     return text({ ...t, ...(t && !ACTOR_DONE.has(t.state) ? { note: 'still running: read it with codes_actor_show' } : {}) });
 }
@@ -374,7 +379,10 @@ async function approve(args) {
         const left = until - Date.now();
         if (left <= 0) break;
         let st = null;
-        try { st = await call(c, 'GET', `/api/v1/tasks/${encodeURIComponent(task)}/approvals/${encodeURIComponent(created.id)}?wait=1`, undefined, left); } catch { st = null; }
+        try {
+            // The read is bound by the time the answer has left and by the per-request cap (30 s).
+            st = await call(c, 'GET', `/api/v1/tasks/${encodeURIComponent(task)}/approvals/${encodeURIComponent(created.id)}?wait=1`, undefined, Math.min(30_000, left));
+        } catch { st = null; }
         // An answer that arrives after the deadline is not an answer: the tool is told there was none.
         if (st && st.decision && Date.now() < until) {
             return {

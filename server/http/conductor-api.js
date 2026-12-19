@@ -40,6 +40,8 @@ const APPROVAL = /^apr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ANTHROPIC_AGENTS = new Set(['claude-code', 'claude-other']);
 const ANTHROPIC_MODEL = /(^|[^a-z])(claude|opus|sonnet|haiku|anthropic)([^a-z]|$)/i;
 const WAIT_MS = 20_000;
+// The last read of a long poll starts with room to answer inside the window.
+const WAIT_MARGIN_MS = 250;
 
 function createConductorApi({ config, store, keys, harnesses, tasks, conductor, approvals, machines = null, fleet = null, actorLimits, log = console, sessionImports = null }) {
     const r = asyncRouter();
@@ -300,9 +302,9 @@ function createConductorApi({ config, store, keys, harnesses, tasks, conductor, 
         const until = Date.now() + WAIT_MS;
         let found = await approvals.get(row.id, req.params.aid);
         while (found && !found.decision && wait && Date.now() < until) {
-            // The wait never runs past the deadline the answer has, and a read only starts with time to answer.
-            await new Promise((done) => setTimeout(done, Math.min(waitPollMs, Math.max(0, until - Date.now()))));
-            if (Date.now() >= until) break;
+            // The wait never runs past the deadline the answer has, and the last read starts with room to answer.
+            await new Promise((done) => setTimeout(done, Math.min(waitPollMs, Math.max(0, until - Date.now() - WAIT_MARGIN_MS))));
+            if (Date.now() >= until - WAIT_MARGIN_MS) break;
             found = await approvals.get(row.id, req.params.aid);
         }
         if (!found) return problem(req, res, 404, 'approval.not_found', 'no such approval');
