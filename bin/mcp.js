@@ -31,7 +31,10 @@ const { probe: probeLogins } = require('../engine/logins');
 const { createShip } = require('../server/domain/ship');
 
 const APPROVAL_TIMEOUT_MS = Math.max(10_000, Number(process.env.APPROVAL_TIMEOUT_MS) || 15 * 60_000);
-const POLL_MS = 2500;
+// How often the MCP asks Codes for an answer (a test can shorten this; the production default stays).
+const APPROVAL_POLL_MS = Math.max(50, Number(process.env.OPENVIBE_APPROVAL_POLL_MS) || 2500);
+// How often the MCP reads an Actor task again: its own interval (the approvals' one says nothing about it).
+const ACTOR_POLL_MS = Math.max(50, Number(process.env.OPENVIBE_ACTOR_POLL_MS) || 2500);
 const TASK = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const REPO = /^https:\/\/[^\s@]+\/[^\s@]+$/;
 
@@ -199,8 +202,16 @@ async function actorTask(args) {
     const waitMs = Math.min(900, Math.max(0, args.wait_s == null ? 300 : Number(args.wait_s) || 0)) * 1000;
     const until = Date.now() + waitMs;
     while (t && !ACTOR_DONE.has(t.state) && Date.now() < until) {
-        await sleep(POLL_MS);
-        try { t = (await call(c, 'GET', `/api/v1/me/actor/tasks/${encodeURIComponent(t.id)}`)).task || t; } catch { /* read again next time */ }
+        // The wait never runs past the deadline the run has, and a read only starts with time to answer.
+        await sleep(Math.min(ACTOR_POLL_MS, Math.max(0, until - Date.now())));
+        const left = until - Date.now();
+        if (left <= 0) break;
+        try {
+            // The read is bound by the time the run has left and by the per-request cap (30 s).
+            const got = await call(c, 'GET', `/api/v1/me/actor/tasks/${encodeURIComponent(t.id)}`, undefined, Math.min(30_000, left));
+            // A read that answered after the deadline is not an answer.
+            if (Date.now() < until) t = got.task || t;
+        } catch { /* read again next time */ }
     }
     return text({ ...t, ...(t && !ACTOR_DONE.has(t.state) ? { note: 'still running: read it with codes_actor_show' } : {}) });
 }
@@ -363,10 +374,17 @@ async function approve(args) {
     if (created.decision) return { behavior: created.decision === 'allow' ? 'allow' : 'deny', message: created.message || 'already decided' };
     const until = Date.now() + APPROVAL_TIMEOUT_MS;
     while (Date.now() < until) {
-        await sleep(POLL_MS);
+        // The wait never runs past the deadline the answer has, and a read only starts with time to answer.
+        await sleep(Math.min(APPROVAL_POLL_MS, Math.max(0, until - Date.now())));
+        const left = until - Date.now();
+        if (left <= 0) break;
         let st = null;
-        try { st = await call(c, 'GET', `/api/v1/tasks/${encodeURIComponent(task)}/approvals/${encodeURIComponent(created.id)}?wait=1`); } catch { st = null; }
-        if (st && st.decision) {
+        try {
+            // The read is bound by the time the answer has left and by the per-request cap (30 s).
+            st = await call(c, 'GET', `/api/v1/tasks/${encodeURIComponent(task)}/approvals/${encodeURIComponent(created.id)}?wait=1`, undefined, Math.min(30_000, left));
+        } catch { st = null; }
+        // An answer that arrives after the deadline is not an answer: the tool is told there was none.
+        if (st && st.decision && Date.now() < until) {
             return {
                 behavior: st.decision === 'allow' ? 'allow' : 'deny',
                 message: st.message || (st.decision === 'allow' ? 'the owner said yes' : 'the owner said no'),

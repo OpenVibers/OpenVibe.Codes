@@ -39,12 +39,13 @@ const MESSAGE = /^msg_[0-9A-HJKMNP-TV-Z]{26}$/;
 const APPROVAL = /^apr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ANTHROPIC_AGENTS = new Set(['claude-code', 'claude-other']);
 const ANTHROPIC_MODEL = /(^|[^a-z])(claude|opus|sonnet|haiku|anthropic)([^a-z]|$)/i;
-const WAIT_MS = 20_000;
-const WAIT_POLL_MS = 750;
+const { createApprovalAnswer } = require('./approval-answer');
 
 function createConductorApi({ config, store, keys, harnesses, tasks, conductor, approvals, machines = null, fleet = null, actorLimits, log = console, sessionImports = null }) {
     const r = asyncRouter();
     const db = store.db;
+    // How often a long-polled approval answer looks again (a test can shorten it; the production default is 750 ms).
+    const waitPollMs = config.conductor?.approvalWaitPollMs ?? 750;
     const problem = (req, res, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
     const json = express.json({ limit: '12mb' });          // four 2 MB images, base64
     const small = express.json({ limit: '64kb' });
@@ -292,19 +293,8 @@ function createConductorApi({ config, store, keys, harnesses, tasks, conductor, 
     });
 
     /** The answer, long-polled: a decision at once, or within 20 s; ?wait=0 answers what is there now. */
-    r.get('/tasks/:id/approvals/:aid', person, actorLimits.reads('codes.read'), async (req, res) => {
-        const row = await ownTask(req, req.params.id);
-        if (!row || !APPROVAL.test(String(req.params.aid))) return problem(req, res, 404, 'approval.not_found', 'no such approval');
-        const wait = String(req.query.wait || '1') !== '0';
-        const until = Date.now() + WAIT_MS;
-        let found = await approvals.get(row.id, req.params.aid);
-        while (found && !found.decision && wait && Date.now() < until) {
-            await new Promise((done) => setTimeout(done, WAIT_POLL_MS));
-            found = await approvals.get(row.id, req.params.aid);
-        }
-        if (!found) return problem(req, res, 404, 'approval.not_found', 'no such approval');
-        return res.json(approvals.present(found));
-    });
+    r.get('/tasks/:id/approvals/:aid', person, actorLimits.reads('codes.read'),
+        createApprovalAnswer({ ownTask, approvalId: APPROVAL, approvals, problem, waitPollMs }));
 
     r.get('/approvals', person, actorLimits.reads('codes.read'), async (req, res) => {
         const rows = await approvals.inbox(req.person.subject);

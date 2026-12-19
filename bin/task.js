@@ -131,14 +131,15 @@ function auth() {
     };
 }
 
-async function call(c, method, p, body) {
+async function call(c, method, p, body, timeoutMs = 30_000) {
     let res;
     try {
         res = await fetch(`${c.base}${p}`, {
             method,
             headers: { Authorization: `Bearer ${c.token}`, Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
             body: body === undefined ? undefined : JSON.stringify(body),
-            signal: AbortSignal.timeout(30_000),
+            // The caller may bound the request by the time it has left (a wait that ends at a deadline).
+            signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
         });
     } catch (e) {
         throw Object.assign(new Error(`OpenVibe.Codes did not answer (${c.base}): ${e.message}`), { exit: EXIT.failed });

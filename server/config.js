@@ -198,6 +198,9 @@ function load(env = process.env) {
         conductor: {
             wallMs: Math.max(60_000, int(env.CODES_CONDUCTOR_TURN_MS, 4 * 60 * 60_000)),
             subagentAgent: String(env.CODES_CONDUCTOR_SUBAGENT_AGENT || 'auto').trim() || 'auto',
+            // How often a long-polled approval answer looks again. A test can shorten it; the wait itself never
+            // runs past the answer's deadline, so a short interval only makes the answer come sooner.
+            approvalWaitPollMs: Math.max(50, Math.min(20_000, int(env.CODES_APPROVAL_WAIT_POLL_MS, 750))),
         },
         // The event stream of a task (GET /api/v1/tasks/:id/events): the heartbeat that keeps a connection alive.
         sse: { heartbeatMs: Math.max(1000, int(env.CODES_SSE_HEARTBEAT_MS, 15_000)) },
