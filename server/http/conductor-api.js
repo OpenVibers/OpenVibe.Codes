@@ -300,8 +300,9 @@ function createConductorApi({ config, store, keys, harnesses, tasks, conductor, 
         const until = Date.now() + WAIT_MS;
         let found = await approvals.get(row.id, req.params.aid);
         while (found && !found.decision && wait && Date.now() < until) {
-            // The wait never runs past the deadline the answer has.
+            // The wait never runs past the deadline the answer has, and a read only starts with time to answer.
             await new Promise((done) => setTimeout(done, Math.min(waitPollMs, Math.max(0, until - Date.now()))));
+            if (Date.now() >= until) break;
             found = await approvals.get(row.id, req.params.aid);
         }
         if (!found) return problem(req, res, 404, 'approval.not_found', 'no such approval');

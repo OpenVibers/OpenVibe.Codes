@@ -202,9 +202,11 @@ async function actorTask(args) {
     const waitMs = Math.min(900, Math.max(0, args.wait_s == null ? 300 : Number(args.wait_s) || 0)) * 1000;
     const until = Date.now() + waitMs;
     while (t && !ACTOR_DONE.has(t.state) && Date.now() < until) {
-        // The wait never runs past the deadline the run has.
+        // The wait never runs past the deadline the run has, and a read only starts with time to answer.
         await sleep(Math.min(ACTOR_POLL_MS, Math.max(0, until - Date.now())));
-        try { t = (await call(c, 'GET', `/api/v1/me/actor/tasks/${encodeURIComponent(t.id)}`)).task || t; } catch { /* read again next time */ }
+        const left = until - Date.now();
+        if (left <= 0) break;
+        try { t = (await call(c, 'GET', `/api/v1/me/actor/tasks/${encodeURIComponent(t.id)}`, undefined, left)).task || t; } catch { /* read again next time */ }
     }
     return text({ ...t, ...(t && !ACTOR_DONE.has(t.state) ? { note: 'still running: read it with codes_actor_show' } : {}) });
 }
@@ -367,11 +369,12 @@ async function approve(args) {
     if (created.decision) return { behavior: created.decision === 'allow' ? 'allow' : 'deny', message: created.message || 'already decided' };
     const until = Date.now() + APPROVAL_TIMEOUT_MS;
     while (Date.now() < until) {
-        // The wait never runs past the deadline the answer has.
+        // The wait never runs past the deadline the answer has, and a read only starts with time to answer.
         await sleep(Math.min(APPROVAL_POLL_MS, Math.max(0, until - Date.now())));
-        if (Date.now() >= until) break;
+        const left = until - Date.now();
+        if (left <= 0) break;
         let st = null;
-        try { st = await call(c, 'GET', `/api/v1/tasks/${encodeURIComponent(task)}/approvals/${encodeURIComponent(created.id)}?wait=1`); } catch { st = null; }
+        try { st = await call(c, 'GET', `/api/v1/tasks/${encodeURIComponent(task)}/approvals/${encodeURIComponent(created.id)}?wait=1`, undefined, left); } catch { st = null; }
         // An answer that arrives after the deadline is not an answer: the tool is told there was none.
         if (st && st.decision && Date.now() < until) {
             return {
