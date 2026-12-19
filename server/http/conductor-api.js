@@ -40,12 +40,12 @@ const APPROVAL = /^apr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ANTHROPIC_AGENTS = new Set(['claude-code', 'claude-other']);
 const ANTHROPIC_MODEL = /(^|[^a-z])(claude|opus|sonnet|haiku|anthropic)([^a-z]|$)/i;
 const WAIT_MS = 20_000;
-// How often a long-polled answer looks again (a test can shorten this; the production default stays).
-const WAIT_POLL_MS = Math.max(50, Number(process.env.CODES_APPROVAL_WAIT_POLL_MS) || 750);
 
 function createConductorApi({ config, store, keys, harnesses, tasks, conductor, approvals, machines = null, fleet = null, actorLimits, log = console, sessionImports = null }) {
     const r = asyncRouter();
     const db = store.db;
+    // How often a long-polled approval answer looks again (a test can shorten it; the production default is 750 ms).
+    const waitPollMs = Math.max(50, Math.min(WAIT_MS, Number((config.conductor && config.conductor.approvalWaitPollMs) || 750)));
     const problem = (req, res, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
     const json = express.json({ limit: '12mb' });          // four 2 MB images, base64
     const small = express.json({ limit: '64kb' });
@@ -300,7 +300,8 @@ function createConductorApi({ config, store, keys, harnesses, tasks, conductor, 
         const until = Date.now() + WAIT_MS;
         let found = await approvals.get(row.id, req.params.aid);
         while (found && !found.decision && wait && Date.now() < until) {
-            await new Promise((done) => setTimeout(done, WAIT_POLL_MS));
+            // The wait never runs past the deadline the answer has.
+            await new Promise((done) => setTimeout(done, Math.min(waitPollMs, Math.max(0, until - Date.now()))));
             found = await approvals.get(row.id, req.params.aid);
         }
         if (!found) return problem(req, res, 404, 'approval.not_found', 'no such approval');
