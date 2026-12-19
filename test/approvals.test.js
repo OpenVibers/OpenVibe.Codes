@@ -72,7 +72,7 @@ function mcpChild(env) {
     };
     const notices = [];
     const notify = { enabled: true, async push(n) { notices.push(n); return { sent: true }; } };
-    // The MCP asks Codes for an answer every OPENVIBE_MCP_POLL_MS, and Codes looks again every
+    // The MCP asks Codes for an answer every OPENVIBE_APPROVAL_POLL_MS, and Codes looks again every
     // CODES_APPROVAL_WAIT_POLL_MS while an answer is waited for: a test shortens both (the production
     // defaults stay), so an answer comes in a moment instead of a poll interval.
     const t = await boot({ run, notify, env: { CODES_APPROVAL_WAIT_POLL_MS: '100' } });
@@ -86,7 +86,7 @@ function mcpChild(env) {
     assert.strictEqual(created.status, 201, created.text);
     const taskId = created.json().task.id;
     const token = t.network.userToken(ada);
-    const env = { OPENVIBE_TOKEN: token, OPENVIBE_CODES_URL: t.base, OPENVIBE_CONDUCTOR_TASK: taskId, APPROVAL_TIMEOUT_MS: '30000', OPENVIBE_MCP_POLL_MS: '100' };
+    const env = { OPENVIBE_TOKEN: token, OPENVIBE_CODES_URL: t.base, OPENVIBE_CONDUCTOR_TASK: taskId, APPROVAL_TIMEOUT_MS: '30000', OPENVIBE_APPROVAL_POLL_MS: '100' };
 
     /** The approval row the MCP just asked for (it is written before the child starts waiting). */
     const awaiting = async () => {
