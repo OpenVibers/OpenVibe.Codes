@@ -25,6 +25,7 @@ const cli = require('./adapters/cli');
 const { apiAgent } = require('./adapters/api');
 const acp = require('./adapters/acp');
 const ev = require('./events');
+const skillsLib = require('../engine/skills');
 const { createStore } = require('./sessions');
 
 /**
@@ -291,7 +292,7 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
         return decision;
     }
 
-    function run({ prompt, task = 'edit', agent = null, model = null, effort = null, advisor = null, cwd = process.cwd(), permission = 'edit', resume = null, handoff = true, maxAttempts = 3, stallMs = 10 * 60_000, timeoutMs, maxTurns, requirements = {}, signal, adapterOptions = null, sandboxed = false } = {}) {
+    function run({ prompt, task = 'edit', agent = null, model = null, effort = null, advisor = null, cwd = process.cwd(), permission = 'edit', resume = null, handoff = true, maxAttempts = 3, stallMs = 10 * 60_000, timeoutMs, maxTurns, requirements = {}, signal, adapterOptions = null, sandboxed = false, skills = null } = {}) {
         if (!prompt || !String(prompt).trim()) throw new Error('a run needs a prompt');
         if (!['read', 'edit', 'full'].includes(permission)) throw new Error('permission is read, edit or full');
         const runId = store.newRunId();
@@ -301,9 +302,20 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
 
         const summary = () => ({ run_id: runId, prompt: ev.clip(prompt, 500), cwd, task, permission, attempts, result: final, started_at: attempts[0] ? attempts[0].started_at : null });
 
+        // The repository's own skills (the server job path's agentPrompt, harness/job.js): metadata always in
+        // the prompt, a triggered body in full — for local runs too, so a harness gets the same brief either way.
+        // Off unless the run asks (skills: true) or CODES_SKILLS_LOADER is on; an unreadable folder never fails the run.
+        const skillsOn = skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || ''));
+        let firstPrompt = String(prompt);
+        if (skillsOn) {
+            try {
+                const loaded = skillsLib.brief(skillsLib.index(cwd).skills, { prompt: firstPrompt, root: cwd });
+                if (loaded.block) firstPrompt = `${firstPrompt}\n\n${loaded.block}`;
+            } catch { /* an unreadable skills folder never fails the task */ }
+        }
         const iterator = (async function* events() {
             const tried = [];
-            let nextPrompt = String(prompt);
+            let nextPrompt = firstPrompt;
             for (let attempt = 1; attempt <= Math.max(1, maxAttempts); attempt++) {
                 let harnessId;
                 let modelFor = model;
