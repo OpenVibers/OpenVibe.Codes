@@ -40,7 +40,8 @@ const APPROVAL = /^apr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const ANTHROPIC_AGENTS = new Set(['claude-code', 'claude-other']);
 const ANTHROPIC_MODEL = /(^|[^a-z])(claude|opus|sonnet|haiku|anthropic)([^a-z]|$)/i;
 const WAIT_MS = 20_000;
-const WAIT_POLL_MS = 750;
+// How often a long-polled answer looks again (a test can shorten this; the production default stays).
+const WAIT_POLL_MS = Math.max(50, Number(process.env.CODES_APPROVAL_WAIT_POLL_MS) || 750);
 
 function createConductorApi({ config, store, keys, harnesses, tasks, conductor, approvals, machines = null, fleet = null, actorLimits, log = console, sessionImports = null }) {
     const r = asyncRouter();

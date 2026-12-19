@@ -31,7 +31,8 @@ const { probe: probeLogins } = require('../engine/logins');
 const { createShip } = require('../server/domain/ship');
 
 const APPROVAL_TIMEOUT_MS = Math.max(10_000, Number(process.env.APPROVAL_TIMEOUT_MS) || 15 * 60_000);
-const POLL_MS = 2500;
+// How often the MCP asks Codes for an answer (a test can shorten this; the production default stays).
+const POLL_MS = Math.max(50, Number(process.env.OPENVIBE_MCP_POLL_MS) || 2500);
 const TASK = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const REPO = /^https:\/\/[^\s@]+\/[^\s@]+$/;
 

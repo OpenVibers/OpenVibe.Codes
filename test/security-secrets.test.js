@@ -32,7 +32,9 @@ const SECRETS = { OV_OAUTH_CLIENT_SECRET: 'sentinel-not-a-secret-codes-oauth-cli
             extra: ['/api/health', '/api/ready', '/metrics', '/release.json', '/auth/callback?code=forged&state=forged', '/callback?code=forged&state=forged', '/api/nope', '/nope', '/.env', '/api/%',
                 '/projects', '/docs/api', '/oauth/test-callback?code=x', '/api/v1/releases/rel_x', '/docs/harnesses'],
         });
-        const r = await crawl(t, paths, { anonymous: null, dev, staff }, () => SECRETS);
+        // The crawl asks for every path as every person: more of them at once, so the routes are read in a
+        // few seconds instead of a few minutes (each request still gets its own address, so no limit bites).
+        const r = await crawl(t, paths, { anonymous: null, dev, staff }, () => SECRETS, { concurrency: 24 });
         assert.ok(r.answered >= paths.length * 2, `${r.answered} answers`);
         assert.deepStrictEqual(r.found, []);
     });
