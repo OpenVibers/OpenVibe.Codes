@@ -123,9 +123,11 @@ function merge(prior = [], current = []) {
         findings.push({ ...c, state: STATE.ACTIVE, ...carried });
     }
     for (const p of prev) {
-        if (p.state === STATE.RESOLVED || seen.has(p.finding_id)) continue;
-        lifecycle.addressed++;
-        findings.push({ ...p, state: STATE.RESOLVED });
+        if (seen.has(p.finding_id)) continue;
+        // A finding addressed this round counts once; one already resolved stays in the ledger (with its
+        // acknowledgement) until the history cap trims it, so a later return is a reopening, not a new finding.
+        if (p.state !== STATE.RESOLVED) lifecycle.addressed++;
+        findings.push(p.state === STATE.RESOLVED ? { ...p } : { ...p, state: STATE.RESOLVED });
     }
     // Keep the ledger readable: the oldest resolved findings leave first.
     const resolved = findings.filter((f) => f.state === STATE.RESOLVED);

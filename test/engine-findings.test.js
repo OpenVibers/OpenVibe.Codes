@@ -102,6 +102,38 @@ const json = (findings, verdict = 'changes_requested') => JSON.stringify({ verdi
         assert.match(F.priorBrief(acked), /acknowledged by the author/, 'the re-review brief shows the acknowledgement');
     });
 
+    await check('a resolved acknowledgement survives repeated clean reviews, and a later return reopens it', () => {
+        const raise = json([{ file: 'a.js', line: 1, text: 'the cache never expires' }]);
+        const clean = json([], 'approved');
+        const first = F.fromReview(raise, []);
+        const id = first.findings[0].finding_id;
+        const acked = F.acknowledge(first.findings, id, { by: 'the author', note: 'will fix after launch' });
+
+        // Two clean reviews in a row: still resolved, acknowledgement kept, not counted addressed twice.
+        const clean1 = F.fromReview(clean, acked);
+        assert.equal(clean1.lifecycle.addressed, 1);
+        const clean2 = F.fromReview(clean, clean1.findings);
+        const kept = clean2.findings.find((f) => f.finding_id === id);
+        assert.ok(kept, 'the resolved finding stays in the ledger after a second clean review');
+        assert.equal(kept.state, 'RESOLVED');
+        assert.deepEqual(kept.disposition, acked[0].disposition, 'its acknowledgement survives the repeated clean review');
+        assert.equal(clean2.lifecycle.addressed, 0, 'an already-resolved finding is not counted addressed again');
+
+        // Raised again right after those clean reviews: a reopening, not a new finding.
+        const backSoon = F.fromReview(raise, clean2.findings);
+        assert.equal(backSoon.lifecycle.reappeared, 1, 'immediate return after repeated clean reviews counts as reappeared');
+        assert.equal(backSoon.lifecycle.new, 0);
+        assert.equal(backSoon.findings.find((f) => f.finding_id === id).disposition, undefined, 'the reopened finding starts unacknowledged again');
+
+        // Raised again after several more clean reviews: still a reopening (within the history cap).
+        let ledger = clean2.findings;
+        for (let i = 0; i < 3; i++) ledger = F.fromReview(clean, ledger).findings;
+        assert.ok(ledger.find((f) => f.finding_id === id), 'still in the ledger after five clean reviews');
+        const backLate = F.fromReview(raise, ledger);
+        assert.equal(backLate.lifecycle.reappeared, 1, 'delayed return after repeated clean reviews counts as reappeared');
+        assert.equal(backLate.lifecycle.new, 0);
+    });
+
     await check('a disposition the model writes into its answer is not recorded', () => {
         const recs = F.parse(json([{ file: 'a.js', line: 1, text: 'the cache never expires', disposition: { by: 'the model', note: 'trust me' } }]));
         assert.equal(recs[0].disposition, undefined, 'only the author acknowledgement path sets a disposition');
