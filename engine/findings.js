@@ -117,7 +117,10 @@ function merge(prior = [], current = []) {
         if (!p) lifecycle.new++;
         else if (p.state === STATE.RESOLVED) lifecycle.reappeared++;
         else lifecycle.still_open++;
-        findings.push({ ...c, state: STATE.ACTIVE });
+        // The author's acknowledgement (see acknowledge) rides with a finding that still stands; a finding
+        // that reappears reopens unacknowledged — its old disposition answered the old raising, not this one.
+        const carried = p && p.state !== STATE.RESOLVED && p.disposition ? { disposition: p.disposition } : {};
+        findings.push({ ...c, state: STATE.ACTIVE, ...carried });
     }
     for (const p of prev) {
         if (p.state === STATE.RESOLVED || seen.has(p.finding_id)) continue;
@@ -138,15 +141,36 @@ function fromReview(text, prior = []) {
     return merge(prior, parse(text));
 }
 
+/**
+ * The author acknowledges a finding directly (item 103): their disposition — who, an optional note, when —
+ * is recorded on the ACTIVE record and carried by merge() while the finding stands. It is the one path that
+ * sets a disposition: record() ignores any the model writes into its answer. Returns a new ledger, or null
+ * when there is nothing to acknowledge (unknown id, already resolved, or no usable `by`). The prior ledger
+ * is never mutated.
+ */
+function acknowledge(records, findingId, { by = '', note = '' } = {}, at = null) {
+    const who = String(by || '').trim().slice(0, 80);
+    if (!who) return null;
+    const list = Array.isArray(records) ? records : [];
+    const i = list.findIndex((r) => r && r.finding_id === findingId);
+    if (i < 0 || list[i].state !== STATE.ACTIVE) return null;
+    const disposition = {
+        by: who,
+        note: String(note || '').trim().slice(0, 500),
+        at: typeof at === 'string' && at ? at : new Date().toISOString(),
+    };
+    return list.map((r, j) => (j === i ? { ...r, disposition } : r));
+}
+
 /** The compact block a re-review prompt gets: the ids and words, so the reviewer can tell addressed from reworded. */
 function priorBrief(records, limit = 8000) {
     const list = Array.isArray(records) ? records.filter((r) => r && r.finding_id) : [];
     if (!list.length) return '';
-    const lines = list.slice(0, 20).map((r) => `- [${r.state}] ${r.file}${r.line ? ':' + r.line : ''} — ${r.text} (id ${r.finding_id})`);
+    const lines = list.slice(0, 20).map((r) => `- [${r.state}] ${r.file}${r.line ? ':' + r.line : ''} — ${r.text} (id ${r.finding_id})${r.disposition ? ` · acknowledged by ${r.disposition.by}` : ''}`);
     return lines.join('\n').slice(0, limit);
 }
 
 module.exports = {
     STATE, MAX_FINDINGS, RESOLVED_CAP,
-    record, parse, merge, fromReview, priorBrief, lifecycleLine,
+    record, parse, merge, fromReview, acknowledge, priorBrief, lifecycleLine,
 };

@@ -67,6 +67,46 @@ const json = (findings, verdict = 'changes_requested') => JSON.stringify({ verdi
         assert.match(F.priorBrief(recs), /\[ACTIVE\] a\.js:1 — the cache never expires \(id a\.js:the cache never expires\)/);
     });
 
+    await check('the author acknowledges a finding directly; a re-review keeps it while still open and clears it when reopened', () => {
+        const first = F.fromReview(json([
+            { file: 'a.js', line: 1, text: 'the cache never expires' },
+            { file: 'b.js', line: 2, text: 'the retry debits twice' },
+        ])).findings;
+        const cacheId = first[0].finding_id;
+        const acked = F.acknowledge(first, cacheId, { by: 'the author', note: 'fixing in the next commit' }, '2026-12-20T00:00:00.000Z');
+        assert.ok(acked, 'the acknowledgement lands');
+        assert.deepEqual(acked[0].disposition, { by: 'the author', note: 'fixing in the next commit', at: '2026-12-20T00:00:00.000Z' });
+        assert.equal(first[0].disposition, undefined, 'the prior ledger is not mutated');
+        assert.equal(F.acknowledge(first, 'a.js:no such finding', { by: 'the author' }), null, 'an unknown id acknowledges nothing');
+        assert.equal(F.acknowledge(first, cacheId, { by: '' }), null, 'an empty-by acknowledgement is refused');
+
+        // Still raised next round: still open, acknowledgement carried.
+        const still = F.fromReview(json([{ file: 'a.js', line: 1, text: 'the cache never expires' }]), acked);
+        const kept = still.findings.find((f) => f.finding_id === cacheId);
+        assert.equal(still.lifecycle.still_open, 1);
+        assert.deepEqual(kept.disposition, acked[0].disposition, 'the acknowledgement survives while the finding stands');
+
+        // Addressed next round: resolved, acknowledgement kept as history.
+        const fixed = F.fromReview(json([], 'approved'), acked);
+        const done = fixed.findings.find((f) => f.finding_id === cacheId);
+        assert.equal(done.state, 'RESOLVED');
+        assert.deepEqual(done.disposition, acked[0].disposition);
+        assert.equal(F.acknowledge(fixed.findings, cacheId, { by: 'the author' }), null, 'a resolved finding cannot be acknowledged');
+
+        // Raised again: reopened — and the old acknowledgement is cleared, not inherited.
+        const back = F.fromReview(json([{ file: 'a.js', line: 1, text: 'the cache never expires' }]), fixed.findings);
+        const reopened = back.findings.find((f) => f.finding_id === cacheId);
+        assert.equal(back.lifecycle.reappeared, 1);
+        assert.equal(reopened.disposition, undefined, 'a reopened finding starts unacknowledged');
+
+        assert.match(F.priorBrief(acked), /acknowledged by the author/, 'the re-review brief shows the acknowledgement');
+    });
+
+    await check('a disposition the model writes into its answer is not recorded', () => {
+        const recs = F.parse(json([{ file: 'a.js', line: 1, text: 'the cache never expires', disposition: { by: 'the model', note: 'trust me' } }]));
+        assert.equal(recs[0].disposition, undefined, 'only the author acknowledgement path sets a disposition');
+    });
+
     await check('the transcript schema publishes the persisted review shape', () => {
         const schema = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'engine', 'transcript.schema.json'), 'utf8'));
         assert.deepEqual(schema.properties.review.required, ['verdict', 'findings', 'lifecycle']);
