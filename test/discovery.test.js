@@ -172,6 +172,13 @@ const PRIVATE = ['/projects', '/staff', '/auth/', '/oauth/test-callback'];
                 assert.ok(r.text.includes(expected), path);
                 assert.ok(!r.text.includes('<html'), path);
             }
+            // The guest /run twin carries the actual guest body, not just the metadata header: the H1-derived
+            // heading (bare, without the site suffix the frontmatter header carries) and the lead paragraph.
+            // Removing the guest H1 or lead must fail here even though the title phrase still repeats above.
+            const runMd = await t.get('/run', { headers: { Accept: 'text/markdown' } });
+            assert.ok(runMd.text.includes('\n# Run AI Coding Tasks on Your Own Machine\n'), 'run twin carries the guest H1 heading');
+            assert.ok(runMd.text.includes('Start a task from any browser, your phone included'), 'run twin carries the guest lead paragraph');
+            assert.ok(runMd.text.includes('Sign in to start'), 'run twin carries the guest sign-in call');
             const full = await t.get('/llms-full.txt');
             assert.ok(full.text.includes('Permission levels') && full.text.includes('Where runs are kept'));
         });

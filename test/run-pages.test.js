@@ -37,7 +37,11 @@ const { boot, check, done } = require('./helpers/boot');
     await check('a guest is told what it is and asked to sign in', async () => {
         const r = await t.get('/run');
         assert.strictEqual(r.status, 200);
-        assert.ok(r.text.includes('Run AI Coding Tasks on Your Own Machine') && r.text.includes('/auth/login?next=%2Frun') && r.text.includes('openvibe.my'));
+        // The visible H1 itself (not the title/meta phrase, which repeats it): removing the guest H1 must fail here.
+        const h1 = r.text.match(/<h1>([^<]*)<\/h1>/);
+        assert.ok(h1 && h1[1] === 'Run AI Coding Tasks on Your Own Machine', `guest H1: ${h1 && h1[1]}`);
+        assert.strictEqual((r.text.match(/<h1>/g) || []).length, 1, 'exactly one guest H1');
+        assert.ok(r.text.includes('/auth/login?next=%2Frun') && r.text.includes('openvibe.my'), 'guest is asked to sign in, with openvibe.my named');
     });
 
     let project;

@@ -42,6 +42,10 @@ const ldOf = (html) => [...html.matchAll(/<script type="application\/ld\+json">(
                 assert.ok(titleOf(r.text).includes(needle), `${path}: ${titleOf(r.text)}`);
                 assert.ok(titleOf(r.text).length <= 60, `${path}: title too long (${titleOf(r.text).length})`);
                 assert.ok(descRe.test(metaOf(r.text, 'description')), `${path} description: ${metaOf(r.text, 'description')}`);
+                if (path === '/run') {
+                    const h1 = r.text.match(/<h1>([^<]*)<\/h1>/);
+                    assert.ok(h1 && h1[1] === 'Run AI Coding Tasks on Your Own Machine', `/run visible H1: ${h1 && h1[1]}`);
+                }
             }
         });
 
