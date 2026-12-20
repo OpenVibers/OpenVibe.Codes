@@ -28,6 +28,7 @@ const { createSso } = require('./auth/sso');
 const { createHarnesses } = require('./domain/harnesses');
 const { createPageRoutes } = require('./http/pages');
 const { createSharing } = require('./sharing');
+const { createAnalyticsCollector } = require('./analytics');
 const { createSkills } = require('./domain/skills');
 const { createSkillsApi } = require('./http/skills-api');
 const { createSkillPageRoutes } = require('./http/skills-pages');
@@ -232,6 +233,10 @@ async function createApp(opts = {}) {
     require('./render/layout').setRelease(release.release);
     const metrics = require('openvibe-shared/metrics').instrument(app, { service: 'codes', release: release.release });
     app.use(require('openvibe-sdk/service').telemetryMiddleware);   // request telemetry: a no-op until server/index.js calls telemetry.init()
+    // Analytics P1 (plan-analytics-1219): one bounded event per finished request, env-gated and inert
+    // when unconfigured. Created once per app from env + config (see server/analytics.js).
+    ctx.analytics = opts.analytics !== undefined ? opts.analytics : createAnalyticsCollector({ config, env: opts.env || process.env, fetchImpl: fetchImpl || globalThis.fetch, log });
+    if (ctx.analytics) app.use(ctx.analytics);
     app.locals.metrics = metrics.registry;
     app.locals.ctx = ctx;
     // Per-actor limits (http/actor-limits.js) at /api/v1, counted once the caller is known; the per-address
