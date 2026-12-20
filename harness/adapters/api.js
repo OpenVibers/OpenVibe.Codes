@@ -16,6 +16,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const ev = require('../events');
+const { signalTree, treeAlive, confirmTree } = require('../process');
 
 const SYSTEM = `You are a careful coding agent working in a repository on the user's machine. Use the tools to look before
 you change anything: list and read the files involved, make the smallest change that does what was asked, and keep the
@@ -128,15 +129,26 @@ function runTool(name, args, cwd) {
 /** run_command, asynchronously (the only tool that waits on something else); onChunk(text) hears its output as it comes. */
 function runCommand(command, cwd, signal, onChunk) {
     return new Promise((resolve) => {
-        const child = spawn('bash', ['-lc', String(command)], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn('bash', ['-lc', String(command)], { cwd, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
         let out = '';
         const add = (d) => { out = (out + d.toString()).slice(-16_000); if (onChunk) { try { onChunk(d.toString()); } catch { /* a listener never stops the command */ } } };
         child.stdout.on('data', add); child.stderr.on('data', add);
-        const timer = setTimeout(() => child.kill('SIGKILL'), 120_000);
-        const abort = () => child.kill('SIGKILL');
-        if (signal) signal.addEventListener('abort', abort, { once: true });
-        child.on('close', (code) => { clearTimeout(timer); resolve([`${out.trim()}${code ? `\n(exit ${code})` : ''}` || '(no output)', code !== 0]); });
-        child.on('error', (err) => { clearTimeout(timer); resolve([err.message, true]); });
+        let stopping = false;
+        let settled = false;
+        const stop = () => { if (settled) return; stopping = true; signalTree(child.pid, 'SIGKILL'); };
+        const onAbort = () => stop();
+        const timer = setTimeout(stop, 120_000);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        const settle = () => { settled = true; clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); };
+        child.on('close', async (code) => {
+            settle();
+            // A stop takes the command's whole tree with it, and the answer is final only once the tree is
+            // confirmed gone; when it cannot be confirmed in time, the output says so instead of implying it.
+            let note = '';
+            if (stopping && treeAlive(child.pid) && !(await confirmTree(child.pid))) note = '\n(stopped, but part of the command is still running)';
+            resolve([`${out.trim()}${code ? `\n(exit ${code})` : ''}${note}` || '(no output)', code !== 0]);
+        });
+        child.on('error', (err) => { settle(); resolve([err.message, true]); });
     });
 }
 
