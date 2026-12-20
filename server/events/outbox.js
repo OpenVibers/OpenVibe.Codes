@@ -21,6 +21,10 @@ const TOPICS = Object.freeze([
     'codes.task.queued', 'codes.task.running', 'codes.task.succeeded', 'codes.task.failed', 'codes.task.cancelled',
 ]);
 const TOPIC_SET = new Set(TOPICS);
+/** The one public activity event (plan-ai-activity-1217): what the network's AI did, never who or what. */
+const ACTIVITY_TOPIC = 'ai.activity';
+/** The UTC minute an event belongs to: the contract wants the minute, rounded down. */
+const minuteFloor = (iso) => new Date(Math.floor(Date.parse(iso) / 60000) * 60000).toISOString();
 /**
  * The one event the Dock's Code tab follows instead of polling (codes.task.updated@1): written on every task state
  * change, alongside the per-state codes.task.* event above. Its payload is the per-state payload with the task's
@@ -206,7 +210,23 @@ function createOutbox({ store, log = console, baseUrl = null } = {}) {
         return eventId;
     }
 
-    return { emitTask, emitAgentStep, emitPr, payloadOf, topicFor, groupOf, PR_TOPICS };
+    /**
+     * One public activity count (plan-ai-activity-1217): what the network's AI did. The payload carries the kind,
+     * the site, the minute it ended, the counts and no name - the consent switches do not exist here yet, so nobody
+     * is named and a future consumer rechecks the consent itself before it shows a highlight.
+     */
+    async function emitActivity(row, { kind, site, counts } = {}) {
+        if (!row || !row.id || !row.subject) return null;
+        const eventId = ids.newId('event', store.now());
+        const at = store.iso();
+        const payload = { kind, site, at: minuteFloor(at), counts: counts || { actions: 1 }, actor: null };
+        const sql = 'INSERT INTO codes_outbox (event_id, topic, subject, payload, created_at, next_attempt_at)'
+            + ' VALUES ($1, $2, $3, $4::jsonb, $5::timestamptz, $5::timestamptz)';
+        await db.exec(sql, [eventId, ACTIVITY_TOPIC, row.subject, JSON.stringify(payload), at]);
+        return eventId;
+    }
+
+    return { emitTask, emitActivity, emitAgentStep, emitPr, payloadOf, topicFor, groupOf, PR_TOPICS };
 }
 
 function createPublisher({ config, store, fetchImpl = globalThis.fetch, log = console, intervalMs = (config.events && config.events.intervalMs) || 5000 }) {
@@ -263,7 +283,8 @@ function createPublisher({ config, store, fetchImpl = globalThis.fetch, log = co
             event_type: row.topic,
             version: 1,
             source: 'codes',
-            actor: { type: 'user', id: row.subject },
+            // An activity count is the service's own work, not a person: nobody is named in it.
+            actor: row.topic === ACTIVITY_TOPIC ? { type: 'service', id: 'codes' } : { type: 'user', id: row.subject },
             subject: { type: 'user', id: row.subject },
             timestamp: store.iso(),
             priority: 'important',

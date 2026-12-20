@@ -35,6 +35,15 @@ const { parseArgs } = require('../../harness/job');
 const childReport = require('./child-report');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
+/** The states a task that really ran can end in: the count is of work done, not of work refused. */
+const COUNTED = new Set(['succeeded', 'failed']);
+/** The minutes a task took, rounded to whole minutes (0 when it never really ran). */
+function minutesOf(row) {
+    const started = row && row.started_at ? Date.parse(String(row.started_at)) : NaN;
+    const finished = row && row.finished_at ? Date.parse(String(row.finished_at)) : NaN;
+    if (!Number.isFinite(started) || !Number.isFinite(finished) || finished <= started) return 0;
+    return Math.round((finished - started) / 60000);
+}
 const STATE_LABEL = {
     queued: 'Waiting for your machine', placed: 'Sent to your machine', running: 'Running', succeeded: 'Finished',
     failed: 'Failed', cancelled: 'Cancelled', expired: 'Expired (no machine took it in time)',
@@ -519,7 +528,15 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                  WHERE id = $1 RETURNING *`,
                 [current.id, state, result == null ? null : JSON.stringify(result), error, startedAt, finishedAt, store.now(), result?.model_plan ? JSON.stringify(result.model_plan) : null, result?.role_runs ? JSON.stringify(result.role_runs) : null],
             );
-            if (changed) await taskOutbox.emitTask(updated, current.state);
+            if (changed) {
+                await taskOutbox.emitTask(updated, current.state);
+                // AI at work (plan-ai-activity-1217): a task that ran and ended is one anonymous count of the
+                // work the network's AI did. Nobody is named (no consent switch exists here yet) and nothing about
+                // the task leaves Codes: the kind, the minutes it took and the minute it ended.
+                if (COUNTED.has(state) && updated.started_at) {
+                    await taskOutbox.emitActivity(updated, { kind: 'coding_task', site: 'codes', counts: { actions: 1, minutes: minutesOf(updated) } });
+                }
+            }
             // Every Run job is one attempt: the attempt of this job follows the job.
             const attempt = await attemptStore.byJob(current.job_id);
             if (TERMINAL.has(updated.state) && !updated.session_complete_at) {
