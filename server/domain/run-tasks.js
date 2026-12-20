@@ -196,6 +196,14 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
     // started here. A terminal task whose result pushed a PR binds it, in the same transaction.
     let prBindings = null;
     const attachBindings = (b) => { prBindings = b || null; };
+    // Tool approvals (AL1): wired by the app after both exist (approvals are created after tasks). stopTask
+    // settles a task's waiting approvals through it, so every stop entry point answers them the same way.
+    let approvals = null;
+    const attachApprovals = (a) => { approvals = a || null; };
+    const settleApprovalsOnStop = async (taskId) => {
+        if (!approvals || typeof approvals.stop !== 'function') return;
+        try { await approvals.stop(taskId); } catch (e) { log.warn(`[Codes] settling approvals for stopped ${taskId}: ${e.message}`); }
+    };
     /** An attempt's state when it ended: a limit reached is a budget-stop, never a plain failure. */
     const ENDED = new Set(['done', 'failed', 'stopped', 'budget-stopped', 'interrupted']);
 
@@ -1340,7 +1348,15 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             await taskOutbox.emitTask(updated, current.state);
             return { row: updated };
         });
-        if (stopped.error) return stopped;
+        // Every stop entry point (conductor Stop, the chat Stop form, the task Stop API, the run page's cancel)
+        // funnels through here, so a waiting tool approval is settled denied-by-stop wherever it was stopped
+        // from — never left waiting on a turn that will not come back. Settling an already-ended task is the
+        // same answer, idempotently; 'no such task' has nothing to settle.
+        if (stopped.error) {
+            if (stopped.error !== 'no such task') await settleApprovalsOnStop(row.id);
+            return stopped;
+        }
+        await settleApprovalsOnStop(row.id);
         if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
         return { row: stopped.row, attempt: running || null };
     }
@@ -1375,7 +1391,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
 
     return {
         start, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
-        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn,
+        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, attachApprovals, fundTurn,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,
         setForge(f) { forge = f || null; },

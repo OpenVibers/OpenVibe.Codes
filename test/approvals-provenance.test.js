@@ -1,15 +1,19 @@
 'use strict';
-
 /**
- * Item 52 (AL1): approval provenance. A decision row said allow/deny, when and the person's message — but not
- * who decided or from where (the task page, the inbox, the API, or the conductor stopping). The API log line
- * knew ("by <subject>"); the record did not. decided_by / decided_via now travel with the decision, first
- * answer still wins, and another person still cannot decide at all.
+ * Item 52 (AL1) FIX round: approval provenance through its real entry points.
+ * Decisions: the task-page form, the approvals-inbox form and the conductor API — each records who decided
+ * and from where, the first answer wins against opposing repeats from the other forms, and another person
+ * still cannot decide. Stops: the dedicated conductor Stop, the chat page's Stop form, the legacy task Stop
+ * API and the run page's cancel all settle a waiting approval the same way (denied, by conductor, via stop)
+ * instead of leaving it waiting on a dead turn.
  */
 const assert = require('assert');
+const { parseArgs } = require('../harness/job');
 const { boot, check, done } = require('./helpers/boot');
 
 const NODE = 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N2';
+const REPO = 'https://github.com/OpenVibers/OpenVibe.Codes';
+const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
 
 (async () => {
     const run = {
@@ -25,62 +29,109 @@ const NODE = 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N2';
     const bob = t.network.addUser('bob');
     t.network.addNode(ada.subject, { principal: NODE, node_id: 'node_ada', name: 'ada-laptop', status: 'active', last_seen_at: new Date().toISOString() });
     t.bot.addMachine({ id: 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2N2', node_id: NODE, name: 'ada-laptop', online: true });
-    const created = await t.get('/api/v1/conductor', { as: ada, json: { folder: '/home/ada/openvibe', machine: NODE, safety: 'ask' } });
-    assert.strictEqual(created.status, 201, created.text);
-    const taskId = created.json().task.id;
-    const task = { id: taskId, subject: ada.subject };
     const stored = (id) => db.maybe('SELECT * FROM codes_approvals WHERE id = $1', [id]);
-
-    await check('an API decision records who decided and from where, and present() shows it', async () => {
-        const row = await approvals.create({ task, tool: 'Bash', input: { command: 'rm -rf build' } });
+    const formPost = (path, who, form) => t.get(path, { as: who, method: 'POST', headers: { 'sec-fetch-site': 'same-origin' }, form });
+    const makeConductor = async () => {
+        const created = await t.get('/api/v1/conductor', { as: ada, json: { folder: '/home/ada/openvibe', machine: NODE, safety: 'ask' } });
+        assert.strictEqual(created.status, 201, created.text);
+        return created.json().task.id;
+    };
+    const waiting = async (taskId) => {
+        const row = await approvals.create({ task: { id: taskId, subject: ada.subject }, tool: 'Bash', input: { command: 'rm -rf build' } });
         assert.ok(!('decided_by' in approvals.present(row)), 'a waiting approval has no provenance yet');
+        return row;
+    };
+    const plainTask = async () => {
+        const args = parseArgs(JSON.stringify({ repo: REPO, prompt: 'fix it', permission: 'edit' }), {});
+        const task = await t.ctx.tasks.start({ subject: ada.subject, project: PROJECT, args });
+        return task.id;
+    };
+
+    await check('the task-page form records the decider and via=task; an opposing inbox answer loses', async () => {
+        const taskId = await makeConductor();
+        const row = await waiting(taskId);
+        const res = await formPost(`/tasks/${taskId}/approvals/${row.id}`, ada, { decision: 'allow' });
+        assert.strictEqual(res.status, 303, res.text.slice(0, 200));
+        let s = await stored(row.id);
+        assert.strictEqual(s.decision, 'allow');
+        assert.strictEqual(s.decided_by, ada.subject);
+        assert.strictEqual(s.decided_via, 'task');
+        await formPost(`/approvals/${row.id}`, ada, { decision: 'deny' });
+        s = await stored(row.id);
+        assert.strictEqual(s.decision, 'allow', 'the first answer wins across forms');
+        assert.strictEqual(s.decided_via, 'task');
+    });
+
+    await check('the inbox form records via=inbox; another person cannot decide by form', async () => {
+        const taskId = await makeConductor();
+        const row = await waiting(taskId);
+        await formPost(`/approvals/${row.id}`, bob, { decision: 'allow' });
+        let s = await stored(row.id);
+        assert.strictEqual(s.decision, null, 'bob decided nothing');
+        assert.strictEqual(s.decided_by, null);
+        const res = await formPost(`/approvals/${row.id}`, ada, { decision: 'deny' });
+        assert.strictEqual(res.status, 303, res.text.slice(0, 200));
+        s = await stored(row.id);
+        assert.strictEqual(s.decision, 'deny');
+        assert.strictEqual(s.decided_by, ada.subject);
+        assert.strictEqual(s.decided_via, 'inbox');
+    });
+
+    await check('the conductor API records via=api, and present() shows it', async () => {
+        const taskId = await makeConductor();
+        const row = await waiting(taskId);
         const res = await t.get(`/api/v1/approvals/${row.id}`, { as: ada, json: { decision: 'allow' } });
         assert.strictEqual(res.status, 200, res.text);
         assert.strictEqual(res.json().decided_by, ada.subject);
         assert.strictEqual(res.json().decided_via, 'api');
-        const s = await stored(row.id);
-        assert.strictEqual(s.decided_by, ada.subject);
-        assert.strictEqual(s.decided_via, 'api');
-    });
-
-    await check('the first answer wins, provenance included', async () => {
-        const row = await approvals.create({ task, tool: 'Bash', input: { command: 'make deploy' } });
-        await t.get(`/api/v1/approvals/${row.id}`, { as: ada, json: { decision: 'allow' } });
         const again = await t.get(`/api/v1/approvals/${row.id}`, { as: ada, json: { decision: 'deny' } });
-        assert.strictEqual(again.json().decision, 'allow');
-        assert.strictEqual(again.json().decided_by, ada.subject);
+        assert.strictEqual(again.json().decision, 'allow', 'the first API answer wins too');
         assert.strictEqual(again.json().decided_via, 'api');
     });
 
-    await check('another person cannot decide, and nothing is recorded', async () => {
-        const row = await approvals.create({ task, tool: 'Write', input: { file_path: '/etc/hosts' } });
-        const res = await t.get(`/api/v1/approvals/${row.id}`, { as: bob, json: { decision: 'allow' } });
-        assert.strictEqual(res.status, 404, res.text);
-        const s = await stored(row.id);
-        assert.strictEqual(s.decision, null);
-        assert.strictEqual(s.decided_by, null);
-        await approvals.decide(taskId, row.id, { decision: 'deny', decidedBy: ada.subject, decidedVia: 'task' });
+    await check('the dedicated conductor Stop settles a waiting approval (conductor/stop), and it stands', async () => {
+        const taskId = await makeConductor();
+        const row = await waiting(taskId);
+        const res = await t.get(`/api/v1/conductor/${taskId}/stop`, { as: ada, json: {} });
+        assert.strictEqual(res.status, 200, res.text.slice(0, 300));
+        let s = await stored(row.id);
+        assert.strictEqual(s.decision, 'deny');
+        assert.strictEqual(s.decided_by, 'conductor');
+        assert.strictEqual(s.decided_via, 'stop');
+        const late = await t.get(`/api/v1/approvals/${row.id}`, { as: ada, json: { decision: 'allow' } });
+        assert.strictEqual(late.json().decision, 'deny', 'a late allow cannot undo the stop');
+        assert.strictEqual(late.json().decided_via, 'stop');
+        s = await stored(row.id);
+        assert.strictEqual(s.decided_by, 'conductor');
     });
 
-    await check('a task-page decision records via=task', async () => {
-        const row = await approvals.create({ task, tool: 'Bash', input: { command: 'make release' } });
-        await approvals.decide(taskId, row.id, { decision: 'deny', decidedBy: ada.subject, decidedVia: 'task' });
+    await check("the chat page's Stop form settles a waiting approval the same way", async () => {
+        const taskId = await makeConductor();
+        const row = await waiting(taskId);
+        const res = await formPost(`/tasks/${taskId}/stop`, ada, {});
+        assert.strictEqual(res.status, 303, res.text.slice(0, 200));
         const s = await stored(row.id);
-        assert.strictEqual(s.decided_by, ada.subject);
-        assert.strictEqual(s.decided_via, 'task');
+        assert.strictEqual(s.decision, 'deny');
+        assert.strictEqual(s.decided_by, 'conductor');
+        assert.strictEqual(s.decided_via, 'stop');
     });
 
-    await check('an unknown surface is not recorded as one', async () => {
-        const row = await approvals.create({ task, tool: 'Bash', input: { command: 'make test' } });
-        await approvals.decide(taskId, row.id, { decision: 'allow', decidedBy: ada.subject, decidedVia: 'carrier-pigeon' });
+    await check('the legacy task Stop API settles a waiting approval', async () => {
+        const taskId = await plainTask();
+        const row = await waiting(taskId);
+        const res = await t.get(`/api/v1/tasks/${taskId}/stop`, { as: ada, json: {} });
+        assert.strictEqual(res.status, 200, res.text.slice(0, 300));
         const s = await stored(row.id);
-        assert.strictEqual(s.decided_by, ada.subject);
-        assert.strictEqual(s.decided_via, null);
+        assert.strictEqual(s.decision, 'deny');
+        assert.strictEqual(s.decided_by, 'conductor');
+        assert.strictEqual(s.decided_via, 'stop');
     });
 
-    await check('stopping the conductor records its own provenance', async () => {
-        const row = await approvals.create({ task, tool: 'Bash', input: { command: 'make ship' } });
-        await approvals.stop(taskId);
+    await check("the run page's cancel settles a waiting approval", async () => {
+        const taskId = await plainTask();
+        const row = await waiting(taskId);
+        const res = await formPost(`/run/tasks/${taskId}/cancel`, ada, {});
+        assert.strictEqual(res.status, 303, res.text.slice(0, 200));
         const s = await stored(row.id);
         assert.strictEqual(s.decision, 'deny');
         assert.strictEqual(s.decided_by, 'conductor');
