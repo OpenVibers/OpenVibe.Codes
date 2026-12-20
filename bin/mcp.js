@@ -29,6 +29,7 @@ const os = require('os');
 const { auth, call } = require('./task');
 const { probe: probeLogins } = require('../engine/logins');
 const { createShip } = require('../server/domain/ship');
+const { linkTerms } = require('../server/domain/terms');
 
 const APPROVAL_TIMEOUT_MS = Math.max(10_000, Number(process.env.APPROVAL_TIMEOUT_MS) || 15 * 60_000);
 const POLL_MS = 2500;
@@ -139,6 +140,20 @@ const TOOLS = [
                 summary: { type: 'string', description: 'A short line for the owner' },
             },
             required: ['tool_name'],
+            additionalProperties: true,
+        },
+    },
+    {
+        name: 'codes_link_terms',
+        description: 'Link the OpenVibe terms a post names: Connect, the Link installer, WHIP, a site, a tool or a concept with a Wiki article become links to their OpenVibe page. Answers with the text that carries the links and the terms it names. A quote and a code block stay as they were, and a registry that cannot be read leaves the text alone.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                text: { type: 'string', description: 'The post or note, in Markdown (or HTML with format "html")' },
+                format: { type: 'string', enum: ['markdown', 'html'], description: 'What the text is (default markdown)' },
+                self: { type: 'string', description: 'The term id or URL the page is about: it is never linked to itself' },
+            },
+            required: ['text'],
             additionalProperties: true,
         },
     },
@@ -376,7 +391,15 @@ async function approve(args) {
     return { behavior: 'deny', message: `no answer from the owner in ${Math.round(APPROVAL_TIMEOUT_MS / 60000)} minutes` };
 }
 
+/** The linker (plan-link-graph-1218, piece 6): an agent writes a post and asks which of our terms it names. */
+async function linkTermsTool(args) {
+    const src = String((args && args.text) == null ? '' : args.text);
+    if (!src.trim()) return failed('say what the text is');
+    return text(await linkTerms({ text: src, format: args.format, self: args.self }));
+}
+
 const RUNNERS = {
+    codes_link_terms: linkTermsTool,
     codes_task_start: startTask,
     codes_task_list: listTasks,
     codes_task_show: showTask,
