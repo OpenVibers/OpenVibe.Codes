@@ -285,15 +285,30 @@ function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch
         const token = req.ov && req.ov.token;
         const row = await streamOf(token);
         if (!row) return null;
-        const want = req.body && typeof req.body.stream_id === 'string' ? req.body.stream_id : '';
-        if (want && want !== row.id) {
+        // The displayed stream id is required: a wipe that does not name its target targets nothing.
+        const want = req.body && typeof req.body.stream_id === 'string' ? req.body.stream_id.trim() : '';
+        if (!want) {
+            throw Object.assign(new Error('wipe names the stream on screen (stream_id is required)'), { status: 400, code: 'agent_view.stream_required' });
+        }
+        if (want !== row.id) {
             throw Object.assign(new Error(`the stream on screen (${want}) is no longer your current stream (${row.id})`), { status: 409, code: 'agent_view.stream_changed' });
         }
         if (row.state !== 'live' || row.mode !== 'chatplays') {
             throw Object.assign(new Error(`wipe needs a live chatplays stream (this one is ${row.state}/${row.mode || 'watch'})`), { status: 409, code: 'agent_view.not_wipeable' });
         }
         const res = await live(token, `/api/streams/agent/${encodeURIComponent(row.id)}/control`, { method: 'POST', body: JSON.stringify({ control: 'wipe' }) });
-        if (!res.ok) throw Object.assign(new Error(`OpenVibe.Live answered ${res.status} for /control`), { status: 502, code: 'agent_view.unavailable' });
+        if (!res.ok) {
+            // Live rechecks live/chatplays before writing: its refusal is the answer, preserved as-is
+            // (status and code), never flattened into an opaque 502.
+            let detail = `OpenVibe.Live answered ${res.status} for /control`;
+            let code = 'agent_view.unavailable';
+            try {
+                const b = await res.json();
+                if (b && typeof b.code === 'string' && b.code) code = b.code;
+                if (b && typeof b.detail === 'string' && b.detail) detail = b.detail;
+            } catch { /* keep the status-line detail */ }
+            throw Object.assign(new Error(detail), { status: res.status >= 400 && res.status < 500 ? res.status : 502, code });
+        }
         return viewOf(token);
     }));
 

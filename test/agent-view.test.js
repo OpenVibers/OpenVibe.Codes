@@ -46,7 +46,7 @@ const STREAM = (o = {}) => ({
                     if (m[2] === 'view-ticket') return json(200, { ticket: live.ticket, expires_at: new Date(Date.now() + 600_000).toISOString() });
                     if (m[2] === 'curtain') { live.streams = live.streams.map((s) => ({ ...s, curtain: { up: true } })); return json(200, { stream: STREAM({ curtain: { up: true } }) }); }
                     if (m[2] === 'end') { live.streams = live.streams.map((s) => ({ ...s, state: 'ended', last_frame_url: 'https://openvibe.live/api/streams/agent/' + LIVE_ID + '/frame' })); return json(200, { stream: STREAM({ state: 'ended' }) }); }
-                    if (m[2] === 'control') { const b = body ? JSON.parse(body) : {}; return json(200, { control: { control: b.control || null }, stream: STREAM() }); }
+                    if (m[2] === 'control') { const b = body ? JSON.parse(body) : {}; if (b.control === 'wipe' && globalThis.__refuseWipe) return json(409, { code: 'wipe_not_chatplays', detail: 'Wipe needs a live chatplays stream' }); return json(200, { control: { control: b.control || null }, stream: STREAM() }); }
                 }
                 if (url.pathname === `/api/streams/agent/${LIVE_ID}/frame`) {
                     res.writeHead(200, { 'content-type': 'image/jpeg' });
@@ -152,7 +152,7 @@ const STREAM = (o = {}) => ({
 
         await check('Wipe is relayed to Live\'s control route as the person\'s own token, and signed out it is refused', async () => {
             live.streams = [STREAM({ mode: 'chatplays' })];
-            const wipe = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: {} });
+            const wipe = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: LIVE_ID } });
             assert.strictEqual(wipe.status, 200, wipe.text);
             const sent = calls.filter((c) => c.path === `/api/streams/agent/${LIVE_ID}/control`).pop();
             assert.ok(sent, 'Wipe reached Live\'s control route');
@@ -182,12 +182,29 @@ const STREAM = (o = {}) => ({
             const watch = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: LIVE_ID } });
             assert.strictEqual(watch.status, 409, watch.text);
             assert.strictEqual(wipeCalls(), before, 'a watch-mode target is never dispatched');
+            // Missing or malformed stream_id: refuse, dispatch nothing.
+            const missing = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: {} });
+            assert.strictEqual(missing.status, 400, missing.text);
+            assert.strictEqual(missing.json().code, 'agent_view.stream_required');
+            const malformed = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: 42 } });
+            assert.strictEqual(malformed.status, 400, malformed.text);
+            assert.strictEqual(wipeCalls(), before, 'an unnamed target is never dispatched');
             // The named, live chatplays target still wipes.
             live.streams = [STREAM({ mode: 'chatplays', plays_wiped_at: '2026-12-20T10:00:00.000Z' })];
             const ok = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: LIVE_ID } });
             assert.strictEqual(ok.status, 200, ok.text);
             assert.strictEqual(wipeCalls(), before + 1, 'the named live chatplays stream is wiped');
             assert.strictEqual(ok.json().agent.wiped_at, '2026-12-20T10:00:00.000Z', 'the view carries the confirmed wipe stamp');
+            live.streams = [STREAM()];
+        });
+
+        await check('a Live refusal of the wipe is preserved (status and code), not flattened to 502', async () => {
+            live.streams = [STREAM({ mode: 'chatplays' })];
+            live.refuseWipe = true; globalThis.__refuseWipe = true;
+            const r = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: LIVE_ID } });
+            assert.strictEqual(r.status, 409, r.text);
+            assert.strictEqual(r.json().code, 'wipe_not_chatplays', 'Live\'s own refusal code survives the relay');
+            live.refuseWipe = false; globalThis.__refuseWipe = false;
             live.streams = [STREAM()];
         });
 
