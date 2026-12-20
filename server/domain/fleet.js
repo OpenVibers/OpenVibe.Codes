@@ -113,7 +113,12 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
     // minutes: the answer moves in cents, and a task's routing may ask for it as often as it likes.
     const BALANCE_TTL_MS = 5 * 60_000;
     let balanceCache = { at: 0, value: null };
-    const readBalancesNow = balance || (() => readBalances({ fetchImpl }));
+    // A test must never read the workstation's real key or call a provider (M4-2): in a test the fleet reads no
+    // balance unless the caller injected one — boot({ balance }) / createFleet({ balance }) is the seam a test
+    // that needs a balance uses. config.nodeEnv covers boots built from an env object (test/helpers/boot.js,
+    // the perf-budget subprocess); process.env covers a fleet built directly in a test process.
+    const inTest = process.env.NODE_ENV === 'test' || (config && config.nodeEnv === 'test');
+    const readBalancesNow = balance || (inTest ? async () => ({}) : () => readBalances({ fetchImpl }));
     async function balances() {
         if (balanceCache.value && now() - balanceCache.at < BALANCE_TTL_MS) return balanceCache.value;
         let value = {};
