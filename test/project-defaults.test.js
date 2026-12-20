@@ -5,12 +5,17 @@
  * and account paths, 'Conductor' from a conductor — and every later start reuses the first project they may
  * delegate in instead of minting another. An archived-only project list counts as none: the next start
  * creates a fresh default rather than running in an archived project. The singleton holds for sequential
- * starts on all three surfaces and for overlapping starts on the Account and Conductor paths (their
- * ensures coalesce in flight); the guided path's ensure lives in pages.js, frozen by PR #761, so its
- * overlap behaviour is narrowed to sequential starts until that merges.
+ * starts on all three surfaces and for overlapping starts within one app instance across the Account and
+ * Conductor paths (mixed pairs included: one shared in-flight ensure, server/domain/default-project.js).
+ * Narrowed, disclosed limits: the guided path's ensure lives in pages.js, frozen by PR #761, so guided
+ * overlaps (its own or mixed) are sequential-only until that merges; separate app instances cannot
+ * coalesce in memory, so across instances tasks converge on the deterministic re-list-first project while
+ * Network may still mint a duplicate there. A just-created project the re-list shows archived is never
+ * returned on either covered path: a fresh one is minted instead.
  */
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
+const { coalesced, eligible, pickFirst } = require('../server/domain/default-project');
 
 const NODE = { ada: 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N1', bo: 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N2', cy: 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N3', di: 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N4' };
 const DEVICE = { ada: 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2N1', bo: 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2N2', cy: 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2N3', di: 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2N4' };
@@ -45,8 +50,38 @@ const REPO = 'https://git.openvibe.codes/OpenVibers/OpenVibe.Codes';
     const post = (p, as, form) => t.get(p, { as, form, method: 'POST' });
     const submits = () => calls.filter((c) => c[0] === 'submit').map((c) => c[1]);
     const projectsOf = (user) => [...t.network.state.projects.values()].filter((p) => p.owner === user.subject);
+    const addPerson = (name, n) => {
+        const u = t.network.addUser(name);
+        t.network.addNode(u.subject, { principal: `lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N${n}`, node_id: 'node_' + name, name: 'laptop', status: 'active', last_seen_at: new Date().toISOString() });
+        t.bot.addMachine({ id: `dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2N${n}`, node_id: `lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N${n}`, name: 'laptop', online: true });
+        return u;
+    };
+    // Simulates Network archiving a project the instant it is created (the re-list race): the first
+    // project named `name` minted after this runs is archived before the creator's re-list reads it.
+    const archiveFirstCreated = (name) => {
+        const map = t.network.state.projects;
+        const orig = map.set.bind(map);
+        let done = false;
+        map.set = (id, p) => { const r = orig(id, p); if (!done && p && p.name === name) { done = true; p.archived_at = new Date().toISOString(); } return r; };
+        return () => { delete map.set; };
+    };
 
     try {
+        await check('the shared ensure coalesces per person, cleans up after rejection, and picks deterministically', async () => {
+            let runs = 0;
+            const slow = () => coalesced('unit-person', async () => { runs++; await new Promise((r) => setTimeout(r, 20)); return 'one'; });
+            const [a, b] = await Promise.all([slow(), slow()]);
+            assert.equal(a, 'one'); assert.equal(b, 'one');
+            assert.equal(runs, 1, 'overlapping ensures ran the work once');
+            await assert.rejects(coalesced('unit-person', async () => { runs++; throw new Error('db down'); }), /db down/);
+            assert.equal(await coalesced('unit-person', async () => { runs++; return 'again'; }), 'again', 'a rejected ensure leaves nothing wedged (and no detached rejection)');
+            const mk = (id, created_at, extra = {}) => ({ id, role: 'owner', archived_at: null, created_at, ...extra });
+            const list = [mk('prj_b', '2026-01-01T00:00:00Z'), mk('prj_a', '2026-01-01T00:00:00Z'), mk('prj_old', '2025-01-01T00:00:00Z', { archived_at: '2026-02-01T00:00:00Z' })];
+            assert.equal(eligible(list).length, 2, 'the archived project is never eligible');
+            assert.equal(pickFirst(list).id, 'prj_a', 'earliest eligible, id breaks the tie, order-free');
+            assert.equal(pickFirst([...list].reverse()).id, 'prj_a', 'same pick whatever order Network listed');
+        });
+
         let adaProject = null;
         await check('the guided run creates the My code default once and reuses it', async () => {
             assert.equal(projectsOf(ada).length, 0, 'ada starts with no project');
@@ -149,6 +184,52 @@ const REPO = 'https://git.openvibe.codes/OpenVibers/OpenVibe.Codes';
             const mine = projectsOf(eli);
             assert.equal(mine.length, 1, 'overlapping conductor turns converged on one project');
             assert.equal(mine[0].name, 'Conductor', 'the converged default is named Conductor');
+        });
+
+        await check('overlapping Account and Conductor starts mint exactly one shared project', async () => {
+            const fay = addPerson('fay', '6');
+            const account = t.get('/api/v1/me/tasks', { as: fay, method: 'POST', json: { repo: REPO, prompt: 'Mixed overlap via Account' } });
+            const conductor = t.get('/api/v1/conductor', { as: fay, json: { folder: '/home/fay/openvibe', machine: 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N6', model: 'opus', safety: 'ask', note: 'mixed overlap via Conductor' } });
+            const [a, b] = await Promise.all([account, conductor]);
+            assert.equal(a.status, 201, a.text);
+            assert.equal(b.status, 201, b.text);
+            const mine = projectsOf(fay);
+            assert.equal(mine.length, 1, 'the mixed overlap converged on one project');
+            assert.ok(['My code', 'Conductor'].includes(mine[0].name), 'the one project carries a surface name');
+            const mineSubmits = submits().filter((s) => s.subject === fay.subject);
+            assert.equal(mineSubmits.length, 2, 'both mixed starts submitted');
+            assert.ok(mineSubmits.every((s) => s.project === mine[0].id), 'both mixed tasks run in the one project');
+        });
+
+        await check('an Account start whose new project is archived at once mints a fresh one instead', async () => {
+            const gus = addPerson('gus', '7');
+            const restore = archiveFirstCreated('My code');
+            try {
+                const res = await t.get('/api/v1/me/tasks', { as: gus, method: 'POST', json: { repo: REPO, prompt: 'Archived at once via Account' } });
+                assert.equal(res.status, 201, res.text);
+            } finally { restore(); }
+            const mine = projectsOf(gus);
+            assert.equal(mine.length, 2, 'the archived-at-once project and its fresh replacement');
+            const fresh = mine.find((p) => !p.archived_at);
+            assert.ok(fresh, 'one project is still eligible');
+            assert.equal(fresh.name, 'My code', 'the fresh replacement carries the surface name');
+            assert.equal(submits().filter((s) => s.subject === gus.subject).at(-1).project, fresh.id, 'the task runs in the fresh project, not the archived one');
+        });
+
+        await check('a conductor whose new project is archived at once mints a fresh one instead', async () => {
+            const hal = addPerson('hal', '8');
+            const restore = archiveFirstCreated('Conductor');
+            let res;
+            try {
+                res = await t.get('/api/v1/conductor', { as: hal, json: { folder: '/home/hal/openvibe', machine: 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N8', model: 'opus', safety: 'ask', note: 'archived at once via conductor' } });
+            } finally { restore(); }
+            assert.equal(res.status, 201, res.text);
+            const mine = projectsOf(hal);
+            assert.equal(mine.length, 2, 'the archived-at-once project and its fresh replacement');
+            const fresh = mine.find((p) => !p.archived_at);
+            assert.ok(fresh, 'one project is still eligible');
+            assert.equal(fresh.name, 'Conductor', 'the fresh replacement carries the surface name');
+            assert.equal(submits().filter((s) => s.subject === hal.subject).at(-1).project, fresh.id, 'the conductor turn runs in the fresh project, not the archived one');
         });
 
         done();

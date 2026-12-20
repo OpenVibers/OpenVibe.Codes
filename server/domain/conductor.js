@@ -31,6 +31,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { coalesced, pickFirst } = require('./default-project');
 const failover = require('./conductor-failover');
 const { windowFull } = require('../../engine/router');
 
@@ -129,45 +130,46 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
      * read from Network with their own token. A person whose token cannot read Network falls back to the project of
      * their latest task; null when there is none, and the caller says so.
      */
-    // Overlapping conductor turns for one person coalesce onto one in-flight ensure (see me-api's twin).
-    const inflightProjects = new Map();
+    // Overlapping starts for one person coalesce onto the shared in-flight ensure (default-project.js),
+    // across the Account and Conductor paths of this instance alike.
     async function projectFor(token, subject) {
-        const pending = subject ? inflightProjects.get(subject) : null;
-        if (pending) return pending;
-        const run = (async () => {
+        return coalesced(subject, async () => {
             if (token) {
                 try {
-                    const list = async () => {
-                        const out = await fetch(`${String(config.networkInternalUrl || '').replace(/\/+$/, '')}/api/v1/projects`, {
+                    const base = String(config.networkInternalUrl || '').replace(/\/+$/, '');
+                    const listRaw = async () => {
+                        const out = await fetch(`${base}/api/v1/projects`, {
                             headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }, signal: AbortSignal.timeout(8000),
                         });
-                        return out.ok ? ((await out.json()).projects || []).filter((p) => ['owner', 'admin'].includes(p.role) && !p.archived_at) : null;
+                        return out.ok ? ((await out.json()).projects || []) : null;
                     };
-                    const projects = await list();
-                    if (projects && projects.length) return projects[0].id;
-                    if (projects) {
-                        const made = await fetch(`${String(config.networkInternalUrl || '').replace(/\/+$/, '')}/api/v1/projects`, {
+                    // A just-created project that is already archived is never run in: the loop mints a
+                    // fresh one (bounded), instead of the re-list fallback returning the archived id.
+                    for (let attempt = 0; attempt < 3; attempt++) {
+                        const raw = await listRaw();
+                        if (!raw) break;
+                        const first = pickFirst(raw);
+                        if (first) return first.id;
+                        const made = await fetch(`${base}/api/v1/projects`, {
                             method: 'POST',
                             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
                             body: JSON.stringify({ name: 'Conductor' }), signal: AbortSignal.timeout(8000),
                         });
-                        if (made.ok) {
-                            const created = (await made.json()).id;
-                            const now = await list().catch(() => null);
-                            return now && now.length ? now[0].id : created;
-                        }
+                        if (!made.ok) break;
+                        const created = (await made.json()).id;
+                        const now = await listRaw().catch(() => null);
+                        if (!now) return created;
+                        const relisted = pickFirst(now);
+                        if (relisted) return relisted.id;
+                        if (!now.some((p) => p && p.id === created)) return created;
                     }
+                    log.warn(`[Codes] conductor: no usable project for ${subject} after creating one`);
                 } catch (e) {
                     log.warn(`[Codes] conductor: the projects of ${subject} could not be read: ${String(e && e.message).slice(0, 160)}`);
                 }
             }
             return await tasks.latestProject(subject);
-        })();
-        if (subject) {
-            inflightProjects.set(subject, run);
-            run.finally(() => { if (inflightProjects.get(subject) === run) inflightProjects.delete(subject); });
-        }
-        return run;
+        });
     }
 
     /**

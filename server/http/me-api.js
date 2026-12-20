@@ -22,6 +22,7 @@ const { http, validate } = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
 const { parseArgs } = require('../../harness/job');
 const { createRunTasks, TERMINAL } = require('../domain/run-tasks');
+const { coalesced, eligible, pickFirst } = require('../domain/default-project');
 const { summarize } = require('../domain/task-summary');
 const { corsOpenVibe } = require('./openvibe-origins');
 const start = require('./start');
@@ -31,7 +32,6 @@ const LIST_LIMIT = 50;
 
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const TASK = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
-const DELEGABLE = new Set(['owner', 'admin']);
 
 function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, userSettings = null, actorLimits, tasks = null, github = null, approvals = null, repoPicker = null, forge = null, homes = null, actorTasks = null, log = console }) {
     const r = asyncRouter();
@@ -67,43 +67,48 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         try { return new URL(origin).origin === new URL(config.baseUrl).origin; } catch { return false; }
     };
 
-    /** The person's projects they may run jobs in (owner or admin, not archived), from Network with their own token. */
-    async function projectsOf(req, res) {
-        const list = await sso.asViewer(req, res, async (token) => {
+    /** The person's projects as Network lists them, from Network with their own token. */
+    async function projectsRaw(req, res) {
+        return await sso.asViewer(req, res, async (token) => {
             const out = await fetch(`${config.networkInternalUrl}/api/v1/projects`, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
             if (out.status === 401) { const e = new Error('expired'); e.status = 401; throw e; }
             if (!out.ok) throw new Error(`Network answered ${out.status} for the projects`);
             return (await out.json()).projects || [];
         });
-        return list.filter((p) => DELEGABLE.has(p.role) && !p.archived_at).map((p) => ({ id: p.id, name: p.name }));
     }
 
-    // Overlapping starts for one person coalesce onto one in-flight ensure, so they cannot each mint a
-    // default project; a create that races another process converges on the first listed project instead.
-    const inflightProjects = new Map();
+    /** The person's projects they may run jobs in (owner or admin, not archived). */
+    async function projectsOf(req, res) {
+        return eligible(await projectsRaw(req, res)).map((p) => ({ id: p.id, name: p.name }));
+    }
+
+    // Overlapping starts for one person coalesce onto the shared in-flight ensure (default-project.js),
+    // across the Account and Conductor paths of this instance alike; a create that races another instance
+    // converges on the deterministic first eligible project of the re-list instead. A just-created project
+    // that the re-list shows archived is never returned: the loop mints a fresh one (bounded).
     async function ensureProject(req, res) {
         const key = req.viewer && req.viewer.subject;
-        const run = async () => {
-            const projects = await projectsOf(req, res);
-            if (projects.length) return projects[0].id;
-            const created = await sso.asViewer(req, res, async (token) => {
-                const out = await fetch(`${config.networkInternalUrl}/api/v1/projects`, {
-                    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-                    body: JSON.stringify({ name: 'My code' }), signal: AbortSignal.timeout(8000),
+        return coalesced(key, async () => {
+            for (let attempt = 0; attempt < 3; attempt++) {
+                const first = pickFirst(await projectsRaw(req, res));
+                if (first) return first.id;
+                const created = await sso.asViewer(req, res, async (token) => {
+                    const out = await fetch(`${config.networkInternalUrl}/api/v1/projects`, {
+                        method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+                        body: JSON.stringify({ name: 'My code' }), signal: AbortSignal.timeout(8000),
+                    });
+                    if (out.status === 401) { const e = new Error('expired'); e.status = 401; throw e; }
+                    if (!out.ok) throw new Error(`Network answered ${out.status}`);
+                    return out.json();
                 });
-                if (out.status === 401) { const e = new Error('expired'); e.status = 401; throw e; }
-                if (!out.ok) throw new Error(`Network answered ${out.status}`);
-                return out.json();
-            });
-            const now = await projectsOf(req, res).catch(() => []);
-            return now.length ? now[0].id : created.id;
-        };
-        if (!key) return run();
-        const pending = inflightProjects.get(key);
-        if (pending) return pending;
-        const p = run().finally(() => { if (inflightProjects.get(key) === p) inflightProjects.delete(key); });
-        inflightProjects.set(key, p);
-        return p;
+                const now = await projectsRaw(req, res).catch(() => null);
+                if (!now) return created.id;
+                const relisted = pickFirst(now);
+                if (relisted) return relisted.id;
+                if (!now.some((p) => p && p.id === created.id)) return created.id;
+            }
+            throw new Error('Network kept archiving the new project');
+        });
     }
 
     const own = async (req, id) => {
