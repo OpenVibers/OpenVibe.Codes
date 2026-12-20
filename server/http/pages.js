@@ -83,7 +83,8 @@ function createPageRoutes(ctx) {
     const governance = loadGovernance();
     const page = (req, res, o, status = 200) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, ...o });
     const modelPlansPage = () => ({
-        agent: true, index: true, cache: PUBLIC_CACHE, title: 'Model plans',
+        agent: true, index: true, cache: PUBLIC_CACHE, title: 'AI Model Plans for Coding Tasks',
+        description: 'Model plans choose how a coding task uses OpenVibe.AI models: single, pair, council or escalate modes with budgets, checked against the AI registry.',
         // The page's own title once: the doc's leading "# Model plans" is the same words (12-16, UI note #1256); its
         // sections move up a level so the page still goes h1, h2 (the renderer puts a doc's "#" at h2).
         body: html`<h1>Model plans</h1><article class="prose">${raw(markdown(fs.readFileSync(path.join(ROOT, 'docs/model-plans.md'), 'utf8').replace(/^#\s+[^\n]*\n+/, '').replace(/^#(#+)(?=\s)/gm, '$1')))}</article>`,
@@ -119,7 +120,7 @@ Added test/date.test.js: three cases, all pass.
             [html`<a href="${config.git.publicUrl}/">OpenVibe Git</a>: OpenVibe's own code forge`, 'Live: every public OpenVibe repository, mirrored from GitHub hourly, with OpenVibe sign-in and HTTPS cloning. GitHub stays canonical until a repository moves here.'],
         ]);
         return {
-            agent: true, index: true, cache: PUBLIC_CACHE,
+            agent: true, index: true, cache: PUBLIC_CACHE, title: 'Code with Any AI Agent, One Harness',
             jsonLd: [...homeJsonLd(config), seo.jsonLd.faq(home.faqPairs())],
             styles: [showcase.STYLESHEET],
             body: html`${raw(showcase.hero({
@@ -267,7 +268,7 @@ ${table(['Level', 'What the agent may do'], [
         const offers = harnesses.list();
         return {
             agent: true, index: true, cache: PUBLIC_CACHE,
-            title: 'The coding agents',
+            title: 'AI Coding Agent Catalog & Prices',
             description: 'Claude Code, Codex, OpenCode, Command Code, Aider, Muse Code and the DeepSeek API: every coding harness OpenVibe.Codes routes a task to, with its models, capabilities, prices and limits.',
             crumbs: [{ label: 'Agents' }],
             body: html`<h1>The coding agents</h1>
@@ -365,7 +366,7 @@ ${offers.map((o) => html`<h3>${o.name} <code>${o.id}</code></h3>${o.agents.lengt
         return {
             agent: true, index: !needle, cache: PUBLIC_CACHE,
             styles: ['kit.css', 'kit-data.css'], sharedScripts: ['kit-web.js'],
-            title: 'Improve OpenVibe',
+            title: 'Contribute to Open Source (OpenVibe)',
             description: 'OpenVibe is open source: every service and library is on GitHub. Pick a repository, describe the change, and send a pull request; the harness makes the change on your machine.',
             body: html`${raw(kit.head({ title: 'Improve OpenVibe', sub: 'All open source. Pick one, describe a change.', sticky: false }))}
 ${raw(improveSteps(0))}
@@ -402,7 +403,7 @@ ${gitError ? html`<p class="run-notice run-notice-error" role="alert">OpenVibe G
 </form>` : html`<p class="ovk-muted">Say what should change, in plain words. The harness makes the change on your machine, runs the tests, and can open the pull request.</p><p>${raw(kit.button({ href: `/auth/login?next=${encodeURIComponent(`/improve/${owner}/${name}`)}`, label: 'Sign in to describe a change', icon: 'user' }))}</p>`;
         return {
             agent: true, index: true, cache: PUBLIC_CACHE,
-            title: `Improve ${name}`,
+            title: `Contribute to ${name}: Ship a Pull Request`,
             description: `Contribute to ${meta.name}: describe a change and run it on your machine through OpenVibe.Codes.`,
             crumbs: [{ label: 'Improve OpenVibe', href: '/improve' }, { label: meta.name }],
             // The form is /run's (run-card, run-field, run-check): its stylesheet too (12-16, UI note #1341: without it

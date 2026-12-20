@@ -51,7 +51,8 @@ function repoName(url) {
 
 function guestRunPage() {
     return {
-                title: 'Run locally', index: true, agent: true,
+                title: 'Run AI Coding Tasks on Your Own Machine', index: true, agent: true,
+                description: 'Start a coding task from any browser and your own computer runs it with the agents and keys you have: watch live, get a patch, a branch or a pull request.',
                 body: html`<h1>Run coding agents locally, started from any browser</h1>
 <p class="lead">Start a task from any browser, your phone included, and your own computer does the work: the agents and keys you already have, in a sandbox, with nothing to host. You watch it live here and get the changes back as a patch, a branch or a pull request.</p>
 <ol class="run-steps"><li>Add your computer on <a href="${MACHINES_URL}">openvibe.my</a>: one command, which installs OpenVibe Link with its job worker.</li><li>Sign in here and describe the task.</li><li>Your machine clones the repository, runs the agent and sends the result back.</li></ol>
@@ -225,7 +226,7 @@ ${tasksHtml(recent, { hasProject: projects.length > 0 })}
 ${defaults}`;
         // The task (or, first, its project) leads; who can open new tasks is a setting below the list (12-09, UI note #272:
         // a new account met the privacy card first and the project it needed near the bottom on a phone).
-        return page(req, res, { title: 'Run locally', body }, status);
+        return page(req, res, { title: 'Run AI Coding Tasks on Your Own Machine', body }, status);
     }
 
     r.get('/run', (req, res) => runPage(req, res, { values: { prompt: String(req.query.prompt || '').slice(0, 16000), repo: String(req.query.repo || '').slice(0, 2000), agent: String(req.query.agent || '').slice(0, 100) } }));
