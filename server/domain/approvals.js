@@ -166,9 +166,10 @@ function createApprovals({ store, config = {}, log = console, notify = null, use
         return await settle(row.id, decision, message, { by: subject, via: decidedVia });
     }
 
-    /** The conductor stopped: anything still waiting is denied with that reason, so the tool it asked about is answered. */
-    async function stop(taskId) {
-        return await db.exec(
+    /** The conductor stopped: anything still waiting is denied with that reason, so the tool it asked about is answered.
+     *  `exec` lets a caller settle inside its own transaction (stopTask), so the stop and the settle commit together. */
+    async function stop(taskId, exec = db) {
+        return await exec.exec(
             `UPDATE codes_approvals SET decision = 'deny', message = $2, decided_at = $3::timestamptz, decided_by = 'conductor', decided_via = 'stop'
               WHERE task_id = $1 AND decision IS NULL`,
             [taskId, 'the conductor was stopped', store.iso()],

@@ -737,7 +737,9 @@ ${mine.length ? `<ul class="c4-imp-list" data-imp-list>${rows}</ul><p class="c4-
         if (!row) return res.status(404).send('Not found');
         const decision = (req.body || {}).decision === 'allow' ? 'allow' : 'deny';
         const out = await approvals.decide(row.id, req.params.aid, { decision, decidedBy: req.viewer.subject, decidedVia: 'task' });
-        const word = !out ? 'that approval is gone' : decision === 'allow' ? 'Allowed' : 'Denied';
+        // The receipt reports the stored decision, not this click's: a repeat press answers the first
+        // decision (first wins), and saying "Denied" over a stored Allow would lie on the person's own page.
+        const word = !out ? 'that approval is gone' : out.decision === 'allow' ? 'Allowed' : 'Denied';
         return res.redirect(303, `/tasks/${encodeURIComponent(row.id)}?${out ? 'ok' : 'error'}=${encodeURIComponent(word)}`);
     });
 
@@ -755,7 +757,7 @@ ${mine.length ? `<ul class="c4-imp-list" data-imp-list>${rows}</ul><p class="c4-
         if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.\n');
         const decision = (req.body || {}).decision === 'allow' ? 'allow' : 'deny';
         const out = await approvals.decideAny(req.viewer.subject, req.params.id, { decision });
-        return res.redirect(303, `/approvals?${out ? 'ok' : 'error'}=${encodeURIComponent(out ? (decision === 'allow' ? 'Allowed' : 'Denied') : 'that approval is gone')}`);
+        return res.redirect(303, `/approvals?${out ? 'ok' : 'error'}=${encodeURIComponent(out ? (out.decision === 'allow' ? 'Allowed' : 'Denied') : 'that approval is gone')}`);
     });
 
     // ── Agents: the fleet each machine reports, then the person's connections (keys live in OpenVibe.AI) ────────

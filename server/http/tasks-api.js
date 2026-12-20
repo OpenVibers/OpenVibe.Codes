@@ -984,6 +984,12 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
             try { await run.cancel(row.job_id, taskStore.who(row)); } catch (e) { log.warn(`[Codes] cancel ${row.id}: ${e.message}`); }
             row = await taskStore.refresh(row, { force: true });
         }
+        // Actor's cancel is a stop in effect once the job has landed terminal: settle its waiting tool
+        // approvals denied-by-stop here too, or they wait on a turn that is never coming back. While the
+        // task still runs (the cancel did not land), they stay pending — the turn may still answer them.
+        if (TERMINAL.has(row.state) && typeof taskStore.settleStoppedApprovals === 'function') {
+            await taskStore.settleStoppedApprovals(row.id);
+        }
         return res.json(taskStore.present(row));
     });
 

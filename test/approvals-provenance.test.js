@@ -16,11 +16,12 @@ const REPO = 'https://github.com/OpenVibers/OpenVibe.Codes';
 const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
 
 (async () => {
+    const cancelledJobs = new Set();
     const run = {
         enabled: true,
         async submit() { return { id: 'job_01J8Z3Q4R5S6T7V8W9X0Y1Z2M99', state: 'queued' }; },
-        async read(jobId) { return { id: jobId, state: 'running' }; },
-        async cancel() { return { state: 'cancelled' }; },
+        async read(jobId) { return cancelledJobs.has(jobId) ? { id: jobId, state: 'cancelled' } : { id: jobId, state: 'running' }; },
+        async cancel(jobId) { if (jobId) cancelledJobs.add(jobId); return { state: 'cancelled' }; },
     };
     const t = await boot({ run, notify: { enabled: true, async push() { return { sent: true }; } } });
     const db = t.ctx.store.db;
@@ -56,7 +57,9 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
         assert.strictEqual(s.decision, 'allow');
         assert.strictEqual(s.decided_by, ada.subject);
         assert.strictEqual(s.decided_via, 'task');
-        await formPost(`/approvals/${row.id}`, ada, { decision: 'deny' });
+        const repeat = await formPost(`/approvals/${row.id}`, ada, { decision: 'deny' });
+        assert.ok(decodeURIComponent(repeat.headers.get('location') || '').includes('ok=Allowed'),
+            `the repeat receipt reports the stored decision, got ${repeat.headers.get('location')}`);
         s = await stored(row.id);
         assert.strictEqual(s.decision, 'allow', 'the first answer wins across forms');
         assert.strictEqual(s.decided_via, 'task');
@@ -125,6 +128,52 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
         assert.strictEqual(s.decision, 'deny');
         assert.strictEqual(s.decided_by, 'conductor');
         assert.strictEqual(s.decided_via, 'stop');
+    });
+
+    await check('the Actor cancel route settles a waiting approval once the cancelled job lands terminal', async () => {
+        // Actor's routes are service calls: its token plus the person named in X-OV-Subject, and the task
+        // must be one the service started (tasks-api.test.js pattern).
+        const token = t.network.mintService('svc:actor', 'openvibe.codes', ['codes.task.start', 'codes.task.read', 'codes.task.cancel']);
+        const svc = (method, path, body) => fetch(`${t.base}/api/v1${path}`, {
+            method,
+            headers: { Accept: 'application/json', Authorization: `Bearer ${token}`, 'X-OV-Subject': ada.subject, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+            body: body === undefined ? undefined : JSON.stringify(body),
+            redirect: 'manual',
+        });
+        const started = await svc('POST', '/tasks', { repo: REPO, prompt: 'fix it', agent: 'deepseek', permission: 'edit', idempotency_key: 'act_cancel_test:1' });
+        assert.strictEqual(started.status, 201, await started.clone().text().then((x) => x.slice(0, 300)));
+        const taskId = (await started.json()).task.id;
+        const row = await waiting(taskId);
+        const res = await svc('POST', `/tasks/${taskId}/cancel`);
+        assert.strictEqual(res.status, 200, await res.clone().text().then((x) => x.slice(0, 300)).catch(() => ''));
+        const s = await stored(row.id);
+        assert.strictEqual(s.decision, 'deny');
+        assert.strictEqual(s.decided_by, 'conductor');
+        assert.strictEqual(s.decided_via, 'stop');
+    });
+
+    await check('stopping an already-finished task stamps no false stop provenance', async () => {
+        const taskId = await plainTask();
+        const row = await waiting(taskId);
+        await db.exec("UPDATE run_tasks SET state = 'succeeded', outcome = 'succeeded' WHERE id = $1", [taskId]);
+        const res = await t.get(`/api/v1/tasks/${taskId}/stop`, { as: ada, json: {} });
+        assert.strictEqual(res.status, 409, res.text.slice(0, 300));
+        const s = await stored(row.id);
+        assert.strictEqual(s.decision, null, 'the approval was not settled by a stop that never happened');
+        assert.strictEqual(s.decided_by, null);
+        assert.strictEqual(s.decided_via, null);
+    });
+
+    await check('the API audit log credits the decider of record, including after a stop', async () => {
+        const taskId = await makeConductor();
+        const row = await waiting(taskId);
+        await t.get(`/api/v1/conductor/${taskId}/stop`, { as: ada, json: {} });
+        await t.get(`/api/v1/approvals/${row.id}`, { as: ada, json: { decision: 'allow' } });
+        await new Promise((r) => setTimeout(r, 50));
+        const lines = t.logs().split('\n').filter((l) => l.includes(`approval ${row.id}`));
+        assert.ok(lines.length >= 1, 'the repeat API decision was logged');
+        assert.ok(lines.at(-1).includes('by conductor'), `the audit log credits the stop, got: ${lines.at(-1)}`);
+        assert.ok(!lines.at(-1).includes(`by ${ada.subject}`), 'and does not credit the repeat clicker');
     });
 
     await check("the run page's cancel settles a waiting approval", async () => {
