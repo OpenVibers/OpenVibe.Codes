@@ -6,7 +6,7 @@
  * A binding is one row per ticket (task): the repo, the PR number, the role this ticket plays there
  * (review|verify|fix) and how the PR was found (created|worktree|review). A red check, a merge conflict or
  * a review comment on the PR wakes the SAME worker: a follow-up Run job on the PR branch, with the failing
- * evidence in its prompt. A wake first claims its binding (a compare-and-swap on last_wake_at), so racing
+ * evidence in its prompt. A wake first claims its binding (a wake token swapped in for its task_id), so racing
  * red checks on one PR start one follow-up, not one per envelope. At most 3 automatic fixes per PR; a person's "stop" ends the binding; a merged or
  * closed PR ends it too. A bot's comment or a CI result never wakes an ended binding; a person's comment can
  * (it re-opens the binding and wakes it once). The worker never merges its own PR: a follow-up pushes the
@@ -155,23 +155,27 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
 
     /**
      * Claim one binding for this wake (AL4): two red checks on the same PR arrive as two envelopes and, handled
-     * concurrently, both used to pass the finished-ticket check and start two follow-ups. The claim moves
-     * last_wake_at only if it still holds the value this wake read, so exactly one racing wake wins; the loser
-     * answers fix_running. A failed start releases the claim (below) so the next event can wake again.
+     * concurrently, both used to pass the finished-ticket check and start two follow-ups. The claim swaps the
+     * binding's task_id for a wake token, but only from the task_id this wake read: a stale wake's compare fails
+     * once the winner moved it, and a wake that reads the token itself answers fix_running. (A timestamp
+     * compare-and-swap was not enough on Postgres: a second wake reading rows after the first claim saw the
+     * claim's own value as its predecessor and claimed again.) A failed start releases the token, restoring the
+     * previous task_id, so the next event can wake again. startFollowup overwrites the token with the new task.
      */
+    const WAKE_CLAIM = 'wakeclaim_';
     async function claimWake(b) {
-        const prev = b.last_wake_at == null ? null : String(b.last_wake_at);
-        const at = store.now();
+        if (typeof b.task_id !== 'string' || b.task_id.startsWith(WAKE_CLAIM)) return null;
+        const token = WAKE_CLAIM + store.newId('wc');
         const claimed = await db.maybe(
-            `UPDATE pr_bindings SET last_wake_at = $2, updated_at = $2 WHERE id = $1 AND last_wake_at IS NOT DISTINCT FROM $3::bigint RETURNING id`,
-            [b.id, at, prev],
+            `UPDATE pr_bindings SET task_id = $2, updated_at = $3 WHERE id = $1 AND task_id = $4 RETURNING id`,
+            [b.id, token, store.now(), b.task_id],
         );
-        return claimed ? { prev, at } : null;
+        return claimed ? { token, prev: b.task_id } : null;
     }
 
     async function releaseWake(b, claim) {
-        await db.exec(`UPDATE pr_bindings SET last_wake_at = $3::bigint WHERE id = $1 AND last_wake_at = $2::bigint`,
-            [b.id, String(claim.at), claim.prev]);
+        await db.exec(`UPDATE pr_bindings SET task_id = $3, updated_at = $4 WHERE id = $1 AND task_id = $2`,
+            [b.id, claim.token, claim.prev, store.now()]);
     }
 
     /** One wake across the PR's active bindings of the given roles. → { started, skipped } of task ids. */
