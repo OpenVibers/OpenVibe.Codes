@@ -9,6 +9,8 @@
  *   model          the model this agent starts on when a task names none (≤ 100 characters)
  *   effort         its reasoning level when a task names none (the harness's own levels)
  *   instructions   standing instructions added to every task it takes (≤ 2000 characters)
+ *   skills         true: repository skills (engine/skills.js) ride in this agent's prompt when a task matches
+ *                  one; absent/false keeps the loader off, so a prompt never grows silently (item 68)
  *
  * applyPrefs(args, settings) is what a job carries: a task's own choice of model or effort always wins; the instructions
  * follow the brief; code mode is the agent's own choice, else the person's switch. Runner 0.14.1 reads code_mode as
@@ -34,6 +36,10 @@ function cleanOne(p) {
     if (effort) { if (!EFFORT.test(effort)) throw Object.assign(new Error('effort is one of the agent\'s reasoning levels'), { status: 422, code: 'settings.harness_invalid' }); out.effort = effort; }
     const instructions = p.instructions == null ? '' : String(p.instructions).replace(/\r\n/g, '\n').trim();
     if (instructions) { if (instructions.length > MAX_INSTRUCTIONS) throw Object.assign(new Error(`instructions are at most ${MAX_INSTRUCTIONS} characters`), { status: 422, code: 'settings.harness_invalid' }); out.instructions = instructions; }
+    if (p.skills !== undefined) {
+        if (typeof p.skills !== 'boolean') throw Object.assign(new Error('skills is true or false'), { status: 422, code: 'settings.harness_invalid' });
+        out.skills = p.skills;
+    }
     return Object.keys(out).length ? out : null;
 }
 
@@ -70,6 +76,9 @@ function applyPrefs(args, settings = {}, { name = null } = {}) {
     else out.code_mode = mode === 'strict' || mode === 'beside' ? mode : true;
     if (p && p.model && !out.model) out.model = p.model;
     if (p && p.effort && !out.effort) out.effort = p.effort;
+    // The person's skills switch asks for the loader on this agent's jobs; off or absent adds nothing, and a
+    // job that already asked keeps its own ask (harness/job.js reads skills:true the same for every harness).
+    if (p && p.skills === true && out.skills !== false) out.skills = true;
     if (p && p.instructions && typeof out.prompt === 'string' && !out.prompt.includes(p.instructions)) {
         out.prompt = `${out.prompt}\n\n---\nStanding instructions for ${name || out.agent} (set by the person on openvibe.codes):\n${p.instructions}`;
     }
