@@ -806,13 +806,15 @@ async function pushBranch(dir, job, { env, fetchImpl, base }) {
  * a code task — the one line that lets the next run learn from this one. Every adapter takes the prompt as its brief,
  * so this is the same for a CLI harness and an API model.
  */
-function agentPrompt(job, cwd = null) {
+function agentPrompt(job, cwd = null, { skipSkills = false } = {}) {
     const parts = [];
     if (job.knowledge) parts.push(job.knowledge);
     parts.push(job.prompt);
     // Skills live in the checkout; discovery runs after the clone. A skill body is loaded only when the task names
-    // the skill or matches its when-to-use words, and references stay files the agent opens itself.
-    if (job.skills && cwd) {
+    // the skill or matches its when-to-use words, and references stay files the agent opens itself. This is the one
+    // place a server job's prompt gets the brief (matched against the person's original text, job.prompt);
+    // plan jobs defer it to their build/repair steps (skipSkills + runModelPlan's briefBlock).
+    if (job.skills && cwd && !skipSkills) {
         try {
             const loaded = skills.brief(skills.index(cwd).skills, { prompt: job.prompt, root: cwd });
             if (loaded.block) parts.push(loaded.block);
@@ -1019,8 +1021,15 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         const run = job.plan ? {
             runId: job.taskId || 'plan',
             async *[Symbol.asyncIterator]() {
+                // Plans: the brief is matched once against the person's original text and handed to the plan
+                // runner, which adds it to build/repair steps only — verifier and review steps never receive it,
+                // and no step re-matches it against text that already contains the block.
+                let briefBlock = '';
+                if (job.skills) {
+                    try { briefBlock = skills.brief(skills.index(work).skills, { prompt: job.prompt, root: work }).block || ''; } catch { briefBlock = ''; }
+                }
                 yield await runModelPlan({
-                    plan: job.plan, task: agentPrompt(job, work), harness, cwd: work,
+                    plan: job.plan, task: agentPrompt(job, work, { skipSkills: true }), briefBlock, harness, cwd: work,
                     diff: async () => (await changes(work, startedAt)).patch,
                     say, compact, permission: job.permission, sandboxed: !!env.OPENVIBE_JOB_ID,
                 });
@@ -1034,7 +1043,9 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
             // edits-only mode take an "edit" task unattended (harness/index.js unfitFor).
             sandboxed: !!env.OPENVIBE_JOB_ID,
             // A task carried on in the same conversation resumes its session (RESUME in the environment, or the job's
-            // own resume field).
+            // own resume field). skills stays off here: agentPrompt already applied the brief when the job opted
+            // in, so conductor/verification jobs reach run() with exactly their own prompt — never a second brief.
+            skills: false,
             resume: job.resume || null,
             ...(adapterOptions ? { adapterOptions } : {}),
         });

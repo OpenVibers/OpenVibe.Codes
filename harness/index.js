@@ -307,7 +307,10 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
         // Off unless the run asks (skills: true) or CODES_SKILLS_LOADER is on; an unreadable folder never fails the run.
         const skillsOn = skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || ''));
         let firstPrompt = String(prompt);
-        if (skillsOn) {
+        // Applied once, from the person's original text: a prompt that already carries a skills block (the server
+        // job path's agentPrompt) is never re-briefed — re-matching against the block's own meta lines would
+        // trigger user-invoked skills the person never named.
+        if (skillsOn && !firstPrompt.includes('## Skills in this repository')) {
             try {
                 const loaded = skillsLib.brief(skillsLib.index(cwd).skills, { prompt: firstPrompt, root: cwd });
                 if (loaded.block) firstPrompt = `${firstPrompt}\n\n${loaded.block}`;
@@ -389,7 +392,8 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
                 if (rec.ok || !handoff || (signal && signal.aborted)) { yield final; break; }
                 if (attempt >= maxAttempts) { yield final; break; }
                 const why = rec.error || 'it failed';
-                nextPrompt = handoffNote({ prompt, from: adapter.name, why, tally: t, cwd });
+                // The handoff carries the briefed first prompt, so a fallback keeps the skills block (once).
+                nextPrompt = handoffNote({ prompt: firstPrompt, from: adapter.name, why, tally: t, cwd });
                 const note = { type: 'system', subtype: 'handoff', from: harnessId, reason: why, attempt: attempt + 1 };
                 store.appendEvent(runId, note);
                 yield note;

@@ -44,6 +44,8 @@ const MAX_NAME = 64;
 const MAX_DESCRIPTION = 500;
 const MAX_LOADED = 3;
 const MAX_LOADED_CHARS = 24_000;
+const MAX_SKILL_BYTES = 256 * 1024;   // a SKILL.md larger than this is never read (index() enforces it before read())
+const MAX_SKILLS = 128;               // one index() loads at most this many skills; the rest are reported, not read
 const NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const INVOCATIONS = ['model', 'user'];
 const POINTER = /(?:^|[\s(`'"[<])((?:references|scripts)\/[A-Za-z0-9._/-]+)/g;
@@ -135,6 +137,11 @@ function filesOf(dir, meta, body) {
 function read(file) {
     const p = path.resolve(String(file || ''));
     const skillFile = fs.existsSync(p) && fs.statSync(p).isDirectory() ? path.join(p, 'SKILL.md') : p;
+    // Limits before any read: only a regular file within the size cap is opened, whatever called read().
+    let fst;
+    try { fst = fs.statSync(skillFile); } catch (err) { return { skill: null, error: `cannot read ${skillFile}: ${err.message}` }; }
+    if (!fst.isFile()) return { skill: null, error: `${skillFile} is not a regular file` };
+    if (fst.size > MAX_SKILL_BYTES) return { skill: null, error: `SKILL.md is ${fst.size} bytes; the limit is ${MAX_SKILL_BYTES} — it was not read` };
     let text;
     try { text = fs.readFileSync(skillFile, 'utf8'); } catch (err) { return { skill: null, error: `cannot read ${skillFile}: ${err.message}` }; }
     const dir = path.dirname(skillFile);
@@ -202,11 +209,38 @@ function index(root, { roots = [] } = {}) {
     const skills = [];
     const errors = [];
     const found = [];
+    let baseReal = base;
+    try { baseReal = fs.realpathSync(base); } catch { /* unresolved base: the per-file checks below still run */ }
+    let capped = false;
     for (const rel of dirs) {
+        if (capped) break;
         const dir = path.join(base, rel);
+        // The root itself must stay in the checkout: a symlinked skills root pointing outside is skipped whole.
+        let rootReal;
+        try { rootReal = fs.realpathSync(dir); } catch { continue; }
+        if (rootReal !== baseReal && !rootReal.startsWith(baseReal + path.sep)) {
+            errors.push({ file: dir, errors: ['skills root leaves the checkout — skipped, nothing read'] });
+            continue;
+        }
         let names = [];
-        try { names = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch { continue; }
+        try { names = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.isSymbolicLink()).map((e) => e.name).sort(); } catch { continue; }
         for (const name of names) {
+            if (skills.length >= MAX_SKILLS) {
+                errors.push({ file: dir, name, errors: [`more than ${MAX_SKILLS} skills in this checkout — the rest were not read`] });
+                capped = true;
+                break;
+            }
+            // Size, regular-file and in-checkout limits are enforced BEFORE read() opens anything:
+            // an oversized, symlinked-out or non-file SKILL.md is reported and never read.
+            const skillMd = path.join(dir, name, 'SKILL.md');
+            let refused = null;
+            try {
+                const real = fs.realpathSync(skillMd);
+                if (real !== baseReal && !real.startsWith(baseReal + path.sep)) refused = 'SKILL.md leaves the checkout — skipped, not read';
+                else if (!fs.statSync(skillMd).isFile()) refused = 'SKILL.md is not a regular file — skipped, not read';
+                else if (fs.statSync(skillMd).size > MAX_SKILL_BYTES) refused = `SKILL.md is over ${MAX_SKILL_BYTES} bytes — skipped, not read`;
+            } catch { refused = 'no readable SKILL.md'; }
+            if (refused) { errors.push({ file: path.join(dir, name), name, errors: [refused] }); continue; }
             const got = read(path.join(dir, name));
             if (!got.skill) { errors.push({ file: path.join(dir, name), errors: [got.error] }); continue; }
             if (!got.skill.valid) { errors.push({ file: got.skill.file, name: got.skill.name, errors: got.skill.errors }); continue; }
@@ -320,6 +354,6 @@ function brief(skills = [], { prompt = '', root = '' } = {}) {
 }
 
 module.exports = {
-    ROOT_DIRS, MAX_LINES, MAX_DESCRIPTION, MAX_LOADED, MAX_LOADED_CHARS, INVOCATIONS,
+    ROOT_DIRS, MAX_LINES, MAX_DESCRIPTION, MAX_LOADED, MAX_LOADED_CHARS, MAX_SKILL_BYTES, MAX_SKILLS, INVOCATIONS,
     parse, read, index, validate, load, readReference, triggersOf, triggered, brief,
 };
