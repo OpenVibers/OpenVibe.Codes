@@ -243,6 +243,9 @@ function parseArgs(raw, env = process.env) {
             taskId: typeof a.task_id === 'string' && /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/.test(a.task_id) ? a.task_id : null,
             model: typeof a.model === 'string' && a.model.length <= 100 ? a.model : null,
             ...(effort ? { effort } : {}),
+            // The same skills switch as a code job (the server's applyPrefs puts the person's per-agent
+            // preference here): without it a conductor turn dropped the preference the dispatch had applied.
+            ...(a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {}),
             agent,
             ...(files.length ? { attachments: files } : {}),
             ...(resume ? { resume } : {}),

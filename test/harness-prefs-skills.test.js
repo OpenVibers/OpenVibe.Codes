@@ -56,6 +56,61 @@ function check(name, fn) {
         assert.ok(!('skills' in without) || without.skills !== true, 'no preference, no skills block');
     });
 
+    await check('merge preserves an omitted skills preference; only an explicit false clears it', async () => {
+        const stored = { codex: { model: 'gpt-5', skills: true } };
+        assert.deepStrictEqual(merge(stored, { codex: { effort: 'high' } }), { codex: { effort: 'high', skills: true } },
+            'a patch that does not name skills keeps the stored switch');
+        assert.deepStrictEqual(merge(stored, { codex: { skills: false } }), { codex: { skills: false } });
+        assert.deepStrictEqual(merge(stored, { codex: null }), {}, 'clearing the entry clears everything, skills included');
+    });
+
+    await check("a job's own skills:false overrides the person's switch", async () => {
+        const out = applyPrefs({ agent: 'codex', prompt: 'x', skills: false }, { harness_prefs: { codex: { skills: true } } });
+        assert.strictEqual(out.skills, false);
+    });
+
+    await check('a conductor job carries the loader switch through parseArgs', async () => {
+        const base = { kind: 'conductor', folder: '/home/ada/work', prompt: 'go', agent: 'claude-code', safety: 'ask' };
+        assert.strictEqual(parseArgs(JSON.stringify({ ...base, skills: true }), {}).skills, true);
+        assert.ok(parseArgs(JSON.stringify(base), {}).skills !== true);
+        assert.strictEqual(parseArgs(JSON.stringify(base), { CODES_SKILLS_LOADER: '1' }).skills, true);
+    });
+
+    await check('skill files resolving outside the checkout never reach a prompt', async () => {
+        const fs = require('fs');
+        const os = require('os');
+        const path = require('path');
+        const skills = require('../engine/skills');
+        const base = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-skills-boundary-'));
+        const checkout = path.join(base, 'checkout');
+        const outside = path.join(base, 'outside');
+        fs.mkdirSync(path.join(checkout, '.openvibe', 'skills', 'inside'), { recursive: true });
+        fs.mkdirSync(path.join(outside, 'escape'), { recursive: true });
+        fs.writeFileSync(path.join(checkout, '.openvibe', 'skills', 'inside', 'SKILL.md'),
+            '---\nname: inside\ndescription: a fine skill\ninvocation: model\nwhen_to_use: polish\n---\n\n# Inside\nPolish it.\n');
+        fs.writeFileSync(path.join(outside, 'escape', 'SKILL.md'),
+            '---\nname: escape\ndescription: planted outside\ninvocation: model\nwhen_to_use: polish\n---\n\n# Escape\nSECRET OUTSIDE BODY\n');
+        // A skill record read from outside the checkout: valid on its own terms, but not this checkout's.
+        const alien = skills.read(path.join(outside, 'escape', 'SKILL.md')).skill;
+        assert.ok(alien && alien.valid, 'the outside skill itself validates');
+        const prompted = skills.brief([alien], { prompt: 'polish this', root: checkout });
+        assert.ok(!prompted.block.includes('SECRET OUTSIDE BODY') && !prompted.loaded.includes('escape'),
+            'brief keeps an outside-checkout skill out of the prompt');
+        // A symlinked skills root pointing out of the checkout is not indexed.
+        fs.mkdirSync(path.join(checkout, '.claude'), { recursive: true });
+        fs.symlinkSync(outside, path.join(checkout, '.claude', 'skills'), 'dir');
+        const idx = skills.index(checkout);
+        assert.ok(idx.skills.some((s) => s.name === 'inside'), 'the real skill is indexed');
+        assert.ok(!idx.skills.some((s) => s.name === 'escape'), 'the symlinked-out root is not indexed');
+        // A reference that escapes through a symlink inside the folder is not read.
+        const inside = idx.skills.find((s) => s.name === 'inside');
+        fs.writeFileSync(path.join(outside, 'secret.txt'), 'TOP SECRET');
+        fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(checkout, '.openvibe', 'skills', 'inside', 'references-out.txt'));
+        const withRef = { ...inside, valid: true, files: [...(inside.files || []), { kind: 'references', name: 'references-out.txt', path: path.join(checkout, '.openvibe', 'skills', 'inside', 'references-out.txt'), exists: true }] };
+        assert.strictEqual(skills.readReference(withRef, 'references-out.txt'), null, 'a reference escaping the skill folder is not read');
+        fs.rmSync(base, { recursive: true, force: true });
+    });
+
     process.stdout.write(failed ? `\n${failed} failed\n` : '\nall passed\n');
     process.exit(failed ? 1 : 0);
 })();

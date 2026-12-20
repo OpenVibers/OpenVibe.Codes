@@ -54,14 +54,21 @@ function present(map) {
     return out;
 }
 
-/** A patch over the stored map: each named agent's entry is replaced (null or empty clears it). */
+/**
+ * A patch over the stored map: each named agent's entry is replaced (null or empty clears it) — except `skills`:
+ * a patch that does not name it keeps the stored switch, so saving a form (or an API patch) that never mentions
+ * skills cannot silently turn the person's loader off. An explicit `skills: false` is the off.
+ */
 function merge(stored, patch, knownAgent = () => true) {
     if (patch == null) return present(stored);
     if (typeof patch !== 'object' || Array.isArray(patch)) throw Object.assign(new Error('harness_prefs is an object of agent ids'), { status: 422, code: 'settings.harness_invalid' });
     const next = present(stored);
     for (const [id, p] of Object.entries(patch)) {
         if (!AGENT.test(id) || !knownAgent(id)) throw Object.assign(new Error(`${String(id).slice(0, 40)} is not a coding agent here`), { status: 422, code: 'settings.harness_unknown' });
-        const c = cleanOne(p);
+        let c = cleanOne(p);
+        if (p && typeof p === 'object' && !Array.isArray(p) && p.skills === undefined && next[id] && next[id].skills !== undefined) {
+            c = { ...(c || {}), skills: next[id].skills };
+        }
         if (c) next[id] = c; else delete next[id];
     }
     return next;

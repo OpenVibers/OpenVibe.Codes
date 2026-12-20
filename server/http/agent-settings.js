@@ -66,6 +66,8 @@ ${efforts.length ? `<label>Reasoning <select name="p_${esc(a.id)}_effort"><optio
 </div>
 <label class="ag-instructions">Standing instructions <small>Added to every task it takes (${prefsOf.MAX_INSTRUCTIONS} characters at most).</small>
 <textarea name="p_${esc(a.id)}_instructions" rows="3" maxlength="${prefsOf.MAX_INSTRUCTIONS}" placeholder="For example: run the tests before you finish; keep commits small.">${esc(p.instructions || '')}</textarea></label>
+<input type="hidden" name="p_${esc(a.id)}_skills_form" value="1">
+<label class="ag-skills"><input type="checkbox" name="p_${esc(a.id)}_skills"${p.skills ? ' checked' : ''}> Repository skills <small>Procedures from this repository's skill folders ride in its prompt when a task matches one.</small></label>
 </details>`;
         };
         const section = (title, line, items) => (items.length ? `<h3 class="c4-subhead">${esc(title)}</h3><p class="c4-hint">${esc(line)}</p>${items.map(fold).join('\n')}` : '');
@@ -89,8 +91,11 @@ ${section('API models', 'Codes\' own agent loop over an API: the free AI, DeepSe
         const patch = {};
         for (const a of (harnesses && harnesses.list ? harnesses.list() : [])) {
             const k = (f) => `p_${a.id}_${f}`;
-            if (![k('code_mode'), k('model'), k('effort'), k('instructions')].some((f) => b[f] !== undefined)) continue;
+            if (![k('code_mode'), k('model'), k('effort'), k('instructions'), k('skills_form')].some((f) => b[f] !== undefined)) continue;
             patch[a.id] = { code_mode: b[k('code_mode')] || null, model: b[k('model')] || null, effort: b[k('effort')] || null, instructions: b[k('instructions')] || null };
+            // The checkbox rides with its hidden marker: marker present + box unchecked is an explicit off;
+            // no marker (an older form, another field's edit) omits skills and merge() keeps the stored switch.
+            if (b[k('skills_form')] !== undefined) patch[a.id].skills = b[k('skills')] === 'on';
         }
         try {
             await userSettings.save(req.viewer.subject, { harness_prefs: patch });
