@@ -14,7 +14,11 @@ async function readPrompt(p, width, phone, label) {
         const t0 = Date.now();
         let armed = false;
         const retry = () => {
-            if (Date.now() - t0 > 15000) return reject(new Error('the animated prompt never showed the ${phone ? 'short' : 'full'} list at ${label}: ' + innerWidth + ' ' + location.href));
+            // The prompt is animated and the page is slow on a loaded machine: measured at ~20 s before the
+            // composer was ready at 390 on a busy box, so a 15 s budget failed the run for the wrong reason.
+            // The budget stays under the harness's own 60 s limit for one evaluate, or the run dies with
+            // "no answer in 60000 ms" instead of the test's own message.
+            if (Date.now() - t0 > 45000) return reject(new Error('the animated prompt never showed the ${phone ? 'short' : 'full'} list at ${label} within 45s: ' + innerWidth + ' ' + location.href));
             setTimeout(look, 50);
         };
         const measure = () => {
