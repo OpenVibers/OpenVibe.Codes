@@ -163,6 +163,34 @@ const STREAM = (o = {}) => ({
             live.streams = [STREAM()];
         });
 
+        await check('Wipe refuses a changed, ended or non-chatplays target without dispatching, and the view carries the wipe stamp', async () => {
+            const wipeCalls = () => calls.filter((c) => c.path === `/api/streams/agent/${LIVE_ID}/control` && c.body && c.body.control === 'wipe').length;
+            // Changed target: the stream on screen is not the current one.
+            live.streams = [STREAM({ mode: 'chatplays' })];
+            const before = wipeCalls();
+            const changed = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: 'ags_01JAB2C3D4E5F6G7H8J9K0MNAA' } });
+            assert.strictEqual(changed.status, 409, changed.text);
+            assert.strictEqual(changed.json().code, 'agent_view.stream_changed');
+            assert.strictEqual(wipeCalls(), before, 'a changed target is never dispatched to Live');
+            // Ended target.
+            live.streams = [STREAM({ mode: 'chatplays', state: 'ended' })];
+            const ended = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: LIVE_ID } });
+            assert.strictEqual(ended.status, 409, ended.text);
+            assert.strictEqual(wipeCalls(), before, 'an ended target is never dispatched');
+            // Non-chatplays target.
+            live.streams = [STREAM({ mode: 'watch' })];
+            const watch = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: LIVE_ID } });
+            assert.strictEqual(watch.status, 409, watch.text);
+            assert.strictEqual(wipeCalls(), before, 'a watch-mode target is never dispatched');
+            // The named, live chatplays target still wipes.
+            live.streams = [STREAM({ mode: 'chatplays', plays_wiped_at: '2026-12-20T10:00:00.000Z' })];
+            const ok = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: LIVE_ID } });
+            assert.strictEqual(ok.status, 200, ok.text);
+            assert.strictEqual(wipeCalls(), before + 1, 'the named live chatplays stream is wiped');
+            assert.strictEqual(ok.json().agent.wiped_at, '2026-12-20T10:00:00.000Z', 'the view carries the confirmed wipe stamp');
+            live.streams = [STREAM()];
+        });
+
         await check('a Live that does not answer is a 502 problem the Dock can ignore', async () => {
             live.fail = true;
             const res = await t.get('/api/v1/me/agent-view', { bearer: t.network.userToken(ada) });

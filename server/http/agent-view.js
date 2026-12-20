@@ -112,6 +112,9 @@ function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch
             page_url: typeof row.page_url === 'string' && row.page_url.startsWith('https://openvibe.live/') ? row.page_url : `https://openvibe.live/@${encodeURIComponent(row.channel || 'you')}/agents/${row.id}`,
             // The player, with the view ticket Codes just minted. It is in the address and nowhere else in the answer.
             embed_url: ticket ? `https://openvibe.live/embed/agent/${row.id}?vt=${encodeURIComponent(ticket)}` : null,
+            // The last confirmed wipe reset (Live stamps it only when the reset completes): the Dock
+            // polls for a stamp newer than the one on screen when Wipe was pressed.
+            wiped_at: row.plays_wiped_at ? (() => { const t = new Date(row.plays_wiped_at); return Number.isNaN(t.getTime()) ? null : t.toISOString(); })() : null,
             // The picture when nothing is live: Codes serves it, because an <img> cannot carry the person's token.
             last_frame_url: row.last_frame_url ? `${String(config.baseUrl).replace(/\/+$/, '')}/api/v1/me/agent-view/frame` : null,
         };
@@ -264,6 +267,7 @@ function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch
             return res.json({ agent });
         } catch (e) {
             if (e && e.status === 401) return problem(req, res, 401, 'auth.required', `sign in to ${name} your agent stream`);
+            if (e && e.code && e.status >= 400 && e.status < 500) return problem(req, res, e.status, e.code, e.message);
             log.warn(`[Codes] agent view ${name}: ${String(e && e.message).slice(0, 200)}`);
             return problem(req, res, 502, 'agent_view.unavailable', 'OpenVibe.Live did not answer. Try again in a moment.');
         }
@@ -274,8 +278,24 @@ function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch
     r.post('/me/agent-view/mute', dockWrite, actorLimits.budget('codes.agent_view.control'), json, controlWithBody('mute', actControl('mute', (req) => ({ control: 'mute', muted: !!(req.body && req.body.muted) }))));
     r.post('/me/agent-view/end', dockWrite, actorLimits.budget('codes.agent_view.control'), json, control('end', act('/end', {})));
     // Wipe (S6): stops the chat-plays run and resets its sandbox. Live's control route owns the rules
-    // (owner/moderator, logged); the Dock only shows it for a chatplays stream.
-    r.post('/me/agent-view/wipe', dockWrite, actorLimits.budget('codes.agent_view.control'), json, control('wipe', act('/control', { control: 'wipe' })));
+    // (owner/moderator, logged); the Dock only shows it for a chatplays stream. The request names the
+    // stream the person saw (stream_id): a changed, ended or non-chatplays target is refused here,
+    // without dispatch — reselecting whatever stream is current could wipe another run.
+    r.post('/me/agent-view/wipe', dockWrite, actorLimits.budget('codes.agent_view.control'), json, controlWithBody('wipe', async (req) => {
+        const token = req.ov && req.ov.token;
+        const row = await streamOf(token);
+        if (!row) return null;
+        const want = req.body && typeof req.body.stream_id === 'string' ? req.body.stream_id : '';
+        if (want && want !== row.id) {
+            throw Object.assign(new Error(`the stream on screen (${want}) is no longer your current stream (${row.id})`), { status: 409, code: 'agent_view.stream_changed' });
+        }
+        if (row.state !== 'live' || row.mode !== 'chatplays') {
+            throw Object.assign(new Error(`wipe needs a live chatplays stream (this one is ${row.state}/${row.mode || 'watch'})`), { status: 409, code: 'agent_view.not_wipeable' });
+        }
+        const res = await live(token, `/api/streams/agent/${encodeURIComponent(row.id)}/control`, { method: 'POST', body: JSON.stringify({ control: 'wipe' }) });
+        if (!res.ok) throw Object.assign(new Error(`OpenVibe.Live answered ${res.status} for /control`), { status: 502, code: 'agent_view.unavailable' });
+        return viewOf(token);
+    }));
 
     return r;
 }
