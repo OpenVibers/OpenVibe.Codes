@@ -71,9 +71,13 @@ function mentionList(terms) {
     return (terms || []).map((t) => ({ id: t.id, label: t.label, url: t.url }));
 }
 
+/** The parts of a markdown line that are never linked: inline code, an existing link, a bare URL. */
+const PROTECTED = /(`[^`]*`|\[[^\]]*\]\([^)]*\)|<https?:\/\/[^>]*>|https?:\/\/[^\s)]+)/g;
+
 /**
- * Markdown: each term is linked once in the text. A quote (a line that starts with ">") and a fenced code block
- * stay verbatim, the way the shared linker leaves a blockquote and a code element alone.
+ * Markdown: each term is linked once in the text. A quote (a line that starts with ">"), a fenced code block,
+ * inline code, an existing link and a bare URL stay as they were, the way the shared linker leaves a blockquote,
+ * a code element and an existing anchor alone.
  */
 function linkMarkdown(src, m, self) {
     const linked = new Set();
@@ -83,15 +87,34 @@ function linkMarkdown(src, m, self) {
         if (/^\s*```/.test(line)) { inCode = !inCode; return line; }
         if (inCode || /^\s*>/.test(line)) return line;
         let buf = '';
-        for (const part of OVTerms.linkText(line, { matcher: m, self })) {
-            if (!part.term || linked.has(part.term.id)) { buf += part.text; continue; }
-            linked.add(part.term.id);
-            mentions.push(part.term);
-            buf += '[' + part.text + '](' + part.term.url + ')';
+        for (const part of segments(line)) {
+            if (!part.free) { buf += part.text; continue; }
+            for (const hit of OVTerms.linkText(part.text, { matcher: m, self })) {
+                if (!hit.term || linked.has(hit.term.id)) { buf += hit.text; continue; }
+                linked.add(hit.term.id);
+                mentions.push(hit.term);
+                buf += '[' + hit.text + '](' + hit.term.url + ')';
+            }
         }
         return buf;
     });
     return { text: out.join('\n'), mentions };
+}
+
+/** A line as the parts that may be linked and the parts that may not. */
+function segments(line) {
+    const parts = [];
+    let last = 0;
+    PROTECTED.lastIndex = 0;
+    let hit = PROTECTED.exec(line);
+    while (hit) {
+        if (hit.index > last) parts.push({ text: line.slice(last, hit.index), free: true });
+        parts.push({ text: hit[0], free: false });
+        last = hit.index + hit[0].length;
+        hit = PROTECTED.exec(line);
+    }
+    if (last < line.length) parts.push({ text: line.slice(last), free: true });
+    return parts;
 }
 
 module.exports = { linkTerms, matcher, registryUrl, linkMarkdown };

@@ -48,6 +48,12 @@ function answerOf(out) {
             assert.match(got.text, /> Connect stays verbatim in a quote\./);
             assert.match(got.text, /^Connect in code$/m);
         });
+        await check('inline code, an existing link and a bare URL stay as they were', async () => {
+            const src = 'We use `Connect` in code, [Connect](https://example.com/connect) in a link and https://openvibe.live/docs/whip as a URL.';
+            const got = answerOf(await RUNNERS.codes_link_terms({ text: src }));
+            assert.strictEqual(got.text, src, 'nothing in that line is linked');
+            assert.deepStrictEqual(got.mentions, []);
+        });
 
         await check('a term is linked once in the text', async () => {
             const got = answerOf(await RUNNERS.codes_link_terms({ text: 'We use Connect, and Connect again.' }));
