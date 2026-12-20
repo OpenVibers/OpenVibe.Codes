@@ -194,7 +194,7 @@ function createMemoryRoutes(ctx, kit) {
         const notes = byStatus.active.filter((i) => (!scope || i.scope === scope)
             && (!q || String(i.text || '').toLowerCase().includes(q.toLowerCase())));
 
-        const tabs = '<nav class="c4-tabs" aria-label="Memory">' + MEMORY_TABS.map(([id, label]) => {
+        const tabs = '<nav class="c4-tabs" aria-label="Memory" data-ov-scroll="strip">' + MEMORY_TABS.map(([id, label]) => {
             const count = id === 'notes' ? byStatus.active.length : id === 'disagree' ? pairs.length : id === 'suggested' ? byStatus.suggested.length : null;
             const text = count == null ? label : label + ' (' + count + ')';
             return '<a href="/memory?tab=' + id + '"' + (id === tab ? ' aria-current="page"' : '') + '>' + esc(text) + '</a>';
