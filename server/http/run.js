@@ -53,7 +53,7 @@ function guestRunPage() {
     return {
                 title: 'Run AI Coding Tasks on Your Own Machine', index: true, agent: true,
                 description: 'Start a coding task from any browser and your own computer runs it with the agents and keys you have: watch live, get a patch, a branch or a pull request.',
-                body: html`<h1>Run coding agents locally, started from any browser</h1>
+                body: html`<h1>Run AI Coding Tasks on Your Own Machine</h1>
 <p class="lead">Start a task from any browser, your phone included, and your own computer does the work: the agents and keys you already have, in a sandbox, with nothing to host. You watch it live here and get the changes back as a patch, a branch or a pull request.</p>
 <ol class="run-steps"><li>Add your computer on <a href="${MACHINES_URL}">openvibe.my</a>: one command, which installs OpenVibe Link with its job worker.</li><li>Sign in here and describe the task.</li><li>Your machine clones the repository, runs the agent and sends the result back.</li></ol>
 <p><a class="run-btn run-btn-primary" href="/auth/login?next=%2Frun">Sign in to start</a></p>`,

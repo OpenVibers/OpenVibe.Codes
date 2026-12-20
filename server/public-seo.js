@@ -2,7 +2,7 @@
 // Public metadata is applied to HTML and Markdown through the same layout.
 const META = {
     '/': ['Code with Any AI Agent, One Harness', 'Run coding tasks on Claude Code, Codex, OpenCode, Aider or your own model: one open harness routes, hands off when stuck, and keeps every run.'],
-    '/start': ['Get Started: Install the Coding-Agent Harness', 'Install the OpenVibe Codes harness, connect your coding agents, and run tasks locally with permissions, hand-offs and a saved event stream.'],
+    '/start': ['Get started with AI coding agents', 'Install the OpenVibe Codes harness, connect your coding agents, and run tasks locally with permissions, hand-offs and a saved event stream.'],
     '/run': ['Run AI Coding Tasks on Your Own Machine', 'Start a coding task from any browser and your own computer runs it with the agents and keys you have: watch live, get a patch, a branch or a pull request.'],
     '/harnesses': ['AI Coding Agent Catalog & Prices', 'Every coding agent OpenVibe.Codes routes tasks to — Claude Code, Codex, OpenCode, Aider, DeepSeek and your own models — with prices and limits.'],
     '/skills': ['Skills, Rules & MCP Servers for Coding Agents', 'Browse public skills, rules and MCP servers for coding agents. Version and sync them into Claude Code, Codex, OpenCode and Command Code.'],

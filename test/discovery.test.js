@@ -165,7 +165,7 @@ const PRIVATE = ['/projects', '/staff', '/auth/', '/oauth/test-callback'];
             }
         });
         await check('Markdown negotiation uses complete public text, including run and skills', async () => {
-            for (const [path, expected] of [['/start', 'Permission levels'], ['/run', 'Run coding agents locally, started from any browser'], ['/skills', 'The gallery']]) {
+            for (const [path, expected] of [['/start', 'Permission levels'], ['/run', 'Run AI Coding Tasks on Your Own Machine'], ['/skills', 'The gallery']]) {
                 const r = await t.get(path, { headers: { Accept: 'text/markdown' } });
                 assert.equal(r.status, 200);
                 assert.match(r.headers.get('content-type'), /^text\/markdown/);

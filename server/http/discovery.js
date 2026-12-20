@@ -20,7 +20,7 @@ const { asyncRouter } = require('./router');
 
 const SITE_NAME = 'OpenVibe.Codes';
 const SERVICES_ORIGIN = 'https://openvibe.services';
-const DESCRIPTION = 'The open coding-agent harness: run a coding task on Claude Code, Codex, OpenCode, Command Code, Aider, Muse Code, the DeepSeek API or a model you host, with routing by capability and cost, hand-offs between agents, and the way to improve OpenVibe itself.';
+const DESCRIPTION = 'The open coding-agent harness: Claude Code, Codex, OpenCode, Aider, DeepSeek or your model — routed by capability and cost, handed off when stuck.';
 const { version: VERSION } = require('../../package.json');
 const INSTALL_HINT = `npm install -g https://codeload.github.com/OpenVibers/OpenVibe.Codes/tar.gz/refs/tags/v${VERSION}`;
 // Sign-in and the API are not for crawlers. The console's old addresses redirect to openvibe.services.
@@ -31,7 +31,7 @@ const DISALLOW = ['/auth/', '/api/', '/tasks', '/run/tasks', '/settings', '/inte
 const PAGE_TEXT = {
     '/': ['Code with Any AI Agent, One Harness', 'Run coding tasks on Claude Code, Codex, OpenCode, Aider or your own model: one open harness routes, hands off when stuck, and keeps every run.'],
     '/run': ['Run AI Coding Tasks on Your Own Machine', 'Start a coding task from any browser and your own computer runs it with the agents and keys you have: watch live, get a patch, a branch or a pull request.'],
-    '/start': ['Get Started: Install the Coding-Agent Harness', 'Install openvibe-codes; the agents it can use and what each needs; the commands, permission levels, hand-offs, the event format and using it from your own code.'],
+    '/start': ['Get started with AI coding agents', 'Install openvibe-codes; the agents it can use and what each needs; the commands, permission levels, hand-offs, the event format and using it from your own code.'],
     '/harnesses': ['AI Coding Agent Catalog & Prices', 'Every coding agent OpenVibe.Codes routes tasks to — Claude Code, Codex, OpenCode, Aider, DeepSeek and your own models — with prices and limits.'],
     '/model-plans': ['AI Model Plans for Coding Tasks', 'Single, pair, council and escalating plans for coding tasks, with model roles, checks, configuration and API.'],
     '/loops': ['Product Loops: Checks That Keep Software Right', 'Checks that keep a product right after it ships (accessibility, security, speed, tests, docs, dependencies): each loop measures with real tools, fixes what matters most, proves the fix and opens a pull request, on your coding agents\' spare plan time.'],
@@ -60,7 +60,7 @@ function homeJsonLd(config) {
     const site = String(config.baseUrl).replace(/\/+$/, '');
     return [
         seo.jsonLd.website({ name: SITE_NAME, url: site, description: DESCRIPTION, searchUrl: `${site}/improve?q={q}` }),
-        { ...seo.jsonLd.softwareApp({ name: SITE_NAME, url: site, description: DESCRIPTION, category: 'DeveloperApplication', keywords: 'ai coding agent, coding agent harness, coding agent router, agent hand-off, claude code, codex, opencode, command code, deepseek, aider, self-hosted coding agent, open source coding harness, contribute to open source' }), '@type': 'SoftwareApplication', operatingSystem: 'Linux, macOS, Windows', offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' }, featureList: ['Route each coding task to the agent that fits it, by capability then cost', 'Hand-offs: a stuck or rate-limited agent hands the task to the next one', 'Runs on your machine with your own CLIs and API keys', 'Every run kept whole, to watch live or resume'] },
+        { ...seo.jsonLd.softwareApp({ name: SITE_NAME, url: site, description: DESCRIPTION, category: 'DeveloperApplication', keywords: 'ai coding agent, coding agent harness, coding agent router, agent hand-off, claude code, codex, opencode, command code, deepseek, aider, self-hosted coding agent, open source coding harness, contribute to open source' }), '@type': 'SoftwareApplication', operatingSystem: 'Linux, macOS, Windows', offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' }, featureList: ['Routes by capability then cost, with hand-offs', 'Runs on your machine with your own keys', 'Every run kept whole to watch or resume'] },
         seo.jsonLd.webPage({ name: SITE_NAME, url: `${site}/`, description: DESCRIPTION, siteUrl: site }),
     ];
 }
@@ -170,7 +170,7 @@ curl -fsS -H "Accept: text/markdown" "${abs('/start')}" | head -20
                 { title: 'Public pages', links: (await allPages()).map(p => ({ title: p.title || describePage(p.path, { governance }).title, url: abs(p.path), note: p.text || describePage(p.path, { governance }).text, canonical: true })) },
                 { title: 'Start here', links: [
                     { title: 'Code with Any AI Agent, One Harness', url: abs('/'), note: 'what the harness is, how a task finds its agent, what works today' },
-                    { title: 'Get Started: Install the Coding-Agent Harness', url: abs('/start'), note: 'install, agents, commands, permission levels, hand-offs, events, from your own code' },
+                    { title: 'Get started with AI coding agents', url: abs('/start'), note: 'install, agents, commands, permission levels, hand-offs, events, from your own code' },
                     { title: 'AI Coding Agent Catalog & Prices', url: abs('/harnesses'), note: 'every harness with its models, capabilities, prices and limits' },
                     { title: 'Product Loops: Checks That Keep Software Right', url: abs('/loops'), note: 'evergreen checks that end in pull requests, on spare plan time' },
                     { title: 'Contribute to Open Source (OpenVibe)', url: abs('/improve'), note: 'every repository and the path to a reviewed pull request' },
