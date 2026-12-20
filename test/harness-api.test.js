@@ -196,6 +196,64 @@ const toolResults = (events) => events.filter((e) => e.type === 'user').flatMap(
         assert.strictEqual(msgs[msgs.length - 1].content, 'which word?');
     });
 
+    await check('aborting at the tool-use event launches no command', async () => {
+        const marker = path.join(work, 'marker-abort-before');
+        api.set([
+            { calls: [['run_command', { command: `touch ${marker}` }]] },
+            { content: 'done' },
+        ]);
+        const controller = new AbortController();
+        const run = h.run({ prompt: 'touch the marker', agent: 'openai-compatible', cwd: work, permission: 'full', handoff: false, signal: controller.signal });
+        for await (const e of run) {
+            const sawToolUse = e.type === 'assistant' && Array.isArray(e.message && e.message.content) && e.message.content.some((c) => c.type === 'tool_use');
+            if (sawToolUse) controller.abort();
+        }
+        assert.ok(!fs.existsSync(marker), 'the command was never launched after cancel');
+    });
+
+    await check('aborting during the first of two calls starts no second command and kills the first tree', async () => {
+        const pidFile = path.join(work, 'sleeper.pid');
+        const marker2 = path.join(work, 'marker-second');
+        api.set([
+            { calls: [
+                ['run_command', { command: `sleep 30 & echo $! > ${pidFile}; wait` }],
+                ['run_command', { command: `touch ${marker2}` }],
+            ] },
+            { content: 'done' },
+        ]);
+        const controller = new AbortController();
+        const run = h.run({ prompt: 'sleep then touch', agent: 'openai-compatible', cwd: work, permission: 'full', handoff: false, signal: controller.signal });
+        const collecting = (async () => { const evs = []; for await (const e of run) evs.push(e); return evs; })();
+        const deadline = Date.now() + 10000;
+        while (!fs.existsSync(pidFile) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+        assert.ok(fs.existsSync(pidFile), 'the first command started');
+        controller.abort();
+        await collecting;
+        assert.ok(!fs.existsSync(marker2), 'the second command was never launched');
+        const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+        const alivePid = (p) => { try { process.kill(p, 0); return true; } catch { return false; } };
+        const deadDeadline = Date.now() + 5000;
+        while (alivePid(pid) && Date.now() < deadDeadline) await new Promise((r) => setTimeout(r, 25));
+        assert.ok(!alivePid(pid), 'the first command tree is dead');
+        assert.strictEqual(api.requests.length, 1, 'no further model turn was fetched after cancel');
+    });
+
+    await check('aborting between tools fetches no further turn', async () => {
+        const marker = path.join(work, 'marker-between');
+        api.set([
+            { calls: [['run_command', { command: `touch ${marker}` }]] },
+            { content: 'done' },
+        ]);
+        const controller = new AbortController();
+        const run = h.run({ prompt: 'touch', agent: 'openai-compatible', cwd: work, permission: 'full', handoff: false, signal: controller.signal });
+        for await (const e of run) {
+            const sawResult = e.type === 'user' && Array.isArray(e.message && e.message.content) && e.message.content.some((c) => c.type === 'tool_result');
+            if (sawResult) controller.abort();
+        }
+        assert.ok(fs.existsSync(marker), 'the first command ran');
+        assert.strictEqual(api.requests.length, 1, 'no second model turn was fetched');
+    });
+
     await api.close();
     fs.rmSync(dir, { recursive: true, force: true });
     done();

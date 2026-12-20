@@ -186,43 +186,51 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
                 const controller = new AbortController();
                 if (signal) signal.addEventListener('abort', () => controller.abort(), { once: true });
                 current = adapter.start({ prompt: nextPrompt, cwd, model: modelFor, resume: attempt === 1 ? resume : null, permission, maxTurns, timeoutMs, signal: controller.signal }, { env, fetch: fetchImpl, sessions: store });
-                let stalled = false;
-                let res = null;
-                let pending = null;           // the next() still in flight when the stall timer won the race
-                while (true) {
-                    let timer;
-                    const quiet = new Promise((r) => { timer = setTimeout(() => r({ stalled: true }), stallMs); timer.unref?.(); });
-                    if (!pending) pending = current.next();
-                    const next = await Promise.race([pending, quiet]);
-                    clearTimeout(timer);
-                    if (next.stalled) { if (!stalled) { stalled = true; current.cancel(); controller.abort(); } continue; }
-                    pending = null;
-                    if (next.done) break;
-                    const e = { ...next.value, _attempt: attempt, _agent: harnessId };
-                    tally.add(next.value);
-                    store.appendEvent(runId, e);
-                    if (next.value.type === 'result') { res = next.value; continue; }
-                    yield e;
+                let settled = false;
+                try {
+                    let stalled = false;
+                    let res = null;
+                    let pending = null;           // the next() still in flight when the stall timer won the race
+                    while (true) {
+                        let timer;
+                        const quiet = new Promise((r) => { timer = setTimeout(() => r({ stalled: true }), stallMs); timer.unref?.(); });
+                        if (!pending) pending = current.next();
+                        const next = await Promise.race([pending, quiet]);
+                        clearTimeout(timer);
+                        if (next.stalled) { if (!stalled) { stalled = true; current.cancel(); controller.abort(); } continue; }
+                        pending = null;
+                        if (next.done) break;
+                        const e = { ...next.value, _attempt: attempt, _agent: harnessId };
+                        tally.add(next.value);
+                        store.appendEvent(runId, e);
+                        if (next.value.type === 'result') { res = next.value; continue; }
+                        yield e;
+                    }
+                    settled = true;   // the agent iterator ran to done; its cleanup is finished
+                    const t = tally.get();
+                    rec.session_id = t.sessionId;
+                    rec.ok = !!(res && !res.is_error);
+                    rec.duration_ms = Date.now() - started;
+                    rec.cost_usd = res ? res.total_cost_usd : 0;
+                    if (stalled) {
+                        const quietFor = stallMs >= 60_000 ? `${Math.round(stallMs / 60_000)} min` : `${Math.round(stallMs / 1000)} s`;
+                        res = { ...(res || ev.result({ ok: false })), subtype: 'error', is_error: true, result: `went quiet for ${quietFor} and was stopped` };
+                        rec.ok = false;
+                    }
+                    rec.error = rec.ok ? null : (res ? ev.clip(res.result, 300) : 'no result');
+                    final = res ? { ...res, _attempt: attempt, _agent: harnessId } : ev.result({ ok: false, text: 'the agent ended without a result' });
+                    if (rec.ok || !handoff || (signal && signal.aborted)) { yield final; break; }
+                    if (attempt >= maxAttempts) { yield final; break; }
+                    const why = rec.error || 'it failed';
+                    nextPrompt = handoffNote({ prompt, from: adapter.name, why, tally: t, cwd });
+                    const note = { type: 'system', subtype: 'handoff', from: harnessId, reason: why, attempt: attempt + 1 };
+                    store.appendEvent(runId, note);
+                    yield note;
+                } finally {
+                    // The consumer stopped reading mid-attempt (break, disconnect, throw): stop the agent
+                    // tree instead of abandoning it running. A settled attempt ended normally already.
+                    if (!settled && current && current.cancel) current.cancel();
                 }
-                const t = tally.get();
-                rec.session_id = t.sessionId;
-                rec.ok = !!(res && !res.is_error);
-                rec.duration_ms = Date.now() - started;
-                rec.cost_usd = res ? res.total_cost_usd : 0;
-                if (stalled) {
-                    const quietFor = stallMs >= 60_000 ? `${Math.round(stallMs / 60_000)} min` : `${Math.round(stallMs / 1000)} s`;
-                    res = { ...(res || ev.result({ ok: false })), subtype: 'error', is_error: true, result: `went quiet for ${quietFor} and was stopped` };
-                    rec.ok = false;
-                }
-                rec.error = rec.ok ? null : (res ? ev.clip(res.result, 300) : 'no result');
-                final = res ? { ...res, _attempt: attempt, _agent: harnessId } : ev.result({ ok: false, text: 'the agent ended without a result' });
-                if (rec.ok || !handoff || (signal && signal.aborted)) { yield final; break; }
-                if (attempt >= maxAttempts) { yield final; break; }
-                const why = rec.error || 'it failed';
-                nextPrompt = handoffNote({ prompt, from: adapter.name, why, tally: t, cwd });
-                const note = { type: 'system', subtype: 'handoff', from: harnessId, reason: why, attempt: attempt + 1 };
-                store.appendEvent(runId, note);
-                yield note;
             }
             store.saveRun(runId, summary());
         }());

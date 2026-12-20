@@ -128,6 +128,9 @@ function runTool(name, args, cwd) {
 
 /** run_command, asynchronously (the only tool that waits on something else); onChunk(text) hears its output as it comes. */
 function runCommand(command, cwd, signal, onChunk) {
+    // Already aborted before dispatch: launch nothing. (An abort listener attached now would never fire —
+    // the abort already happened — so without this guard a cancel landing at the tool-use event still ran.)
+    if (signal && signal.aborted) return Promise.resolve(['stopped', true]);
     return new Promise((resolve) => {
         const child = spawn('bash', ['-lc', String(command)], { cwd, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
         let out = '';
@@ -225,10 +228,12 @@ function apiAgent(spec) {
                         const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
                         if (!calls.length) break;
                         for (const call of calls) {
+                            if (cancelled) break;
                             const name = call.function && call.function.name;
                             let args = {};
                             try { args = JSON.parse((call.function && call.function.arguments) || '{}'); } catch { /* answered as an error below */ }
                             yield ev.toolUse(call.id, SHOWN_AS[name] || name, shownInput(name, args), model);
+                            if (cancelled) break;   // cancelled while the tool-use event was being read: launch nothing
                             let out;
                             const def = TOOL_DEFS[name];
                             if (!def) out = [`unknown tool ${name}`, true];

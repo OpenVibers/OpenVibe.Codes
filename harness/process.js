@@ -69,10 +69,16 @@ function spawnAgent({ cmd, args = [], cwd, env, timeoutMs = 45 * 60_000, signal,
     let stderrBuf = '';
     let timedOut = false;
     let killTimer = null;
+    let cancelling = false;
+    let exitInfo = null;    // { code, sig } once the leader is gone
+    let treeDone = null;    // confirmTree() started at exit
+    let ended = false;      // parser.end has run (via close, or forced after a confirmed-dead tree)
     const cancel = () => {
-        if (!child || child.exitCode !== null || child.signalCode) return;
+        if (!child || cancelling || child.exitCode !== null || child.signalCode) return;
+        cancelling = true;
         signalTree(child.pid, 'SIGTERM');
-        killTimer = setTimeout(() => { signalTree(child.pid, 'SIGKILL'); }, 5000);
+        if (killTimer) clearTimeout(killTimer);
+        killTimer = setTimeout(() => { killTimer = null; signalTree(child.pid, 'SIGKILL'); }, 5000);
         killTimer.unref();
     };
     if (child) {
@@ -83,31 +89,48 @@ function spawnAgent({ cmd, args = [], cwd, env, timeoutMs = 45 * 60_000, signal,
         readline.createInterface({ input: child.stdout }).on('line', (raw) => { try { parser.line(raw, emit); } catch (err) { emit({ type: 'system', subtype: 'warning', text: `unreadable line: ${err.message}` }); } });
         child.stderr.on('data', (d) => { stderrBuf = (stderrBuf + d.toString()).slice(-4096); });
         child.on('error', (err) => { stderrBuf += `\n${err.message}`; });
-        child.on('close', (code, sig) => {
-            clearTimeout(timer);
-            if (killTimer) clearTimeout(killTimer);
-            // The run owns its tree: whatever the agent spawned must not outlive it. Kill what is left and
-            // confirm it is gone before the parser ends the run, so treeStopped is a fact, not a hope.
+        const finishRun = (code, sig) => {
+            if (ended) return;
+            ended = true;
             (async () => {
-                let treeStopped = !treeAlive(child.pid);
-                if (!treeStopped) {
-                    signalTree(child.pid, 'SIGKILL');
-                    treeStopped = await confirmTree(child.pid);
-                }
+                const treeStopped = treeDone ? await treeDone : !treeAlive(child.pid);
                 // Let readline drain the last stdout lines before the parser ends the run.
                 setImmediate(() => {
                     try { parser.end({ code, signal: sig, timedOut, stderr: stderrBuf, treeStopped }, emit); } catch (err) { emit({ type: 'system', subtype: 'error', text: err.message }); }
                     finish();
                 });
             })();
+        };
+        child.on('exit', (code, sig) => {
+            exitInfo = { code, sig };
+            clearTimeout(timer);
+            if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+            // The leader is gone; whatever it spawned is an orphan this run still owns. Kill the tree HERE,
+            // on exit — not on close: a helper holding an inherited stdout pipe delays close until it ends,
+            // and cleanup must not wait for that.
+            signalTree(child.pid, 'SIGKILL');
+            treeDone = confirmTree(child.pid);
+            // A helper that left the group still holding a pipe open would delay close past a confirmed-dead
+            // tree; end the run from the exit facts instead of hanging on it.
+            treeDone.then(() => {
+                const t = setTimeout(() => { if (exitInfo) finishRun(exitInfo.code, exitInfo.sig); }, 1000);
+                t.unref?.();
+            });
         });
+        child.on('close', (code, sig) => finishRun(code, sig));
     }
 
     const iterator = (async function* events() {
-        while (true) {
-            if (queue.length) { yield queue.shift(); continue; }
-            if (finished) return;
-            await new Promise((r) => { wake = r; });
+        try {
+            while (true) {
+                if (queue.length) { yield queue.shift(); continue; }
+                if (finished) return;
+                await new Promise((r) => { wake = r; });
+            }
+        } finally {
+            // Whoever stops reading early (a break, a disconnect) gets the stop a cancel would give: the
+            // tree is killed and confirmed by the exit path above, never simply left running.
+            if (!finished) cancel();
         }
     }());
     iterator.cancel = cancel;
