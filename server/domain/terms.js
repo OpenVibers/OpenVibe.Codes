@@ -203,34 +203,36 @@ function linkMarkdown(src, m, self) {
     let lastLinkAt = -Infinity;     // where the last link was
     let count = 0;                  // the links so far
     const out = lines.map((line, i) => {
-        if (kinds[i] === 'heading') {
-            if (/^\s{0,3}##(\s|$)/.test(line)) linked = new Set();   // a new section
-            return line;
-        }
-        if (kinds[i] !== 'text') return line;
+        // The shared linker counts the words of every block, even the ones it does not link (a heading, a quote,
+        // a code block), so two links keep the same distance apart in both paths.
         const wordStarts = Array.from(line.matchAll(/\S+/g), (w) => w.index);
         let word = 0;
         let buf = '';
-        for (const part of segments(line)) {
-            if (!part.free) { buf += part.text; continue; }
-            let cursor = 0;
-            for (const h of OVTerms.find(part.text, m)) {
-                if (linked.has(h.term.id) || isSelfTerm(h.term, self)) continue;
-                const at = part.at + h.start;
-                while (word < wordStarts.length && wordStarts[word] < at) word++;
-                if (words + word - lastLinkAt < DENSITY) continue;
-                if (count >= MAX_LINKS) break;
-                buf += part.text.slice(cursor, h.start) + '[' + part.text.slice(h.start, h.end) + '](' + h.term.url + ')';
-                cursor = h.end;
-                linked.add(h.term.id);
-                if (!named.has(h.term.id)) { named.add(h.term.id); mentions.push(h.term); }
-                lastLinkAt = words + word;
-                count++;
+        const kind = kinds[i];
+        if (kind === 'heading') {
+            if (/^\s{0,3}##(\s|$)/.test(line)) linked = new Set();   // a new section
+        } else if (kind === 'text') {
+            for (const part of segments(line)) {
+                if (!part.free) { buf += part.text; continue; }
+                let cursor = 0;
+                for (const h of OVTerms.find(part.text, m)) {
+                    if (linked.has(h.term.id) || isSelfTerm(h.term, self)) continue;
+                    const at = part.at + h.start;
+                    while (word < wordStarts.length && wordStarts[word] < at) word++;
+                    if (words + word - lastLinkAt < DENSITY) continue;
+                    if (count >= MAX_LINKS) break;
+                    buf += part.text.slice(cursor, h.start) + '[' + part.text.slice(h.start, h.end) + '](' + h.term.url + ')';
+                    cursor = h.end;
+                    linked.add(h.term.id);
+                    if (!named.has(h.term.id)) { named.add(h.term.id); mentions.push(h.term); }
+                    lastLinkAt = words + word;
+                    count++;
+                }
+                buf += part.text.slice(cursor);
             }
-            buf += part.text.slice(cursor);
         }
         words += wordStarts.length;
-        return buf;
+        return kind === 'text' ? buf : line;
     });
     return { text: out.join('\n'), mentions };
 }
