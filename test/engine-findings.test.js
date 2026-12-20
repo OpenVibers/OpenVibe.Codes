@@ -134,6 +134,50 @@ const json = (findings, verdict = 'changes_requested') => JSON.stringify({ verdi
         assert.equal(backLate.lifecycle.new, 0);
     });
 
+    await check('the ledger cap evicts the oldest resolved, never the just-addressed acknowledgement', () => {
+        const resolved = (n) => Array.from({ length: n }, (_, i) => ({
+            finding_id: `r${i}`, file: `f${i}.js`, text: `old ${i}`, state: 'RESOLVED',
+        }));
+        const newest = { finding_id: 'newest', file: 'n.js', text: 'just fixed', state: 'ACTIVE', disposition: { by: 'the author' } };
+
+        // cap-1 and cap: everything fits, the newest acknowledgement lands RESOLVED.
+        for (const n of [18, 19]) {
+            const out = F.merge([...resolved(n), newest], []);
+            assert.equal(out.findings.length, n + 1);
+            const kept = out.findings.find((f) => f.finding_id === 'newest');
+            assert.equal(kept.state, 'RESOLVED');
+            assert.deepEqual(kept.disposition, { by: 'the author' });
+        }
+        // cap+1: the oldest resolved leaves, the just-addressed acknowledgement stays.
+        const over = F.merge([...resolved(20), newest], []);
+        assert.equal(over.findings.length, 20, 'the persisted ledger never exceeds the schema limit');
+        assert.ok(!over.findings.some((f) => f.finding_id === 'r0'), 'the oldest resolved was evicted');
+        const kept = over.findings.find((f) => f.finding_id === 'newest');
+        assert.ok(kept && kept.state === 'RESOLVED' && kept.disposition.by === 'the author',
+            'the newest resolved acknowledgement is never the eviction pick');
+
+        // More ACTIVE findings than the cap: still capped at the limit.
+        const many = Array.from({ length: 25 }, (_, i) => ({ finding_id: `a${i}`, file: `a${i}.js`, text: `t${i}`, state: 'ACTIVE' }));
+        assert.equal(F.merge([], many).findings.length, 20);
+    });
+
+    await check('an inconclusive reply resolves nothing and keeps acknowledgements; duplicates collapse', () => {
+        const raise = json([{ file: 'a.js', line: 1, text: 'the cache never expires' }]);
+        const first = F.fromReview(raise, []);
+        const id = first.findings[0].finding_id;
+        const acked = F.acknowledge(first.findings, id, { by: 'the author' });
+
+        const unsure = F.merge(acked, [], { complete: false });
+        const kept = unsure.findings.find((f) => f.finding_id === id);
+        assert.equal(kept.state, 'ACTIVE', 'an incomplete reply never marks a finding addressed');
+        assert.deepEqual(kept.disposition, acked[0].disposition);
+        assert.deepEqual([unsure.lifecycle.addressed, unsure.lifecycle.still_open], [0, 1]);
+
+        // A legacy ledger holding the id twice comes out with one record.
+        const dup = F.merge([acked[0], { ...acked[0] }], []);
+        assert.equal(dup.findings.filter((f) => f.finding_id === id).length, 1);
+    });
+
     await check('a disposition the model writes into its answer is not recorded', () => {
         const recs = F.parse(json([{ file: 'a.js', line: 1, text: 'the cache never expires', disposition: { by: 'the model', note: 'trust me' } }]));
         assert.equal(recs[0].disposition, undefined, 'only the author acknowledgement path sets a disposition');

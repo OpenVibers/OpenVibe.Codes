@@ -25,7 +25,10 @@ const { findingId } = require('./finding');
 
 const STATE = { ACTIVE: 'ACTIVE', RESOLVED: 'RESOLVED' };
 const MAX_FINDINGS = 3;
-const RESOLVED_CAP = 20;
+// The persisted ledger itself is capped (transcript.schema.json findings maxItems): 20 records total,
+// ACTIVE first, then RESOLVED oldest-first — a just-addressed finding is the newest, never the eviction pick.
+const LEDGER_CAP = 20;
+const RESOLVED_CAP = LEDGER_CAP;
 const SEVERITIES = ['low', 'medium', 'high', 'critical'];
 
 /** One finding, from what a reviewer said. A record without a file and words has no identity and is dropped. */
@@ -103,8 +106,16 @@ function lifecycleLine(lifecycle) {
  * @param {object[]} current this review's records
  * @returns {{ findings: object[], lifecycle: object, line: string|null }} the merged ledger and its line
  */
-function merge(prior = [], current = []) {
-    const prev = Array.isArray(prior) ? prior.filter((p) => p && p.finding_id) : [];
+function merge(prior = [], current = [], { complete = true } = {}) {
+    // A legacy ledger may hold an id twice; the first record stands, later copies never reach the output.
+    const prevAll = Array.isArray(prior) ? prior.filter((p) => p && p.finding_id) : [];
+    const prev = [];
+    const prevSeen = new Set();
+    for (const p of prevAll) {
+        if (prevSeen.has(p.finding_id)) continue;
+        prevSeen.add(p.finding_id);
+        prev.push(p);
+    }
     const cur = Array.isArray(current) ? current.filter((c) => c && c.finding_id) : [];
     const byId = new Map(prev.map((p) => [p.finding_id, p]));
     const seen = new Set();
@@ -122,25 +133,50 @@ function merge(prior = [], current = []) {
         const carried = p && p.state !== STATE.RESOLVED && p.disposition ? { disposition: p.disposition } : {};
         findings.push({ ...c, state: STATE.ACTIVE, ...carried });
     }
+    // Already-resolved priors first, then this round's outcomes, both in prior order: the ledger's RESOLVED
+    // subsequence is oldest-resolved first, which is the order capFindings evicts in.
     for (const p of prev) {
-        if (seen.has(p.finding_id)) continue;
-        // A finding addressed this round counts once; one already resolved stays in the ledger (with its
-        // acknowledgement) until the history cap trims it, so a later return is a reopening, not a new finding.
-        if (p.state !== STATE.RESOLVED) lifecycle.addressed++;
-        findings.push(p.state === STATE.RESOLVED ? { ...p } : { ...p, state: STATE.RESOLVED });
+        if (p.state !== STATE.RESOLVED || seen.has(p.finding_id)) continue;
+        findings.push({ ...p });
     }
-    // Keep the ledger readable: the oldest resolved findings leave first.
-    const resolved = findings.filter((f) => f.state === STATE.RESOLVED);
-    if (resolved.length > RESOLVED_CAP) {
-        const drop = new Set(resolved.slice(0, resolved.length - RESOLVED_CAP).map((f) => f.finding_id));
-        return { findings: findings.filter((f) => !drop.has(f.finding_id)), lifecycle, line: lifecycleLine(lifecycle) };
+    for (const p of prev) {
+        if (p.state === STATE.RESOLVED || seen.has(p.finding_id)) continue;
+        if (!complete) {
+            // An inconclusive reply (no verdict to approve, no findings read) resolves nothing: the prior
+            // finding stays ACTIVE with its acknowledgement, counted still open, never addressed.
+            lifecycle.still_open++;
+            findings.push({ ...p });
+        } else {
+            // A finding addressed this round counts once; one already resolved stays in the ledger (with its
+            // acknowledgement) until the cap trims it, so a later return is a reopening, not a new finding.
+            lifecycle.addressed++;
+            findings.push({ ...p, state: STATE.RESOLVED });
+        }
     }
-    return { findings, lifecycle, line: lifecycleLine(lifecycle) };
+    return { findings: capFindings(findings), lifecycle, line: lifecycleLine(lifecycle) };
 }
 
-/** Parse this review and reconcile it with the prior ledger. */
-function fromReview(text, prior = []) {
-    return merge(prior, parse(text));
+/**
+ * Cap the ledger at LEDGER_CAP records total (the schema's findings limit), evicting the oldest RESOLVED
+ * records first (ledger order: just-addressed findings are last, never the pick). Only when no RESOLVED
+ * record remains to evict are ACTIVE records themselves trimmed, from the end.
+ */
+function capFindings(findings) {
+    const list = Array.isArray(findings) ? findings : [];
+    if (list.length <= LEDGER_CAP) return list;
+    const drop = new Set();
+    let excess = list.length - LEDGER_CAP;
+    for (let i = 0; i < list.length && excess > 0; i++) {
+        if (list[i].state === STATE.RESOLVED) { drop.add(i); excess--; }
+    }
+    let out = list.filter((_, i) => !drop.has(i));
+    if (out.length > LEDGER_CAP) out = out.slice(0, LEDGER_CAP);
+    return out;
+}
+
+/** Parse this review and reconcile it with the prior ledger. `complete` false = the reply was inconclusive. */
+function fromReview(text, prior = [], { complete = true } = {}) {
+    return merge(prior, parse(text), { complete });
 }
 
 /**
@@ -173,6 +209,6 @@ function priorBrief(records, limit = 8000) {
 }
 
 module.exports = {
-    STATE, MAX_FINDINGS, RESOLVED_CAP,
-    record, parse, merge, fromReview, acknowledge, priorBrief, lifecycleLine,
+    STATE, MAX_FINDINGS, RESOLVED_CAP, LEDGER_CAP,
+    record, parse, merge, fromReview, capFindings, acknowledge, priorBrief, lifecycleLine,
 };

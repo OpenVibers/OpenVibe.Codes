@@ -120,6 +120,38 @@ const OK = async () => ({ status: 200, ok: true, json: async () => ({ choices: [
             assert.strictEqual(kept.findings[0].state, 'ACTIVE');
         });
 
+        await check('an inconclusive reply (changes requested, no findings read) resolves nothing', async () => {
+            const { record, acknowledge } = require('../engine/findings');
+            const base = record({ file: 'a.js', line: 1, text: 'the cache never expires' });
+            const prior = acknowledge([{ ...base, state: 'ACTIVE' }], base.finding_id, { by: 'the author' });
+            const garbled = async () => ({ status: 200, ok: true, json: async () => ({ choices: [{ message: { content: '{"verdict":"changes_requested","summary":"hmm, hard to say"}' } }] }) });
+            const kept = await reviewWithAi({ token: 't', model: 'deepseek-chat', patch: '+x', prior, fetchImpl: garbled });
+            assert.strictEqual(kept.verdict, 'changes_requested');
+            assert.strictEqual(kept.findings[0].state, 'ACTIVE', 'the incomplete reply did not mark it addressed');
+            assert.deepEqual(kept.findings[0].disposition, prior[0].disposition, 'its acknowledgement survives');
+            assert.strictEqual(kept.lifecycle.addressed, 0);
+        });
+
+        await check('skipping then restoring the spec axis neither duplicates an id nor erases its acknowledgement', async () => {
+            const { record, acknowledge } = require('../engine/findings');
+            const base = record({ file: 'a.js', line: 1, text: 'the cache never expires' });
+            const specPrior = acknowledge([{ ...base, axis: 'spec', state: 'ACTIVE' }], base.finding_id, { by: 'the author' });
+            const findingsFetch = async () => ({
+                status: 200, ok: true,
+                json: async () => ({ choices: [{ message: { content: JSON.stringify({ verdict: 'changes_requested', summary: 'still there', findings: [{ file: 'a.js', line: 1, text: 'the cache never expires' }] }) } }] }),
+            });
+            const opts = { token: 'test-token', model: 'deepseek-chat', patch: '+x', standards: 'repository rule', fetchImpl: findingsFetch, prior: specPrior };
+            // No ticket spec: the spec axis is skipped, standards re-raises the same finding (ids ignore axis).
+            const skipped = await reviewTwoAxes({ ...opts, summary: '' });
+            const hits = skipped.findings.filter((f) => f.finding_id === base.finding_id);
+            assert.strictEqual(hits.length, 1, 'one record for the id, not one per axis');
+            assert.strictEqual(hits[0].state, 'ACTIVE');
+            assert.deepEqual(hits[0].disposition, specPrior[0].disposition, 'the acknowledgement carries across the skipped axis');
+            // Restored: the spec axis runs again and still yields one record.
+            const restored = await reviewTwoAxes({ ...opts, summary: 'ticket requirement' });
+            assert.strictEqual(restored.findings.filter((f) => f.finding_id === base.finding_id).length, 1);
+        });
+
         await check('the review is one chat completion, with the token, read as a verdict', async () => {
             const calls = [];
             const fetchImpl = async (url, options) => { calls.push({ url, options }); return OK(); };

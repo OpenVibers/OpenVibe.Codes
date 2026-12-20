@@ -216,7 +216,10 @@ async function reviewWithAi({
         : (body && body.content && Array.isArray(body.content) ? body.content.map((c) => c && c.text).filter(Boolean).join(' ') : '');
     const read = readReview(text);
     // A reviewer that said nothing reviewed nothing: its prior findings are kept, never silently marked addressed.
-    const ledger = String(text || '').trim() ? fromReview(text, prior) : { findings: Array.isArray(prior) ? prior : [], lifecycle: null, line: null };
+    // The same holds for an inconclusive reply (changes requested but no findings could be read): only an
+    // approval, or a reply whose findings were read, may resolve missing priors.
+    const complete = read.verdict === 'approved' || read.findings.length > 0;
+    const ledger = String(text || '').trim() ? fromReview(text, prior, { complete }) : { findings: Array.isArray(prior) ? prior : [], lifecycle: null, line: null };
     // The route disclosure (D3'): the model that actually ran, the deployment and the cost, inside x_openvibe.
     const x = body && body.x_openvibe && typeof body.x_openvibe === 'object' ? body.x_openvibe : null;
     const resolved = x && x.resolved_model ? String(x.resolved_model) : (body && body.model ? String(body.model) : model);
@@ -244,7 +247,8 @@ async function reviewLocally({ ask, prompt, model, family, prior = [], reviewedH
     const answer = await ask(prompt);
     const text = String((answer && answer.text) || '');
     const read = readReview(text);
-    const ledger = text.trim() ? fromReview(text, prior) : { findings: Array.isArray(prior) ? prior : [], lifecycle: null, line: null };
+    const complete = read.verdict === 'approved' || read.findings.length > 0;
+    const ledger = text.trim() ? fromReview(text, prior, { complete }) : { findings: Array.isArray(prior) ? prior : [], lifecycle: null, line: null };
     const ran = (answer && answer.model) || model || null;
     return {
         family: (answer && answer.family) || familyOf(ran) || family || null,
@@ -270,7 +274,7 @@ async function reviewTwoAxes(options = {}) {
     const prior = Array.isArray(options.prior) ? options.prior : [];
     const standards = await reviewWithAi({ ...options, axis: 'standards', summary: '', prior: prior.filter((f) => !f.axis || f.axis === 'standards') });
     const specification = spec ? await reviewWithAi({ ...options, axis: 'spec', prior: prior.filter((f) => !f.axis || f.axis === 'spec') }) : null;
-    const { merge, lifecycleLine, parse } = require('./findings');
+    const { merge, lifecycleLine, parse, capFindings } = require('./findings');
     if (!standards.reviewed || (specification && !specification.reviewed)) return {
         ...standards, verdict: 'changes_requested', summary: 'a reviewer said nothing',
         axes: { standards: { verdict: standards.reviewed ? standards.verdict : 'not_run' }, spec: { verdict: specification ? (specification.reviewed ? specification.verdict : 'not_run') : 'not_run' } },
@@ -283,8 +287,21 @@ async function reviewTwoAxes(options = {}) {
         if (standardFindings[i]) current.push(standardFindings[i]);
         if (specFindings[i]) current.push(specFindings[i]);
     }
-    const merged = merge(spec ? prior : prior.filter((f) => f.axis !== 'spec'), current);
-    if (!spec) merged.findings.push(...prior.filter((f) => f.axis === 'spec'));
+    // Either axis inconclusive (changes requested, nothing read) resolves nothing this round.
+    const axisComplete = (r) => r.verdict === 'approved' || (Array.isArray(r.raw_findings) && r.raw_findings.length > 0);
+    const complete = axisComplete(standards) && (!specification || axisComplete(specification));
+    const merged = merge(spec ? prior : prior.filter((f) => f.axis !== 'spec'), current, { complete });
+    if (!spec) {
+        // The spec axis did not run: its priors ride along untouched — but an id the standards axis just
+        // raised (the id ignores axis) must not duplicate, and its author's acknowledgement carries over.
+        const byId = new Map(merged.findings.map((f) => [f.finding_id, f]));
+        for (const f of prior.filter((x) => x.axis === 'spec')) {
+            const existing = byId.get(f.finding_id);
+            if (!existing) { merged.findings.push({ ...f }); byId.set(f.finding_id, merged.findings[merged.findings.length - 1]); }
+            else if (existing.state === 'ACTIVE' && !existing.disposition && f.disposition) existing.disposition = f.disposition;
+        }
+        merged.findings = capFindings(merged.findings);
+    }
     const failed = standards.verdict !== 'approved' || (specification && specification.verdict !== 'approved');
     return {
         ...standards,
