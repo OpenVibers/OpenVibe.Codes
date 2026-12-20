@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Run on your machine (server/http/run.js, plan T16): a guest is asked to sign in; a person with no project they may
+ * Run locally (server/http/run.js, plan T16): a guest is asked to sign in; a person with no project they may
  * run jobs in creates one; a task is checked like the job runner checks it, recorded, and started as an OpenVibe Run job
  * for that person in their project (the task id is the idempotency key); its page streams the job's lines through
  * Codes and then shows the summary, the changed files and the patch; another person never sees it; cancelling reaches
@@ -37,19 +37,45 @@ const { boot, check, done } = require('./helpers/boot');
     await check('a guest is told what it is and asked to sign in', async () => {
         const r = await t.get('/run');
         assert.strictEqual(r.status, 200);
-        assert.ok(r.text.includes('Run a coding task on your own machine') && r.text.includes('/auth/login?next=%2Frun') && r.text.includes('openvibe.bot/machines'));
+        assert.ok(r.text.includes('Run coding agents locally, started from any browser') && r.text.includes('/auth/login?next=%2Frun') && r.text.includes('openvibe.my'));
     });
 
     let project;
     await check('with no project to run in, the person creates one first', async () => {
         const first = await t.get('/run', { as: ada });
-        assert.ok(first.text.includes('One thing first: a project') && !first.text.includes('name="repo"'));
+        assert.ok(first.text.includes('One thing first: a project') && first.text.includes('type="hidden" name="repo"'));
+        // UI note #242 (12-08): the empty list says the order and its action is the next step (the project here).
+        assert.ok(first.text.includes('Three steps: a project (above), a computer of yours with OpenVibe Link'), first.text.slice(0, 200));
+        assert.ok(first.text.includes('id="run-project"') && first.text.includes('href="#run-project"'), 'Make the project goes to the project form');
+        // The project leads; who can open new tasks follows the list, with no "apply to existing" while there are none
+        // (12-09, UI note #272).
+        const projectAt = first.text.indexOf('One thing first: a project');
+        const defaultsAt = first.text.indexOf('run-share-defaults');
+        assert.ok(defaultsAt === -1 || defaultsAt > projectAt, 'the project form comes before the defaults');
+        assert.ok(!first.text.includes('Apply to all my existing tasks'), 'nothing to apply to yet');
+        const repo = 'https://github.com/OpenVibers/OpenVibe.Codes';
+        const prompt = 'Review the mobile workspace';
+        const prefilled = await t.get(`/run?prompt=${encodeURIComponent(prompt)}&repo=${encodeURIComponent(repo)}`, { as: ada });
+        assert.ok(prefilled.text.includes(`name="repo" value="${repo}"`) && prefilled.text.includes(`name="prompt" value="${prompt}"`));
         assert.strictEqual((await post('/run/project', ada, { name: 'My code' }, { origin: 'https://evil.example' })).status, 403, 'cross-site');
-        const made = await post('/run/project', ada, { name: 'My code' });
+        const made = await post('/run/project', ada, { name: 'My code', prompt, repo });
         assert.strictEqual(made.status, 303);
-        const page = await t.get('/run', { as: ada });
-        assert.ok(page.text.includes('name="repo"') && page.text.includes('My code'), page.text.slice(0, 400));
+        assert.ok(made.headers.get('location').includes(`repo=${encodeURIComponent(repo)}`));
+        const page = await t.get(made.headers.get('location'), { as: ada });
+        assert.ok(page.text.includes(`name="repo" type="url" required`) && page.text.includes('My code'), page.text.slice(0, 400));
         project = /<option value="(prj_[0-9A-Z]{26})"/.exec(page.text)[1];
+    });
+
+    await check('each agent says whether it is ready on your machine (12-08 walk: which agent is signed in?)', async () => {
+        t.network.addNode(ada.subject, { principal: 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2R1', node_id: 'node_run_ada', name: 'ada-laptop', status: 'active', last_seen_at: new Date().toISOString() });
+        t.bot.addMachine({ id: 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2R1', node_id: 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2R1', name: 'ada-laptop', online: true, fleet_at: new Date().toISOString(), fleet: [
+            { agent: 'claude-code', installed: true, signed_in: true, windows: [{ name: 'week', pct: 41, resets_at: new Date(Date.now() + 86400000).toISOString() }] },
+            { agent: 'opencode', installed: true, signed_in: false, windows: [] },
+        ] });
+        const page = await t.get('/run', { as: ada });
+        assert.match(page.text, /<option value="claude-code"[^>]*data-state="ok"[^>]*>Claude Code · 41% used<\/option>/, `ready, with its use: ${(page.text.match(/<option value="claude-code"[^\n]{0,160}/) || [''])[0]}`);
+        assert.match(page.text, /<option value="opencode"[^>]*data-state="bad"[^>]*>OpenCode · Sign in<\/option>/, 'installed, not signed in');
+        assert.match(page.text, /<option value="codex"[^>]*>Codex( · [^<]+)?<\/option>/, 'an agent with no reading still listed');
     });
 
     let taskId;
@@ -67,13 +93,28 @@ const { boot, check, done } = require('./helpers/boot');
         const [kind, sent] = calls.find((c) => c[0] === 'submit');
         assert.strictEqual(kind, 'submit');
         assert.deepStrictEqual([sent.subject, sent.project, sent.key], [ada.subject, project, taskId]);
-        assert.deepStrictEqual(sent.args, { repo: 'https://github.com/OpenVibers/OpenVibe.Codes', ref: 'main', prompt: 'Fix the typo in README', permission: 'edit', push: { branch: null, pull_request: true }, agent: 'claude-code', model: null });
+        // The harness's environment (Codes C3) is not part of the task's own arguments: it carries the run token.
+        const { env, ...submitted } = sent.args;
+        const args = Object.fromEntries(['repo', 'ref', 'prompt', 'permission', 'push', 'agent', 'model'].map((key) => [key, submitted[key]]));
+        assert.deepStrictEqual(args, { repo: 'https://github.com/OpenVibers/OpenVibe.Codes', ref: 'main', prompt: 'Fix the typo in README', permission: 'edit', push: { branch: null, pull_request: true }, agent: 'claude-code', model: null });
+        assert.deepStrictEqual(Object.keys(env || {}).sort(), ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS']);
+        assert.strictEqual(env.ANTHROPIC_CUSTOM_HEADERS, 'x-openvibe-pay: person', 'with no key of their own, the person pays if they said yes to Codes (12-11)');
+        assert.ok(env.ANTHROPIC_AUTH_TOKEN && env.ANTHROPIC_BASE_URL, 'the harness gets a run token and OpenVibe.AI\'s address');
         const row = await t.ctx.store.db.one('SELECT subject, project_id, job_id, state FROM run_tasks WHERE id = $1', [taskId]);
         assert.deepStrictEqual({ ...row }, { subject: ada.subject, project_id: project, job_id: 'job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J1', state: 'queued' });
     });
 
     await check('its page is its owner’s: live lines through Codes while it runs, the result after', async () => {
-        assert.strictEqual((await t.get(`/run/tasks/${taskId}`, { as: bo })).status, 404, 'another person');
+        const theirs = await t.get(`/run/tasks/${taskId}`, { as: bo });
+        assert.strictEqual(theirs.status, 404, 'another person');
+        // UI note #243 (12-08): a task that is not yours and one that does not exist read the same, and a visitor can sign in.
+        const missing = await t.get('/run/tasks/tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2ZZ', { as: bo });
+        assert.ok(theirs.text.includes('No task here for you') && missing.text.includes('No task here for you'), 'the same words either way');
+        const guest = await t.get(`/run/tasks/${taskId}`);
+        assert.strictEqual(guest.status, 404);
+        assert.ok(guest.text.includes(`href="/auth/login?next=${encodeURIComponent(`/run/tasks/${taskId}`)}"`), 'a visitor is offered Sign in back to this task');
+        const guestMissing = await t.get('/run/tasks/tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2ZZ');
+        assert.ok(guestMissing.text.includes('If someone shared this task with you, sign in to open it.'), 'never says which it is');
         const live = await t.get(`/run/tasks/${taskId}`, { as: ada });
         assert.ok(live.text.includes(`data-events="/run/tasks/${taskId}/events"`) && live.text.includes('Waiting for your machine'));
         const events = await t.get(`/run/tasks/${taskId}/events`, { as: ada });

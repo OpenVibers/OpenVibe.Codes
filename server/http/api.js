@@ -26,7 +26,17 @@ function createApi(ctx) {
     const limiter = rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: true, legacyHeaders: false });
     const problem = (req, res, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
 
+    // The models each agent offers, in words a beginner understands, with the effort levels it takes (Codes L31 CH5).
+    r.get('/harnesses/models', reads, (req, res) => res.set('Cache-Control', 'public, max-age=300').json({ agents: require('../data/models').list(harnesses) }));
+
     r.get('/harnesses', reads, (req, res) => {
+        // ?all=1: every harness, the ones the owner turned off marked off (Network's AI setup lists them to turn back on).
+        if (req.query.all === '1' && typeof harnesses.all === 'function') {
+            // Each with every model it runs (data/models.js), off ones too, for the owner's page to set the default.
+            const all = harnesses.all();
+            const lists = new Map(require('../data/models').list({ list: () => all }).map((a) => [a.agent, a.models]));
+            return res.json({ harnesses: all.map((h) => ({ ...h, models: (lists.get(h.id) || []).filter((m) => m.id) })) });
+        }
         res.json({ harnesses: harnesses.list().map((h) => ({ ...h, agents: harnesses.agents(h.id) })) });
     });
 

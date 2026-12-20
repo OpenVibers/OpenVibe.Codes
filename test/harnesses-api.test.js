@@ -29,6 +29,14 @@ const rows = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'server', 'da
         }
     });
 
+    await check('GET /harnesses/models offers Muse models and reasoning levels', async () => {
+        const r = await t.get('/api/v1/harnesses/models');
+        assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+        const muse = r.json().agents.find((agent) => agent.agent === 'muse');
+        assert.deepStrictEqual(muse.models.map((model) => model.id), ['muse-spark-1.3', 'muse-wonder-full', 'muse-ember-1.0']);
+        assert.ok(muse.efforts.includes('high'));
+    });
+
     await check('POST /harnesses/route {task:review} returns a selected offer and candidates', async () => {
         const r = await post({ task: 'review' });
         assert.strictEqual(r.status, 200, r.text.slice(0, 300));
@@ -38,6 +46,24 @@ const rows = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'server', 'da
         const agents = rows.reduce((n, row) => n + row.agents.length, 0);
         assert.strictEqual(body.candidates.length, agents);
         assert.ok(body.candidates.some((c) => c.id === body.selected && c.included === true));
+        // Placement A1: the API explains the pick beside today's fields.
+        assert.strictEqual(typeof body.explain.line, 'string');
+        assert.ok(body.explain.line.length > 0);
+        assert.ok(Array.isArray(body.explain.ranked));
+        assert.ok(Array.isArray(body.explain.rejected));
+    });
+
+    await check('the router can select each of the harnesses the engine adapters added', async () => {
+        // minimax-code and claude-other: the two adapters Codes' engine gained (C5) that the catalogue lacked.
+        for (const id of ['minimax-code:minimax-code-default', 'claude-other:claude-other-default']) {
+            const r = await post({ task: 'edit', requirements: { objective: 'correctness', authority: id } });
+            assert.strictEqual(r.status, 200, r.text.slice(0, 300));
+            const body = r.json();
+            const candidate = body.candidates.find((c) => c.id === id);
+            assert.ok(candidate, `${id} is a candidate`);
+            assert.strictEqual(candidate.included, true, `${id} can take the task`);
+            assert.strictEqual(body.selected, id, `the router selects ${id}`);
+        }
     });
 
     await check('a bad body is 422 harness.invalid', async () => {

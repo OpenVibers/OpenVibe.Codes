@@ -52,6 +52,58 @@
     ]
   },
   {
+    "id": "claude-other",
+    "name": "Claude Code (another provider)",
+    "provider": "custom",
+    "capabilities": {
+      "host_access": true,
+      "mcp": true,
+      "long_autonomy": true,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": true,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "claude"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 14400,
+      "max_concurrent_runs": 4,
+      "max_context_tokens": 200000
+    },
+    "agents": [
+      {
+        "id": "claude-other-default",
+        "harness": "claude-other",
+        "provider": "custom",
+        "model": "claude-other",
+        "context_limits": {
+          "input_tokens": 200000,
+          "output_tokens": 64000
+        },
+        "concurrency": 4,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
     "id": "codex",
     "name": "Codex",
     "provider": "openai",
@@ -193,6 +245,196 @@
         "harness": "opencode",
         "provider": "opencode-go",
         "model": "opencode",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "minimax-code",
+    "name": "MiniMax Code",
+    "provider": "minimax",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": true,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "mcode"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 14400,
+      "max_concurrent_runs": 4,
+      "max_context_tokens": 200000
+    },
+    "agents": [
+      {
+        "id": "minimax-code-default",
+        "harness": "minimax-code",
+        "provider": "minimax",
+        "model": "minimax-code",
+        "context_limits": {
+          "input_tokens": 200000,
+          "output_tokens": 32000
+        },
+        "concurrency": 4,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "muse",
+    "name": "Muse Code",
+    "provider": "meta",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": true,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "muse"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 14400,
+      "max_concurrent_runs": 4,
+      "max_context_tokens": 200000
+    },
+    "agents": [
+      {
+        "id": "muse-spark-1.3",
+        "harness": "muse",
+        "provider": "meta",
+        "model": "muse-spark-1.3",
+        "context_limits": {
+          "input_tokens": 1048576,
+          "output_tokens": 524288
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      },
+      {
+        "id": "muse-wonder-full",
+        "harness": "muse",
+        "provider": "meta",
+        "model": "muse-wonder-full",
+        "context_limits": {
+          "input_tokens": 1048576,
+          "output_tokens": 524288
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      },
+      {
+        "id": "muse-ember-1.0",
+        "harness": "muse",
+        "provider": "meta",
+        "model": "muse-ember-1.0",
+        "context_limits": {
+          "input_tokens": 1048576,
+          "output_tokens": 524288
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "antigravity",
+    "name": "Antigravity CLI",
+    "provider": "google",
+    "capabilities": {
+      "host_access": true,
+      "mcp": true,
+      "long_autonomy": true,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "agy"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "antigravity-default",
+        "harness": "antigravity",
+        "provider": "google",
+        "model": "antigravity",
         "context_limits": {
           "input_tokens": 128000,
           "output_tokens": 32000
@@ -395,6 +637,1236 @@
         "context_limits": {
           "input_tokens": 32000,
           "output_tokens": 4096
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "claude-acp",
+    "name": "Claude Agent",
+    "provider": "anthropic",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "claude-acp-default",
+        "harness": "claude-acp",
+        "provider": "anthropic",
+        "model": "claude-acp",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "codex-acp",
+    "name": "Codex Agent",
+    "provider": "openai",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "codex-acp-default",
+        "harness": "codex-acp",
+        "provider": "openai",
+        "model": "codex-acp",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "gemini-cli",
+    "name": "Gemini CLI",
+    "provider": "google",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "gemini-cli-default",
+        "harness": "gemini-cli",
+        "provider": "google",
+        "model": "gemini-cli",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "qwen-code",
+    "name": "Qwen Code",
+    "provider": "alibaba",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "qwen-code-default",
+        "harness": "qwen-code",
+        "provider": "alibaba",
+        "model": "qwen-code",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "kimi-code",
+    "name": "Kimi Code",
+    "provider": "moonshot",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "kimi-code-default",
+        "harness": "kimi-code",
+        "provider": "moonshot",
+        "model": "kimi-code",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "grok-build",
+    "name": "Grok Build",
+    "provider": "xai",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "grok-build-default",
+        "harness": "grok-build",
+        "provider": "xai",
+        "model": "grok-build",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "copilot-cli",
+    "name": "GitHub Copilot",
+    "provider": "github",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "copilot-cli-default",
+        "harness": "copilot-cli",
+        "provider": "github",
+        "model": "copilot-cli",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "cline",
+    "name": "Cline",
+    "provider": "cline",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "cline-default",
+        "harness": "cline",
+        "provider": "cline",
+        "model": "cline",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "kilo",
+    "name": "Kilo",
+    "provider": "kilocode",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "kilo-default",
+        "harness": "kilo",
+        "provider": "kilocode",
+        "model": "kilo",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "deepagents",
+    "name": "DeepAgents",
+    "provider": "langchain",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "deepagents-default",
+        "harness": "deepagents",
+        "provider": "langchain",
+        "model": "deepagents",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "auggie",
+    "name": "Auggie CLI",
+    "provider": "augment",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "auggie-default",
+        "harness": "auggie",
+        "provider": "augment",
+        "model": "auggie",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "qoder",
+    "name": "Qoder CLI",
+    "provider": "qoder",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "qoder-default",
+        "harness": "qoder",
+        "provider": "qoder",
+        "model": "qoder",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "codebuddy-code",
+    "name": "CodeBuddy Code (WorkBuddy)",
+    "provider": "tencent",
+    "capabilities": {
+      "host_access": true,
+      "mcp": true,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": true,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 1048576
+    },
+    "agents": [
+      {
+        "id": "codebuddy-code-default",
+        "harness": "codebuddy-code",
+        "provider": "tencent",
+        "model": "codebuddy-code",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      },
+      {
+        "id": "codebuddy-code-hy4-flash",
+        "harness": "codebuddy-code",
+        "provider": "tencent",
+        "model": "hy4-flash",
+        "context_limits": {
+          "input_tokens": 983040,
+          "output_tokens": 65536
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      },
+      {
+        "id": "codebuddy-code-hy4",
+        "harness": "codebuddy-code",
+        "provider": "tencent",
+        "model": "hy4",
+        "context_limits": {
+          "input_tokens": 960000,
+          "output_tokens": 64000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "glm-acp",
+    "name": "GLM Agent",
+    "provider": "zhipu",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "glm-acp-default",
+        "harness": "glm-acp",
+        "provider": "zhipu",
+        "model": "glm-acp",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "pi",
+    "name": "pi ACP",
+    "provider": "pi",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "pi-default",
+        "harness": "pi",
+        "provider": "pi",
+        "model": "pi",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "droid",
+    "name": "Factory Droid",
+    "provider": "factory",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "npx"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "droid-default",
+        "harness": "droid",
+        "provider": "factory",
+        "model": "droid",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "goose",
+    "name": "goose",
+    "provider": "block",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "goose"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "goose-default",
+        "harness": "goose",
+        "provider": "block",
+        "model": "goose",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "cursor-agent",
+    "name": "Cursor",
+    "provider": "cursor",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "cursor-agent"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "cursor-agent-default",
+        "harness": "cursor-agent",
+        "provider": "cursor",
+        "model": "cursor-agent",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "amp",
+    "name": "Amp",
+    "provider": "sourcegraph",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "amp-acp"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "amp-default",
+        "harness": "amp",
+        "provider": "sourcegraph",
+        "model": "amp",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "kiro",
+    "name": "Kiro CLI",
+    "provider": "aws",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "kiro-cli"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "kiro-default",
+        "harness": "kiro",
+        "provider": "aws",
+        "model": "kiro",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "junie",
+    "name": "Junie",
+    "provider": "jetbrains",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "junie"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "junie-default",
+        "harness": "junie",
+        "provider": "jetbrains",
+        "model": "junie",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "mistral-vibe",
+    "name": "Mistral Vibe",
+    "provider": "mistral",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "vibe-acp"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "mistral-vibe-default",
+        "harness": "mistral-vibe",
+        "provider": "mistral",
+        "model": "mistral-vibe",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
+        },
+        "concurrency": 2,
+        "price_per_1k_tokens": {
+          "fresh_usd": 0,
+          "cached_usd": 0,
+          "output_usd": 0
+        },
+        "availability_windows": []
+      }
+    ]
+  },
+  {
+    "id": "devin",
+    "name": "Devin",
+    "provider": "cognition",
+    "capabilities": {
+      "host_access": true,
+      "mcp": false,
+      "long_autonomy": false,
+      "resume": true,
+      "edit": true,
+      "review": true,
+      "tools": true,
+      "vision": false,
+      "browser": false,
+      "computer_use": false,
+      "runtimes": [
+        "code"
+      ]
+    },
+    "address": {
+      "kind": "cli",
+      "target": "devin"
+    },
+    "price": {
+      "amount_usd": 0,
+      "unit": "hour"
+    },
+    "limits": {
+      "max_duration_seconds": 7200,
+      "max_concurrent_runs": 2,
+      "max_context_tokens": 128000
+    },
+    "agents": [
+      {
+        "id": "devin-default",
+        "harness": "devin",
+        "provider": "cognition",
+        "model": "devin",
+        "context_limits": {
+          "input_tokens": 128000,
+          "output_tokens": 32000
         },
         "concurrency": 2,
         "price_per_1k_tokens": {

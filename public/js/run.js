@@ -1,5 +1,5 @@
 /*
- * Run on your machine (server/http/run.js): the live lines of a running task and the colours of a finished patch.
+ * Run locally (server/http/run.js): the live lines of a running task and the colours of a finished patch.
  * With openvibe-shared/agent-session.js on the page (the task page loads it), the lines become the agents' session:
  * steps grouped, each step's command, change and output (live), helpers, hand-offs and the plan; a finished task's
  * page shows the session its result kept. Without it, the plain list below.
@@ -9,6 +9,18 @@
  */
 (function () {
     'use strict';
+    // The start form's price line (plan 3.6): the chosen model's own words (its price per million output tokens, or
+    // that it is free), before Start.
+    var picker = document.querySelector('[data-run-model]');
+    var priceLine = document.querySelector('[data-run-price]');
+    if (picker && priceLine) {
+        var idle = priceLine.textContent;
+        picker.addEventListener('change', function () {
+            var o = picker.options[picker.selectedIndex];
+            var line = o && o.value ? o.getAttribute('data-run-line') : '';
+            priceLine.textContent = line || idle;
+        });
+    }
     var LABEL = {
         queued: 'Waiting for your machine', placed: 'Sent to your machine', running: 'Running', succeeded: 'Finished',
         failed: 'Failed', cancelled: 'Cancelled', expired: 'Expired (no machine took it in time)',
@@ -26,13 +38,55 @@
         switch (doc.t) {
         case 'step': return line(log, 'step', '· ' + doc.text);
         case 'agent': return line(log, 'agent', '▶ ' + doc.agent + (doc.model ? ' (' + doc.model + ')' : ''));
-        case 'handoff': return line(log, 'handoff', '⇢ handing over from ' + doc.from + ': ' + doc.reason);
+        case 'handoff': return line(log, 'handoff', 'handing over from ' + doc.from + ': ' + doc.reason);
         case 'text': return line(log, 'text', doc.text);
-        case 'tool': return line(log, 'tool', '  → ' + doc.name + (doc.what ? ' ' + doc.what : ''));
+        case 'tool': return line(log, 'tool', '  calls ' + doc.name + (doc.what ? ' ' + doc.what : ''));
         case 'note': return line(log, 'note', '! ' + doc.text);
         case 'done': return line(log, doc.ok ? 'step' : 'note', (doc.ok ? '✔ done' : '✗ ' + (doc.text || 'not done')) + ' (' + Math.round((doc.duration_ms || 0) / 1000) + ' s)');
         default: return undefined;
         }
+    }
+
+    // AG-UI is the task's durable run timeline. EventSource keeps the last SSE id on reconnect,
+    // so a dropped connection resumes without repeating steps or losing streamed text.
+    function agentRun(section, host, oldView) {
+        var id = (section.getAttribute('data-run-id') || '').trim();
+        if (!id || !window.OpenVibeAgentSession || !window.EventSource) return;
+        var url = '/api/v1/runs/' + encodeURIComponent(id);
+        fetch(url, { credentials: 'same-origin' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (run) {
+            if (!run || !host.isConnected) return;
+            if (oldView) oldView.destroy();
+            host.textContent = '';
+            // A Run job on the person's machine cannot be interrupted mid-run, so a message to a live task waits
+            // for the next attempt (POST /message, 202); the reload shows it waiting under Live.
+            var live = section.hasAttribute('data-events');
+            var view = window.OpenVibeAgentSession.mount(host, {
+                title: run.title || section.getAttribute('data-title') || 'Task', status: run.status || 'running',
+                follow: live, files: false,
+                sayPlaceholder: live ? 'Message the run: it starts the next attempt' : undefined,
+                onSend: section.getAttribute('data-owner') === '1' ? function (text) {
+                    return fetch('/api/v1/tasks/' + encodeURIComponent(id) + (live ? '/message' : '/continue'), {
+                        method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ note: text })
+                    }).then(function (r) {
+                        if (!r.ok) throw new Error('The task could not take the message yet.');
+                        if (r.status === 202) window.location.reload();
+                    });
+                } : undefined
+            });
+            section.dataset.agentUi = '1';
+            var source = new EventSource(url + '/events');
+            ['RUN_STARTED', 'RUN_FINISHED', 'RUN_ERROR', 'STEP_STARTED', 'STEP_FINISHED', 'TEXT_MESSAGE_START',
+                'TEXT_MESSAGE_CONTENT', 'TEXT_MESSAGE_END', 'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END',
+                'TOOL_CALL_RESULT', 'REASONING_START', 'REASONING_MESSAGE_START', 'REASONING_MESSAGE_CONTENT',
+                'REASONING_MESSAGE_END', 'REASONING_END', 'REASONING_ENCRYPTED_VALUE', 'STATE_SNAPSHOT', 'STATE_DELTA',
+                'ACTIVITY_SNAPSHOT', 'ACTIVITY_DELTA', 'CUSTOM'].forEach(function (type) {
+                source.addEventListener(type, function (e) {
+                    try { view.push(JSON.parse(e.data)); } catch (err) { /* one malformed event cannot stop the run */ }
+                    if (type === 'RUN_FINISHED' || type === 'RUN_ERROR') source.close();
+                });
+            });
+            window.addEventListener('pagehide', function () { source.close(); }, { once: true });
+        }).catch(function () { /* the saved session remains available */ });
     }
 
     function follow(section) {
@@ -46,6 +100,7 @@
             log.parentNode.replaceChild(host, log);
             view = window.OpenVibeAgentSession.mount(host, { title: section.getAttribute('data-title') || 'Task', status: 'queued', empty: 'Waiting for your machine to take the task…' });
             log = null;
+            agentRun(section, host, view);
         }
         var source = new EventSource(section.getAttribute('data-events'));
         source.addEventListener('output', function (e) {
@@ -58,7 +113,7 @@
                 if (!raw.trim()) return;
                 var doc;
                 try { doc = JSON.parse(raw); } catch (err) { doc = null; }
-                if (view) { if (doc) view.push(doc); return; }
+                if (view) { if (doc && section.dataset.agentUi !== '1') view.push(doc); return; }
                 if (doc) show(log, doc); else line(log, 'tool', raw);
             });
         });
@@ -67,7 +122,7 @@
                 var s = JSON.parse(e.data).state;
                 if (LABEL[s]) lastState = s;
                 if (pill && LABEL[s]) { pill.textContent = LABEL[s]; pill.className = 'run-pill run-pill-' + s; }
-                if (view) view.status(s, LABEL[s]);
+                if (view && section.dataset.agentUi !== '1') view.status(s, LABEL[s]);
             } catch (err) { /* ignore */ }
         });
         var lastState = section.getAttribute('data-state') || 'queued';
@@ -75,7 +130,7 @@
             source.close();
             // Switch from live streaming to replay without a full reload: the session lines are read back from
             // /run/tasks/:id/session.json and pushed into the same agent-session view.
-            if (view && window.fetch) {
+            if (view && window.fetch && section.dataset.agentUi !== '1') {
                 var sessionUrl = section.getAttribute('data-events').replace('/events', '/session.json') + '?after=0';
                 fetch(sessionUrl, { credentials: 'same-origin' })
                     .then(function (r) { return r.json(); })
@@ -118,6 +173,7 @@
         var view = window.OpenVibeAgentSession.mount(into, { title: section.getAttribute('data-title') || 'Task', status: 'running', follow: false });
         view.pushAll(lines);
         view.status(state, LABEL[state]);
+        agentRun(section, into, view);
     }
 
     document.querySelectorAll('[data-events]').forEach(follow);

@@ -8,6 +8,7 @@ const { createApp } = require('./app');
 const { gracefulStop, telemetry } = require('openvibe-sdk/service');
 const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk/telemetry');
 const { startSubscriptions } = require('./events-consumer');
+const { every } = require('./utils/jobs');
 
 /**
  * The process stop (openvibe-sdk/service, docs/service.md's 5 s family): the HTTP drain runs
@@ -21,6 +22,8 @@ function createLifecycle({ server, ctx, exit, signals }) {
             () => { if (ctx.subscriptions) ctx.subscriptions.stop(); },
             () => { if (ctx.publisher) return ctx.publisher.stop(); return undefined; },
             () => { if (ctx.sessionRetention) ctx.sessionRetention.stop(); },
+            () => { if (ctx.githubLearningJob) ctx.githubLearningJob(); },
+            () => { if (ctx.knowledgeDreamJob) ctx.knowledgeDreamJob(); },
             () => ctx.keys.client.stop(),
             async () => { if (ctx.telemetryRetention) await ctx.telemetryRetention.stop(); await telemetry.stop(); },
             () => ctx.store.close(),
@@ -31,11 +34,24 @@ function createLifecycle({ server, ctx, exit, signals }) {
 async function start() {
     const { app, ctx } = await createApp();
     const { config } = ctx;
+    // GitHub research is due based: the first boot catches an overdue day, then checks once an hour.
+    ctx.githubLearningJob = every('codes-github-learning', 60 * 60_000, () => ctx.learning.runOnce(), { initialDelayMs: 10_000, jitterMs: 30_000, log: console });
+    if (!config.drill) ctx.knowledgeDreamJob = every('codes-knowledge-dream', 60 * 60_000,
+        () => ctx.knowledge.dream(), { initialDelayMs: 30_000, jitterMs: 30_000, log: console });
 
-    const server = app.listen(config.port, config.host, () => {
-        console.log(`[Codes] ${config.nodeEnv} on http://${config.host}:${config.port} → ${config.baseUrl} (db ${ctx.store.db.store})`);
+    // Socket activation (2026-10-31): systemd's .socket unit holds the listener across restarts, so a deploy
+    // queues requests in the kernel instead of answering 502. Without the socket unit, the usual listen.
+    const socketActivated = process.env.LISTEN_FDS === '1' && Number(process.env.LISTEN_PID) === process.pid;
+    const server = app.listen(...(socketActivated ? [{ fd: 3 }] : [config.port, config.host]), () => {
+        console.log(`[Codes] ${config.nodeEnv} on http://${config.host}:${config.port}, public ${config.baseUrl} (db ${ctx.store.db.store})`);
         console.log(`[Codes] ${ctx.harnesses.list().length} harnesses in the catalog; the developer console's addresses redirect to openvibe.services`);
     });
+    // Announce the public revision on deploy/start. Shared sends batches of 100, one second apart.
+    if (ctx.indexnow.enabled) ctx.publicPages().then(pages => {
+        ctx.indexnow.pingSoon(pages.map(p => p.path));
+        console.log(`[Codes] IndexNow queued ${pages.length} public URLs (100 per batch)`);
+    }).catch(() => console.warn('[Codes] IndexNow public-page enumeration failed'));
+    else console.log('[Codes] IndexNow disabled: no configured key');
     server.keepAliveTimeout = 65_000;
     // Request telemetry (openvibe-sdk/service, plan T1): one aggregated sample per route template, method and status
     // class each minute, stored in this service's telemetry_samples table; rows older than 14 days go daily.
@@ -52,6 +68,8 @@ async function start() {
     // codes.task.* events: the outbox relay and the session-retention loop (both off under CODES_DRILL).
     ctx.publisher.start();
     ctx.sessionRetention.start();
+    // GitHub issues as tasks: a watched repository's newly labeled issues, every five minutes (off under CODES_DRILL).
+    if (ctx.issueTickets) ctx.issueTickets.start();
 
     createLifecycle({ server, ctx });
     return { server, ctx };

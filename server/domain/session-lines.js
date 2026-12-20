@@ -16,6 +16,7 @@
  *     retention                            { runOnce, start, stop } (CODES_SESSION_RETENTION_DAYS, default 90)
  */
 const { TERMINAL, sessionLogOf } = require('./run-tasks');
+const redact = require('./redact');
 
 const MAX_BODY_BYTES = 64 * 1024;
 const CLIP_MARKER = '… [clipped]';
@@ -93,12 +94,61 @@ function lineOf(raw) {
     return { kind, body };
 }
 
-function createSessionLines({ store, config = {}, log = console }) {
+function createSessionLines({ store, config = {}, log = console, media = null }) {
     const db = store.db;
     const retentionDays = Math.max(1, Number(config.sessions && config.sessions.retentionDays) || 90);
+    const pictures = media && typeof media.configured === 'function' && media.configured() ? media : null;
+
+    /** The bytes of a data URL, or null when it is not one. */
+    function bytesOf(url) {
+        const m = /^data:([^;,]+)?;base64,(.*)$/i.exec(String(url || ''));
+        if (!m) return null;
+        try { return Buffer.from(m[2], 'base64'); } catch { return null; }
+    }
+
+    /**
+     * The pictures on a line: the bytes go to Media as private objects of the person, and the line keeps the object
+     * id — never the bytes, and never a public URL. Without Media the pictures are left out and the line keeps its
+     * words.
+     */
+    async function storeAttachments(body, subject) {
+        if (!body || !Array.isArray(body.attachments) || !body.attachments.length) return body;
+        const list = [];
+        for (const a of body.attachments) {
+            if (!a || typeof a !== 'object') continue;
+            const url = String(a.url || '');
+            const bytes = bytesOf(url);
+            if (!bytes || !pictures) continue;                       // not our bytes: nothing to upload
+            try {
+                const put = await pictures.put({ bytes, mime: a.mime, name: a.name, kind: 'screenshot', subject });
+                list.push({ name: String(a.name || ''), mime: String(a.mime || ''), kind: String(a.kind || 'image'), role: String(a.role || 'output'), media: put.id });
+            } catch (e) {
+                log.warn(`[Codes] a picture did not reach Media: ${String(e && e.message).slice(0, 160)}`);
+            }
+        }
+        if (!list.length) { const copy = { ...body }; delete copy.attachments; return copy; }
+        return { ...body, attachments: list };
+    }
+
+    /** The lines a reader gets: every picture a short-lived signed URL, and only for the person the task belongs to. */
+    async function signLines(list, subject) {
+        if (!Array.isArray(list) || !list.length) return list;
+        if (!pictures) return list;
+        const out = [];
+        for (const l of list) {
+            if (!l || !Array.isArray(l.attachments) || !l.attachments.length) { out.push(l); continue; }
+            out.push({ ...l, attachments: await pictures.signAttachments(l.attachments, subject) });
+        }
+        return out;
+    }
+    /** One line with its pictures signed. */
+    async function signLine(line, subject) {
+        const [out] = await signLines([line], subject);
+        return out;
+    }
 
     /** Insert lines in order; an existing (task_id, seq) wins, so a replay never duplicates. → rows inserted. */
-    async function append(taskId, lines) {
+    async function append(taskId, lines, attemptN = null, subject = null) {
         if (!taskId || !Array.isArray(lines) || !lines.length) return 0;
         const clean = [];
         for (const line of lines) {
@@ -106,7 +156,11 @@ function createSessionLines({ store, config = {}, log = console }) {
             if (!Number.isSafeInteger(seq) || seq < 1) continue;
             const at = atIso(line.at) || store.iso();
             const kind = String(line.kind || 'text').slice(0, 64) || 'text';
-            clean.push({ seq, at, kind, body: clipBody(line.body) });
+            // The transcript normaliser: a run token (Codes C3) that an agent printed is redacted here, before the
+            // line is kept, so it never reaches the transcript, the page or the log.
+            const safe = require('../agent-ui/codes').clean(await storeAttachments(line.body, subject));
+            const { full_output, ...body } = safe && typeof safe === 'object' ? safe : { t: 'text', text: safe };
+            clean.push({ seq, at, kind, body: clipBody(body), full_output: full_output == null ? null : String(full_output) });
         }
         let inserted = 0;
         for (let i = 0; i < clean.length; i += 200) {
@@ -114,12 +168,12 @@ function createSessionLines({ store, config = {}, log = console }) {
             const values = [];
             const params = [];
             chunk.forEach((line, j) => {
-                const b = j * 5;
-                values.push(`($${b + 1}, $${b + 2}, $${b + 3}::timestamptz, $${b + 4}, $${b + 5}::jsonb)`);
-                params.push(taskId, line.seq, line.at, line.kind, JSON.stringify(line.body));
+                const b = j * 7;
+                values.push(`($${b + 1}, $${b + 2}, $${b + 3}::timestamptz, $${b + 4}, $${b + 5}::jsonb, $${b + 6}, $${b + 7})`);
+                params.push(taskId, line.seq, line.at, line.kind, JSON.stringify(line.body), attemptN, line.full_output);
             });
             inserted += await db.exec(
-                `INSERT INTO codes_session_lines (task_id, seq, at, kind, body) VALUES ${values.join(', ')}
+                `INSERT INTO codes_session_lines (task_id, seq, at, kind, body, attempt_n, full_output) VALUES ${values.join(', ')}
                  ON CONFLICT (task_id, seq) DO NOTHING`, params);
         }
         return inserted;
@@ -127,7 +181,7 @@ function createSessionLines({ store, config = {}, log = console }) {
 
     /** All rows of a task in stream order. */
     async function allRows(taskId) {
-        return await db.many('SELECT seq, at, kind, body FROM codes_session_lines WHERE task_id = $1 ORDER BY seq ASC', [taskId]);
+        return await db.many('SELECT seq, at, kind, body, attempt_n FROM codes_session_lines WHERE task_id = $1 ORDER BY seq ASC', [taskId]);
     }
 
     /**
@@ -135,7 +189,7 @@ function createSessionLines({ store, config = {}, log = console }) {
      * into the job's JSON lines; state and end frames become their own lines. The stream's seq is the base, so the
      * same event replayed after a reconnect maps to the same rows.
      */
-    function recorder(taskId) {
+    function recorder(taskId, { attemptN = null, subject = null } = {}) {
         let frameBuffer = '';
         let outputBuffer = '';
         let fallbackSeq = 0;
@@ -196,7 +250,7 @@ function createSessionLines({ store, config = {}, log = console }) {
                 frameBuffer = `${frameBuffer}${String(text == null ? '' : text)}`.replace(/\r\n/g, '\n');
                 const out = [];
                 drainFrames(out);
-                if (out.length) await append(taskId, out);
+                if (out.length) await append(taskId, out, attemptN, subject);
             },
             async flush() {
                 const out = [];
@@ -208,7 +262,7 @@ function createSessionLines({ store, config = {}, log = console }) {
                     out.push({ seq: (lastBase || 0) + PARTIAL_LINE_INDEX, at: store.iso(), kind: line.kind, body: line.body });
                     outputBuffer = '';
                 }
-                if (out.length) await append(taskId, out);
+                if (out.length) await append(taskId, out, attemptN, subject);
             },
             ended: () => ended,
         };
@@ -219,7 +273,7 @@ function createSessionLines({ store, config = {}, log = console }) {
      * JSON, so a reconnect or a second result never adds a line twice; the new seqs sit after the streamed output and
      * before the terminal state/end line.
      */
-    async function backfill(row, result) {
+    async function backfill(row, result, attemptN = null) {
         if (!row || !row.id) return 0;
         const rows = await allRows(row.id);
         const harness = rows.filter((r) => r && r.body && typeof r.body === 'object' && !Array.isArray(r.body)
@@ -229,7 +283,8 @@ function createSessionLines({ store, config = {}, log = console }) {
         let cursor = 0;
         const missing = [];
         for (const body of log) {
-            const text = JSON.stringify(body);
+            const { full_output: _full, ...display } = body;
+            const text = JSON.stringify(display);
             let found = -1;
             for (let i = cursor; i < existing.length; i++) { if (existing[i] === text) { found = i; break; } }
             if (found >= 0) cursor = found + 1;
@@ -242,7 +297,7 @@ function createSessionLines({ store, config = {}, log = console }) {
         const at = atIso(row.finished_at) || (row.updated_at ? iso(row.updated_at) : store.iso());
         return await append(row.id, missing.map((body, i) => ({
             seq: start + i, at, kind: typeof body.t === 'string' ? body.t : 'text', body,
-        })));
+        })), attemptN, row.subject);
     }
 
     async function complete(taskId) {
@@ -252,8 +307,8 @@ function createSessionLines({ store, config = {}, log = console }) {
         );
     }
 
-    async function backfillAndComplete(row, result) {
-        const inserted = await backfill(row, result);
+    async function backfillAndComplete(row, result, attemptN = null) {
+        const inserted = await backfill(row, result, attemptN);
         await complete(row.id);
         return inserted;
     }
@@ -263,8 +318,8 @@ function createSessionLines({ store, config = {}, log = console }) {
         if (!row || !row.id) return [];
         const rows = await allRows(row.id);
         const session = rows.filter((r) => r.kind !== 'state' && r.kind !== 'end').map((r) => r.body);
-        if (session.length) return session;
-        return sessionLogOf(row) || [];
+        if (session.length) return await signLines(session, row.subject);
+        return await signLines(sessionLogOf(row) || [], row.subject);
     }
 
     /** One replay page (at most 500 lines after `after`), from the table or the old result.log. */
@@ -276,14 +331,16 @@ function createSessionLines({ store, config = {}, log = console }) {
         let source;
         if (rows.length) {
             source = 'session';
-            lines = rows.filter((r) => Number(r.seq) > from).map((r) => ({ seq: Number(r.seq), at: r.at, kind: r.kind, body: r.body }));
+            lines = rows.filter((r) => Number(r.seq) > from).map((r) => ({ seq: Number(r.seq), at: r.at, kind: r.kind, body: r.body, attempt_n: r.attempt_n == null ? null : Number(r.attempt_n) }));
         } else {
             source = 'result.log';
             const at = row.created_at ? iso(row.created_at) : store.iso();
-            lines = (sessionLogOf(row) || []).map((body, i) => ({ seq: i + 1, at, kind: typeof body.t === 'string' ? body.t : 'text', body }))
+            lines = (sessionLogOf(row) || []).map((body, i) => ({ seq: i + 1, at, kind: typeof body.t === 'string' ? body.t : 'text', body, attempt_n: 1 }))
                 .filter((line) => line.seq > from);
         }
         const page = lines.slice(0, max);
+        const signed = await signLines(page.map((l) => l.body), row.subject);
+        page.forEach((l, i) => { l.body = signed[i]; });
         return {
             task_id: row.id,
             source,

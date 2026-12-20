@@ -19,6 +19,7 @@
 const fs = require('fs');
 const path = require('path');
 const { fitEffort, stepUp, EFFORTS } = require('./effort');
+const runtime = require('./runtime');
 
 const LADDER = {
     // Chores: renames, docs, formatting, counting, simple checks — free and plan Flash models first.
@@ -37,6 +38,77 @@ const LADDER = {
 
 /** The tiers a brief can fall into. */
 const TIERS = ['basic', 'research', 'standard', 'hard', 'design'];
+
+/**
+ * How full a plan's window may be and still take a new job: 95%, not 100%. A task started with 4% of a week left would
+ * run out of it mid-way, and the portal's own "low" state treats a near-full window as spent (today Command Code is at
+ * 96% of its week and must not be chosen).
+ */
+const FULL_PCT = 95;
+
+/**
+ * A limit window is full when it has no room left, or when its reset is still ahead and it is at FULL_PCT or more.
+ * `used`/`limit` and `pct` are the two shapes providers report; `resets_at` may be an ISO string or epoch ms.
+ *
+ * @param {object} w a window: { name, used, limit, pct, resets_at }
+ * @param {number} [now] the clock
+ * @returns {boolean} may a new job be started in this window?
+ */
+function windowFull(w, now = Date.now()) {
+    if (!w || typeof w !== 'object') return false;
+    const resets = w.resets_at == null || w.resets_at === '' ? null : Date.parse(String(w.resets_at));
+    if (Number.isFinite(resets) && resets > 0 && resets <= now) return false;   // it has freed since it was read
+    let pct = Number(w.pct);
+    if (!Number.isFinite(pct)) {
+        const used = Number(w.used); const limit = Number(w.limit);
+        pct = Number.isFinite(used) && Number.isFinite(limit) && limit > 0 ? (used / limit) * 100 : NaN;
+    }
+    return Number.isFinite(pct) && pct >= FULL_PCT;
+}
+
+/**
+ * The lowest balance a pay-per-token agent may take a job on: $1. DeepSeek reads its balance the way the portal reads
+ * it (engine/balance.js), and a balance under a dollar would not pay for the job: the agent would stop mid-way and the
+ * task would need a person.
+ */
+const MIN_BALANCE_USD = 1;
+
+/**
+ * Whether a runner's balance is too low to take a job. A balance nobody read is unknown, not empty: the agent stays
+ * in the ladder (the ladder worked for years without one).
+ *
+ * @param {object} [fleet] the fleet per runner: { [runner]: { signed_in, windows, balance_usd } }
+ * @param {string} runner the runner's id
+ * @param {number} [min] the lowest balance that may take a job
+ * @returns {boolean} is the balance spent?
+ */
+function balanceLow(fleet, runner, min = MIN_BALANCE_USD) {
+    const f = fleet && fleet[runner];
+    if (!f) return false;
+    if (f.balance_usd == null || f.balance_usd === '') return false;   // unknown, not empty
+    const usd = Number(f.balance_usd);
+    if (!Number.isFinite(usd)) return false;
+    return usd < min;
+}
+
+/**
+ * Whether a runner has room, from the fleet the person's machines reported. An agent the fleet does not name is
+ * unknown, not full: the ladder keeps working before any machine has reported (and for the API-key agents, which have no
+ * plan window at all).
+ *
+ * @param {object} [fleet] the fleet per runner: { [runner]: { signed_in, windows, balance_usd } }
+ * @param {string} runner the runner's id
+ * @param {number} [now] the clock
+ * @returns {boolean} may this runner take a job now
+ */
+function roomFor(fleet, runner, now = Date.now()) {
+    const f = fleet && fleet[runner];
+    if (!f) return true;
+    if (f.signed_in === false) return false;
+    if (balanceLow(fleet, runner)) return false;
+    const windows = Array.isArray(f.windows) ? f.windows : [];
+    return !windows.some((w) => windowFull(w, now));
+}
 
 // The brief a launch prompt points at: "read /…/agents/jobs/x.brief.md and follow it" is a pointer, not a task, so
 // the job is judged by the brief it names (2026-10-29: a pin job was routed as "a short question" to a free model
@@ -138,6 +210,25 @@ function track(runs) {
 }
 
 /**
+ * Whether the person may run this runner (Codes C3): a runner whose connection is missing is never picked, so a
+ * task never goes to an agent the person cannot pay for or sign in to.
+ *
+ * `connections` is { [runner]: { provider, connected } } — what the person has: an API key for the provider, or a
+ * plan on one of their machines (the same thing the router skips while it is at its limit). A runner that is not in
+ * the map needs no connection, and a map that is absent at all leaves the ladder as it was (the portal's router).
+ *
+ * @param {string} runner the runner's id
+ * @param {object} [connections] the person's connections, per runner
+ * @returns {boolean} may this runner take the job
+ */
+function connected(runner, connections) {
+    if (!connections) return true;
+    const c = connections[runner];
+    if (!c) return true;
+    return c.connected !== false;
+}
+
+/**
  * The runner, model and reasoning for a job, or null when nothing on the ladder can take it now.
  *
  * @param {string} prompt the brief or the launch prompt
@@ -150,22 +241,28 @@ function track(runs) {
  * @param {string} [ctx.JOBS] the jobs folder
  * @param {string} [ctx.name] the job's own name
  * @param {object} [ctx.ladder] the ladder to use (the portal's by default)
+ * @param {object} [ctx.connections] the person's connections, per runner (Codes C3)
+ * @param {object} [ctx.fleet] the fleet per runner: { [runner]: { signed_in, windows } } (Codes C9c)
+ * @param {string[]|object} [ctx.needs] runtime capabilities the task needs (engine/runtime.js), as names
+ *   (`['harness:steering-resume']`) or fields (`{ steering: 'resume' }`); a runner whose harness does not
+ *   declare one is skipped, never chosen and then found wanting
  * @returns {{runner: string, model: string|null, effort: string|null, tier: string, brief: string|null, why: string}|null}
  */
-function pick(prompt, { cfg, health, counts, models, runs, JOBS, name, ladder } = {}) {
+function pick(prompt, { cfg, health, counts, models, runs, JOBS, name, ladder, connections, fleet, needs } = {}) {
     const c = classify(prompt, { JOBS, name });
     const rec = track(runs);
     const reliable = (r) => { const t = rec[r]; return !t || t.done + t.failed < 4 || t.done / (t.done + t.failed) >= 0.4; };
-    const usable = (r) => cfg.subagents[r] && cfg.subagents[r].enabled && (counts[r] || 0) < cfg.subagents[r].max && health[r] && health[r].state === 'ok' && reliable(r);
+    const capable = (r) => runtime.fits(r, needs);
+    const usable = (r) => cfg.subagents[r] && cfg.subagents[r].enabled && (counts[r] || 0) < cfg.subagents[r].max && health[r] && health[r].state === 'ok' && reliable(r) && capable(r) && connected(r, connections) && roomFor(fleet, r);
     for (const [runner, model, wanted] of (ladder || LADDER)[c.tier]) {
         if (!usable(runner)) continue;
         // A model the runner no longer lists is skipped for that runner's default (lists refresh from each provider).
         const m = model && models[runner] && !models[runner].includes(model) ? null : model;
         const effort = fitEffort(runner, wanted);
         const judged = c.brief ? `${c.why} (the brief it names)` : c.why;
-        return { runner, model: m, effort, tier: c.tier, brief: c.brief || null, why: `${judged} → ${runner}${m ? ' · ' + m : ''}${effort ? ' · ' + effort : ''}` };
+        return { runner, model: m, effort, tier: c.tier, brief: c.brief || null, why: `${judged}; ${runner}${m ? ' · ' + m : ''}${effort ? ' · ' + effort : ''}` };
     }
     return null;
 }
 
-module.exports = { LADDER, TIERS, classify, classifyText, pick, track, briefFor, forcedTier, fitEffort, stepUp, EFFORTS };
+module.exports = { LADDER, TIERS, FULL_PCT, MIN_BALANCE_USD, classify, classifyText, pick, track, briefFor, forcedTier, fitEffort, stepUp, EFFORTS, connected, windowFull, balanceLow, roomFor };

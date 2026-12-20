@@ -4,10 +4,13 @@
  * Coding tasks on a person's own machine (run_tasks, plan T16): what the /run pages (server/http/run.js) and the
  * service API (server/http/tasks-api.js, codes.task.*) share.
  *
- *   createRunTasks({ store, run, config, log, sessions, outbox })
+ *   createRunTasks({ store, run, config, log, sessions, outbox, runTokens, connections, attempts })
  *     start({ subject, project, args, via, key }) → the row: queued (Run took the job) or failed (Run's reason)
  *     refresh(row, { force })                     → the row, read from Run only as a fallback after 10 quiet minutes
  *     applyEvent(row, event)                      → a run.job.* delivery: state, timings, result, event, in one tx
+ *     afterEnd(taskId)                            → the engine's decision after an attempt ended
+ *     continueTask(row, { note, agent })          → the next attempt now (a switch when an agent is named)
+ *     stopTask(row)                               → stop the running attempt; nothing carries it on
  *     latestProject(subject)                      → the project of the person's latest task, or null
  *     present(row)                                → codes.task@1
  *   TERMINAL, STATE_LABEL, STALE_MS
@@ -15,8 +18,21 @@
  * Every state change writes its codes.task.* outbox row in the same transaction; a terminal state also back-fills
  * the session's missing lines and marks it complete. A task's result comes from the person's machine: present() passes
  * on only the contract's fields, each checked and cut to its limit.
+ *
+ * Stage C2: every Run job is one attempt on the task's timeline (server/domain/attempts.js). When an attempt ends,
+ * the engine decides what happens next — done, a continue in the same session, a switch to another agent, a wrap-up or
+ * an unfinished task — and this module carries the decision out. One ending starts at most one follow-up: the
+ * follow-up's follow_up_of is unique, so two racing ticks never carry one job on twice.
+ *
+ * Every attempt that calls models through OpenVibe.AI runs on a run token of its own, carrying what is left of the
+ * task's budget: the task's budget minus what the earlier attempts spent, as OpenVibe.AI counted it. When nothing
+ * is left of it, the follow-up does not start and the task ends at its budget. An attempt on the person's own plan
+ * (their CLI subscription on their machine) needs no token at all; the attempt's run_mode says which it was.
  */
 const { RunError } = require('./run-client');
+const { chain, budget } = require('../../engine');
+const { parseArgs } = require('../../harness/job');
+const childReport = require('./child-report');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
 const STATE_LABEL = {
@@ -41,6 +57,18 @@ const asObject = (v) => {
     if (typeof v === 'string') { try { const p = JSON.parse(v); return p && typeof p === 'object' && !Array.isArray(p) ? p : null; } catch { return null; } }
     return null;
 };
+const asArray = (v) => {
+    if (Array.isArray(v)) return v;
+    if (typeof v === 'string') { try { const p = JSON.parse(v); return Array.isArray(p) ? p : null; } catch { return null; } }
+    return null;
+};
+const presentRoleRuns = (value) => (asArray(value) || []).slice(0, 30).map((run) => drop({
+    role: run.role, model: str(run.model, 200), effort: run.effort, outcome: run.outcome,
+    tokens: Number.isFinite(Number(run.tokens)) ? Math.max(0, Math.round(Number(run.tokens))) : 0,
+    cost_usd: Number.isFinite(Number(run.cost_usd)) ? Math.max(0, Number(run.cost_usd)) : 0,
+    duration_ms: Number.isFinite(Number(run.duration_ms)) ? Math.max(0, Math.round(Number(run.duration_ms))) : 0,
+    reason: str(run.reason, 1000),
+}));
 
 /** The job's result document (harness/job.js) as codes.task@1's `result`, or undefined. */
 function presentResult(d) {
@@ -85,12 +113,380 @@ function errorOf(job) {
     return `${job.error.code || 'run.error'}${job.error.detail ? `: ${job.error.detail}` : ''}`.slice(0, 1000);
 }
 
-function createRunTasks({ store, run, config, log = console, sessions = null, outbox = null }) {
+/** The machine a job ran on: the worker's device id, or the hosted sandbox. */
+function machineOf(job) {
+    if (!job || typeof job !== 'object') return null;
+    const node = job.placement && typeof job.placement === 'object' ? job.placement.node : null;
+    if (typeof node === 'string' && node) return node.slice(0, 128);
+    return typeof job.machine === 'string' && job.machine ? job.machine.slice(0, 128) : null;
+}
+
+/** The attempt's own state for a Run job's state. */
+const ATTEMPT_STATE = { queued: 'queued', placed: 'queued', running: 'running', succeeded: 'done', failed: 'failed', cancelled: 'stopped', expired: 'failed' };
+
+/** The reason an attempt ended: the engine's own words (engine/chain.js reason), plus the two it reads from the text. */
+function reasonOf(state, text) {
+    if (state === 'cancelled') return 'stopped';
+    if (state === 'expired') return 'capacity';
+    const s = String(text || '');
+    if (/went quiet|hung|stale/i.test(s)) return 'hung';
+    if (/prompt is too long|context length|maximum context|context window|too many tokens|input too long/i.test(s)) return 'context';
+    const why = chain.reason(s);
+    return why === 'unknown' ? 'error' : why;
+}
+
+/** What an attempt spent: its cost, its tokens, its steps and the session a resume needs (from the job's result log). */
+function usageOf(result) {
+    const d = asObject(result) || {};
+    const log = Array.isArray(d.log) ? d.log : [];
+    let tokens = null; let steps = 0; let init = null; let done = null; let clipped = false;
+    for (const line of log) {
+        if (!line || typeof line !== 'object') continue;
+        if (line.t === 'agent' || line.t === 'handoff') {
+            // Old jobs may have only the log; a handoff invalidates the earlier
+            // harness's init, calls and usage as evidence for the final result.
+            tokens = null; steps = 0; init = line.t === 'agent' ? line : null; done = null;
+        } else if (line.t === 'usage') tokens = (tokens || 0) + (Number(line.input_tokens) || 0) + (Number(line.output_tokens) || 0);
+        else if (line.t === 'tool') steps++;
+        else if (line.t === 'done') done = line;
+        else if (line.t === 'note' && line.text === 'The rest of this session was too long to keep.') clipped = true;
+    }
+    if (clipped && !done) { init = null; tokens = null; steps = 0; }
+    const modelOf = (v) => v && (str(v.resolved_model, 300) || str(v.reported_model, 300) || str(v.model, 300));
+    const n = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim())) ? count(Number(v)) : null;
+    return {
+        cost_usd: typeof d.cost_usd === 'number' && Number.isFinite(d.cost_usd) ? d.cost_usd : null,
+        tokens: n(d.tokens) ?? tokens,
+        steps: (n(d.steps) ?? steps) || null,
+        turns: (n(d.turns) ?? n(done && done.turns)) || null,
+        session: str(d.session, 200) || str(done && done.session, 200) || str(init && init.session, 200) || null,
+        // Prefer structured terminal evidence, then the terminal line, then that harness's init.
+        model: modelOf(d) || modelOf(done) || modelOf(init) || null,
+    };
+}
+
+function createRunTasks({ store, run, config, log = console, userSettings = null, sessions = null, outbox = null, runTokens = null, connections = null, attempts = null, proof = null, benchAttemptEnded = null, conductor = null, fleet = null, notices = null, placementContext = null, harnesses = null, knowledge = null, report = null, sharing = null, attachments: filesStore = null, modelPlans = null, goalVerifier = null, raceSideEnded = null }) {
     const db = store.db;
     const who = (row) => ({ subject: row.subject, project: row.project_id });
     // Lazily, so a caller that only reads tasks does not need the session/outbox modules (and there is no cycle).
-    const sessionLines = sessions || require('./session-lines').createSessionLines({ store, config, log });
-    const taskOutbox = outbox || require('../events/outbox').createOutbox({ store, log });
+    const sessionLines = sessions || require('./session-lines').createSessionLines({ store, config, log, media: require('../media').createMedia({ config, log }) });
+    const taskOutbox = outbox || require('../events/outbox').createOutbox({ store, log, baseUrl: config && config.baseUrl });
+    // The proof of a finished task (stage C8): the tests, the pages, the diff and the second model's opinion.
+    const taskProof = proof || require('./proof').createProof({ store, config, log });
+    // The session report of a finished task (Agent Streams S3): Codes writes it to OpenVibe.Report when the task ends.
+    const reportClient = report || require('../report').createReportClient({ config, log });
+    const attemptStore = attempts || require('./attempts').createAttempts({ store, config, log });
+    // AL1's independent verifier: created lazily, only when goals are on and an ending actually needs it.
+    let goalVerifierClient = goalVerifier;
+    const verifierClient = () => {
+        if (!goalVerifierClient && config.goals && config.goals.enabled) {
+            try { goalVerifierClient = require('./goal-verifier').createGoalVerifier({ config, log }); } catch (e) { log.warn(`[Codes] goal verifier unavailable: ${e.message}`); }
+        }
+        return goalVerifierClient;
+    };
+    // One verification per ending, even when two events deliver the same ending.
+    const verifying = new Set();
+    /**
+     * The conductor's turns (server/domain/conductor.js). Wired by the app after both exist, because the conductor
+     * starts Run jobs and this module is what applies their events: a constructor argument would be a cycle.
+     */
+    let conductorTurns = conductor;
+    const setConductor = (turns) => { conductorTurns = turns; };
+    // A ticket follows its pull request (AL5): wired by the app after both exist, because a follow-up is a task
+    // started here. A terminal task whose result pushed a PR binds it, in the same transaction.
+    let prBindings = null;
+    const attachBindings = (b) => { prBindings = b || null; };
+    /** An attempt's state when it ended: a limit reached is a budget-stop, never a plain failure. */
+    const ENDED = new Set(['done', 'failed', 'stopped', 'budget-stopped', 'interrupted']);
+
+    /**
+     * The person's own machine for the placement's noCloud rule: the harnesses the fleet reports installed, and one
+     * name to show. No fleet (Bot unconfigured or quiet) means no own machine, so noCloud refuses every cloud option.
+     */
+    function ownMachineOf(fleetRows) {
+        if (!fleetRows || typeof fleetRows !== 'object') return null;
+        const agents = new Set();
+        let name = null;
+        for (const [runner, row] of Object.entries(fleetRows)) {
+            if (!row || row.installed === false) continue;
+            const harness = attemptStore.HARNESS_OF[runner] || runner;
+            if (!harness) continue;
+            agents.add(harness);
+            if (!name) name = row.name || row.machine || null;
+        }
+        return agents.size ? { name, agents: [...agents] } : null;
+    }
+
+    /** Record one placement outcome at the task's end, exactly once. A stopped task is the person's own act: not counted. */
+    async function recordPlacementOutcome(row) {
+        if (!row || !row.placement_option_key || !row.placement_step_kind || !placementContext) return row;
+        const claimed = await db.maybe(
+            'UPDATE run_tasks SET placement_recorded = true WHERE id = $1 AND placement_recorded = false RETURNING *',
+            [row.id],
+        );
+        if (!claimed) return row;
+        if (row.state === 'cancelled' || row.outcome === 'stopped') return row;
+        try {
+            await placementContext.record({
+                person: row.subject, key: row.placement_option_key, kind: row.placement_step_kind,
+                ok: row.outcome === 'done', at: store.now(),
+            });
+        } catch (e) {
+            // A failure to learn must not turn a finished task into an error; the next task's placement uses the default.
+            log.warn(`[Codes] placement outcome for task ${row.id} was not recorded: ${String((e && e.message) || e).slice(0, 200)}`);
+        }
+        return row;
+    }
+
+    // ── The person's connections (Codes C3) ──
+    // What they may run: the providers they keep a key for and the plans on their machines. It is read from
+    // OpenVibe.AI (the keys) and from the machines' reports (the plans, empty until the machines report them).
+    // The answer is cached for a minute, so a task that ends does not ask again for every attempt.
+    const connectionCache = new Map();
+    const CONNECTION_TTL_MS = 60_000;
+    // The fleet the person's machines reported (Codes C9c), cached for a minute like the connections: one task's
+    // routing and its follow-ups read the same reading, and a page view does not ask Bot for every task.
+    const fleetCache = new Map();
+    const FLEET_TTL_MS = Number.isFinite(Number(config.fleet && config.fleet.ttlMs)) ? Math.max(0, Number(config.fleet.ttlMs)) : 60_000;
+    let providerMap = null;
+    let harnessInfoCache = null;
+    async function fleetFor(subject) {
+        if (!fleet || !subject) return null;
+        const hit = fleetCache.get(subject);
+        if (hit && hit.until > store.now()) return hit.value;
+        let value = null;
+        try { value = await fleet.forRouter(subject, (agent) => attemptStore.RUNNER_OF[agent] || null); } catch (e) {
+            log.warn(`[Codes] the fleet of ${subject} could not be read: ${String((e && e.message) || e).slice(0, 200)}`);
+        }
+        fleetCache.set(subject, { value, until: store.now() + FLEET_TTL_MS });
+        return value;
+    }
+    async function personConnections(subject) {
+        if (!connections || !subject) return null;
+        const hit = connectionCache.get(subject);
+        if (hit && hit.until > store.now()) return hit.value;
+        let value = null;
+        try {
+            const out = await connections.list(subject);
+            value = { providers: (out.keys || []).map((k) => k.provider), plans: out.plans || [] };
+        } catch (e) {
+            log.warn(`[Codes] the connections of ${subject} could not be read: ${String(e && e.message).slice(0, 200)}`);
+            value = null;
+        }
+        connectionCache.set(subject, { value, until: store.now() + CONNECTION_TTL_MS });
+        return value;
+    }
+
+    /**
+     * The environment an attempt's harness gets (Codes C3): a run token that names the person, says where to send
+     * its requests and carries the budget that is left for this attempt. A failure to mint one is not fatal: the
+     * job runs as it did before, without the token.
+     *
+     * An attempt on the person's own plan (the CLI's own login on their machine) needs no token at all: the CLI
+     * signs in itself, and nothing of it is metered by the task's budget. The attempt says which of the two it was.
+     *
+     * → { env, mode } with mode 'ai' (through OpenVibe.AI), 'plan' (the person's own subscription) or 'none'
+     */
+    /**
+     * A job's input with its environment: the run token's (attemptEnv), and for a repository on OpenVibe Git the
+     * person's Git token line (server/domain/forge.js jobEnv), so their machine clones a private repository and
+     * pushes the branch; when Codes shares the host's disk it also names the bare repositories for a local clone.
+     * The job keeps both out of the agent's environment (harness/job.js).
+     */
+    let forge = null;
+    async function withEnv(subject, args, env) {
+        const git = forge && args && args.repo ? await forge.jobEnv(subject, args.repo).catch(() => null) : null;
+        const all = { ...(env || {}), ...(git || {}) };
+        // The person's settings for the job's agent (2026-11-18, server/domain/harness-prefs.js): code mode (the agent's
+        // own choice, else their switch), the model and reasoning when the task named none, and standing instructions.
+        let out = args;
+        if (userSettings && subject) {
+            try {
+                const settings = await userSettings.get(subject);
+                const offer = args && args.agent && harnesses && harnesses.get ? harnesses.get(args.agent) : null;
+                out = require('./harness-prefs').applyPrefs(args, settings, { name: offer && offer.name });
+            } catch { out = args; }
+        }
+        return Object.keys(all).length ? { ...out, env: all } : out;
+    }
+
+    async function attemptEnv({ subject, taskId, attemptId = null, agent = null, budget = null, pin = null }) {
+        if (!runTokens) return { env: null, mode: 'none' };
+        try {
+            const provider = providerFor(agent);
+            const own = provider ? await hasOwnKey(subject, provider) : false;
+            // The person's own key wins: it is the credential they chose, and the run is metered all the same.
+            if (!own && (await planFor(subject, agent) || await signedInThere(subject, agent, pin))) return { env: null, mode: 'plan' };
+            const minted = await runTokens.mint({ subject, task: taskId, attempt: attemptId, harness: agent, provider, ownKey: own, budget: budget || budgetFor(null) });
+            return { env: minted.env, mode: 'ai' };
+        } catch (e) {
+            log.warn(`[Codes] no run token for task ${taskId}: ${String(e && e.message).slice(0, 200)}`);
+            return { env: null, mode: 'none' };
+        }
+    }
+
+    /**
+     * Signed in on the person's own machine the task is pinned to (12-10, plan 8.9): the fleet (what that machine
+     * reports) says the CLI is signed in there, so it runs on its own login, like a declared plan. Without this a task
+     * on ov-node-01 was pointed at OpenVibe's hosted gateway (connections' plans are never filled) and Claude Code
+     * answered 422. Only the pinned machine counts: a task placed elsewhere has no such login.
+     */
+    async function signedInThere(subject, agent, pin) {
+        if (!fleet || !pin || !agent || !subject) return false;
+        try {
+            const out = await fleet.latest(subject);
+            const m = ((out && out.machines) || []).find((x) => x.id === pin || x.node_id === pin);
+            return !!(m && (m.agents || []).some((a) => a.agent === agent && a.signed_in));
+        } catch { return false; }
+    }
+
+    /**
+     * The person's own plan for a harness: the CLI's own login on their machine (their Claude plan, their ChatGPT
+     * plan, …). It is not OpenVibe.AI, so an attempt on it spends nothing the task's budget can run out of. Only a
+     * CLI can sign in itself: an API harness always needs a token.
+     */
+    async function planFor(subject, agent) {
+        const info = harnessInfo(agent);
+        if (!info.provider || info.kind !== 'cli') return null;
+        const conns = await personConnections(subject);
+        if (!conns || !conns.plans || !conns.plans.length) return null;
+        return conns.plans.find((p) => {
+            if (!p || typeof p !== 'object') return false;
+            const names = [p.provider, p.harness, p.id].filter(Boolean).map((v) => String(v).toLowerCase());
+            return names.includes(info.provider.toLowerCase()) || names.includes(String(agent).toLowerCase());
+        }) || null;
+    }
+
+    /**
+     * The budget of one attempt: the task's limits (a benchmark's per-task limits) first, then the person's default
+     * in Codes' settings, and nothing at all when neither says (an uncapped run is an uncapped run).
+     */
+    function budgetFor(limits) {
+        const pick = (from, fallback) => {
+            const n = Number(from);
+            if (Number.isFinite(n) && n > 0) return n;
+            const f = Number(fallback);
+            return Number.isFinite(f) && f > 0 ? f : null;
+        };
+        const l = limits && typeof limits === 'object' ? limits : {};
+        return {
+            usd: pick(l.usd, config.budget && config.budget.usd),
+            tokens: pick(l.tokens, config.budget && config.budget.tokens),
+        };
+    }
+
+    /**
+     * The attempt's run token and what it spent, per OpenVibe.AI: the budget the token carried and the counter of
+     * what the run really spent (the numbers AI holds, not what the harness reported).
+     */
+    async function tokenSpend(attemptId) {
+        if (!runTokens || !store || !store.db || !attemptId) return null;
+        const row = await store.db.maybe('SELECT jti FROM codes_run_tokens WHERE attempt_id = $1 ORDER BY created_at DESC LIMIT 1', [attemptId]);
+        if (!row || !row.jti) return null;
+        return await runTokens.spend(row.jti);
+    }
+
+    /**
+     * What the task's attempts spent through OpenVibe.AI: the sum of what AI counted for each of their run tokens
+     * (GET /api/v1/run-budgets/:jti). An attempt on the person's own plan has no token and spends nothing here.
+     */
+    async function taskSpend(taskId) {
+        const out = { usd: 0, tokens: 0, known: true };
+        if (!runTokens || !taskId) return out;
+        const tokens = await runTokens.forTask(taskId);
+        for (const t of tokens) {
+            const s = await runTokens.spend(t.jti);
+            if (s) {
+                out.usd += Number(s.spent_usd) || 0;
+                out.tokens += Number(s.spent_tokens) || 0;
+                continue;
+            }
+            // AI cannot say (its row goes with the token): what the harness reported is the next best thing.
+            out.known = false;
+            const a = t.attempt_id ? await attemptStore.get(t.attempt_id) : null;
+            out.usd += Number(a && a.cost_usd) || 0;
+            out.tokens += Number(a && a.tokens) || 0;
+        }
+        return out;
+    }
+
+    /**
+     * The budget of the task and what is left of it: the task's budget (the first attempt's) minus what the earlier
+     * attempts spent, as OpenVibe.AI counted it. A task with no budget at all has nothing to run out of.
+     */
+    async function remainingBudget(taskId) {
+        const attempts = await attemptStore.list(taskId);
+        const first = attempts[0] || null;
+        const cap = {
+            usd: first && first.budget_usd != null ? Number(first.budget_usd) : null,
+            tokens: first && first.budget_tokens != null ? Number(first.budget_tokens) : null,
+        };
+        if (cap.usd == null && cap.tokens == null) {
+            const fallback = budgetFor(null);   // a task written before the budgets: the person's default
+            cap.usd = fallback.usd;
+            cap.tokens = fallback.tokens;
+        }
+        if (cap.usd == null && cap.tokens == null) {
+            return { cap, spent: { usd: 0, tokens: 0 }, left: { usd: null, tokens: null }, capped: false, exhausted: false };
+        }
+        const spent = await taskSpend(taskId);
+        const left = {
+            usd: cap.usd == null ? null : Math.max(0, Math.round((cap.usd - spent.usd) * 10000) / 10000),
+            tokens: cap.tokens == null ? null : Math.max(0, cap.tokens - spent.tokens),
+        };
+        const exhausted = (cap.usd != null && left.usd <= 0) || (cap.tokens != null && left.tokens <= 0);
+        return { cap, spent, left, capped: true, exhausted };
+    }
+
+    /** What a task that ran out of budget says, in plain words. */
+    function budgetLeftNote(left) {
+        const parts = [];
+        if (left.cap.usd != null) parts.push(`$${(left.spent.usd || 0).toFixed(4)} of $${left.cap.usd.toFixed(2)}`);
+        if (left.cap.tokens != null) parts.push(`${left.spent.tokens || 0} of ${left.cap.tokens} tokens`);
+        return parts.length ? `stopped at its budget: ${parts.join(', ')} spent` : 'stopped at its budget';
+    }
+
+    /** Whether the run was refused for its budget (OpenVibe.AI said 402 ai.run_budget_reached). */
+    function budgetRefused(result, error) {
+        return /ai\.run_budget_reached/.test(budgetText(result, error));
+    }
+
+    /** Which budget ran out, as the refusal says it: the tokens or the dollars. */
+    function budgetKind(result, error) {
+        const text = budgetText(result, error);
+        return /tokens? budget|tokens? of/i.test(text) ? 'tokens' : 'usd';
+    }
+
+    /** Everything the run said: the error and the session lines, as one text. */
+    function budgetText(result, error) {
+        const doc = asObject(result) || {};
+        const lines = Array.isArray(doc.log) ? doc.log : [];
+        return [String(error || ''), ...lines.map((l) => (l && l.text ? String(l.text) : ''))].join('\n');
+    }
+
+    /** The provider a harness runs on: the catalog's own word for it (anthropic, openai, deepseek, …). */
+    function providerFor(agent) {
+        return harnessInfo(agent).provider;
+    }
+
+    /** What the catalog says about a harness: its provider, and whether it is a CLI (which can sign in itself). */
+    function harnessInfo(agent) {
+        if (!harnessInfoCache) {
+            harnessInfoCache = {};
+            for (const offer of require('./harnesses').createHarnesses().list()) {
+                harnessInfoCache[offer.id] = { provider: offer.provider || null, kind: (offer.address && offer.address.kind) || null };
+            }
+        }
+        return harnessInfoCache[agent] || { provider: null, kind: null };
+    }
+
+    /** Whether the person keeps their own key for this provider. */
+    async function hasOwnKey(subject, provider) {
+        const conns = await personConnections(subject);
+        if (!conns) return false;
+        return conns.providers.includes(provider);
+    }
+
 
     /**
      * One state change: update the row, write its codes.task.* outbox row in the same transaction, and on a terminal
@@ -100,7 +496,8 @@ function createRunTasks({ store, run, config, log = console, sessions = null, ou
     async function recordState(row, next) {
         const state = STATES.has(next && next.state) ? next.state : null;
         if (!state || !row || !row.id) return row;
-        return await store.tx(async () => {
+        let budgetAttempt = null;   // the attempt OpenVibe.AI refused for its budget (its spend is read after the write)
+        const saved = await store.tx(async () => {
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
             if (!current) return row;
             if (RANK[state] < RANK[current.state]) return current;
@@ -116,41 +513,244 @@ function createRunTasks({ store, run, config, log = console, sessions = null, ou
                     error = COALESCE($4, error),
                     started_at = COALESCE($5::timestamptz, started_at),
                     finished_at = COALESCE($6::timestamptz, finished_at),
-                    updated_at = $7
+                    updated_at = $7,
+                    model_plan = COALESCE($8::jsonb, model_plan),
+                    role_runs = COALESCE($9::jsonb, role_runs)
                  WHERE id = $1 RETURNING *`,
-                [current.id, state, result == null ? null : JSON.stringify(result), error, startedAt, finishedAt, store.now()],
+                [current.id, state, result == null ? null : JSON.stringify(result), error, startedAt, finishedAt, store.now(), result?.model_plan ? JSON.stringify(result.model_plan) : null, result?.role_runs ? JSON.stringify(result.role_runs) : null],
             );
             if (changed) await taskOutbox.emitTask(updated, current.state);
+            // Every Run job is one attempt: the attempt of this job follows the job.
+            const attempt = await attemptStore.byJob(current.job_id);
             if (TERMINAL.has(updated.state) && !updated.session_complete_at) {
-                await sessionLines.backfillAndComplete(updated, updated.result);
+                await sessionLines.backfillAndComplete(updated, updated.result, attempt ? Number(attempt.n) : null);
+            }
+            if (attempt) {
+                if (TERMINAL.has(state)) {
+                    const usage = usageOf(updated.result);
+                    // A conductor's attempt outlives every turn: the same session is resumed by the next message, so
+                    // its end is not the attempt's end — it waits for the person.
+                    if (current.kind === 'conductor') {
+                        await attemptStore.bind(attempt.id, {
+                            state: 'waiting', session: usage.session, model: usage.model, machine: machineOf(next.job),
+                            started_at: updated.started_at || null,
+                        });
+                    } else {
+                        let why = reasonOf(state, updated.error);
+                        const localHit = budgetHit(attempt, usage, why);
+                        // OpenVibe.AI refused the run for its budget (402 ai.run_budget_reached): the attempt ends at its
+                        // budget, not as a crash. Which budget ran out is in the refusal itself.
+                        const refused = !localHit && budgetRefused(updated.result, updated.error);
+                        const hit = localHit || (refused ? budgetKind(updated.result, updated.error) : null);
+                        if (refused) why = 'budget';
+                        if (refused) budgetAttempt = { id: attempt.id };
+                        await attemptStore.end(attempt.id, {
+                            state: hit ? 'budget-stopped' : (ATTEMPT_STATE[state] || 'failed'),
+                            reason: hit ? 'budget' : why,
+                            cost_usd: usage.cost_usd, tokens: usage.tokens, steps: usage.steps, turns: usage.turns, session: usage.session,
+                            model: usage.model, machine: machineOf(next.job),
+                            budget_hit: hit,
+                            // What this attempt changed by itself (Codes next (4)): the harness's turn diff, or the
+                            // file lists of this result and the one before it.
+                            turn_files: require('./turn-files').of(updated.result, current.result),
+                            finished_at: updated.finished_at || store.iso(),
+                        });
+                    }
+                } else {
+                    await attemptStore.bind(attempt.id, {
+                        state: current.kind === 'conductor' ? 'running' : (ATTEMPT_STATE[state] || 'queued'),
+                        started_at: updated.started_at || null, machine: machineOf(next.job),
+                    });
+                }
+            }
+            if (TERMINAL.has(updated.state) && prBindings) {
+                try { await prBindings.maybeBind(updated); } catch (e) { log.warn(`[Codes] pr-bind ${updated.id}: ${String((e && e.message) || e).slice(0, 200)}`); }
             }
             return updated;
         });
+        // What the refused run really spent: OpenVibe.AI counted it (the harness may have stopped mid-turn).
+        if (budgetAttempt) {
+            const spend = await tokenSpend(budgetAttempt.id);
+            if (spend) await attemptStore.spend(budgetAttempt.id, { cost_usd: spend.spent_usd, tokens: spend.spent_tokens });
+        }
+        if (TERMINAL.has(saved.state) && benchAttemptEnded && saved.actor_ref) {
+            const meta = asObject(saved.actor_ref);
+            if (meta && meta.bench) await benchAttemptEnded(saved).catch((e) => log.warn(`[Codes] benchmark publish failed for task ${saved.id}: ${String(e && e.message).slice(0, 200)}`));
+        }
+        // A race side is a finished comparison half: the race keeps it and, when both are in, runs the checks.
+        if (TERMINAL.has(saved.state) && raceSideEnded && saved.actor_ref) {
+            const meta = asObject(saved.actor_ref);
+            if (meta && meta.race) await raceSideEnded(saved).catch((e) => log.warn(`[Codes] race side ${saved.id} was not recorded: ${String(e && e.message).slice(0, 200)}`));
+        }
+        return saved;
     }
 
-    async function start({ subject, project, args, via = null, key = null, actorRef = null }) {
+    /**
+     * The limit an attempt reached, if any (engine/budget.js): steps, minutes or dollars. A provider's own limit
+     * (usage limit, signed out) is not the owner's budget and never buys a wrap-up turn.
+     */
+    function budgetHit(attempt, usage, reason) {
+        if (!['error', 'hung', 'context'].includes(reason)) return null;
+        const limits = budget.limitsFor(config, attempt.agent, null);
+        if (!limits.steps && !limits.minutes && !limits.usd) return null;
+        const started = attempt.started_at ? Date.parse(String(attempt.started_at)) : 0;
+        const finished = attempt.finished_at ? Date.parse(String(attempt.finished_at)) : 0;
+        const minutes = finished > started ? (finished - started) / 60000 : null;
+        return budget.evaluate({ steps: usage.steps || 0, minutes, usd: usage.cost_usd }, limits).hit;
+    }
+
+    /**
+     * The files a message names (ids from the upload API), checked and still unclaimed. They become the turn's files:
+     * job input names their routes, and the prompt names the path each one will have in the workspace.
+     */
+    async function claimFiles(subject, ids) {
+        return filesStore && Array.isArray(ids) && ids.length ? await filesStore.pending(subject, ids) : [];
+    }
+
+    /** The job's side of a turn's files: an absolute route to fetch, and the message folder to write them under. */
+    function fileArgs(rows, messageId) {
+        const base = String(config.baseUrl || '').replace(/\/+$/, '');
+        return rows.map((r) => ({
+            name: r.name, mime: r.mime, size: Number(r.size), dir: messageId,
+            url: `${base}/api/v1/attachments/${encodeURIComponent(r.id)}`,
+        }));
+    }
+
+    function withFiles(prompt, rows, messageId) {
+        if (!rows.length) return prompt;
+        const section = require('./attachments').promptSection(rows, messageId);
+        const base = String(prompt || '');
+        return `${base.slice(0, Math.max(0, 16000 - section.length))}${section}`;
+    }
+
+    async function start({ subject, project, args, via = null, key = null, actorRef = null, attachmentIds = [], messageId = null, pin = null, mode = null }) {
+        if (pin && !/^dev_[0-9A-HJKMNP-TV-Z]{26}$/.test(pin)) throw new Error('the Link machine id is invalid');
+        // Where the request started (the Dock's Code tab, codes.task-summary@1 mode): openvibe or repo. Rows from
+        // before it, and tasks other callers start without naming one, read back by their repository.
+        const startMode = mode === 'openvibe' || mode === 'repo' ? mode : null;
         const id = store.newId('tsk');
         const at = store.now();
+        const claims = await claimFiles(subject, attachmentIds);
+        const turnId = claims.length ? (messageId || store.newId('msg')) : null;
+        // A task with no agent named is `auto` (Codes C9c): the router reads the fleet — who is signed in, whose window
+        // still has room — and the task is started on the agent it picks. Never a fixed agent, and never an Anthropic one.
+        if (modelPlans?.enabled() && !args.plan && !args.race && args.kind !== 'bench') {
+            const selected = await modelPlans.select(subject, project);
+            args = { ...args, plan: selected.plan, plan_source: selected.source, preset: selected.preset, model_fallbacks: selected.fallbacks };
+        }
+        let agent = args.plan ? 'openvibe-ai' : args.agent || null;
+        // The person named the agent (not a model plan, not the router): it is theirs, never swapped without them.
+        const agentChosen = !args.plan && !!args.agent;
+        let model = args.plan ? (args.plan.roles.find((role) => role.role === 'builder')?.model || 'auto') : args.model || null;
+        if (model === 'auto') model = 'openvibe/auto';
+        let why = agent ? `the first try, with ${attemptStore.nameOf(agent)}` : 'the first try, with the agent that fits the task';
+        // Nothing may take it: the task says why, and needs a person. It never starts on an agent without room.
+        let refusal = null;
+        if (!agent) {
+            const f = await fleetFor(subject);
+            const picked = attemptStore.nextAgent(args.prompt, { ...attemptStore.routing(f), fleet: f }, null);
+            if (picked) { agent = picked.agent; model = picked.model || null; why = picked.why || why; }
+            else refusal = attemptStore.whyNoAgent(f);
+        }
+        const runArgs = { ...args, agent, model };
+        if (runArgs.goal) runArgs.prompt = `${runArgs.prompt}\n\nGoal: ${runArgs.goal.goal}\nCheck (${runArgs.goal.check.kind}): ${runArgs.goal.check.value}\nWork toward this outcome, show the check output as evidence, and propose completion when ready. The independent verifier decides whether the task is accepted.`;
+        // A conductor's child writes its full output where the parent named it and ends with the shaped return
+        // (server/domain/child-report.js). After routing, like the goal: the router reads the parent's own words.
+        if (actorRef && actorRef.conductor && typeof actorRef.conductor === 'object') {
+            const reportPath = typeof actorRef.conductor.report_path === 'string' && actorRef.conductor.report_path ? actorRef.conductor.report_path : childReport.DEFAULT_PATH;
+            runArgs.prompt = `${runArgs.prompt}\n\n${childReport.instruction(reportPath)}`;
+        }
+        // Know K5: the lessons and facts earlier runs learned, in the prompt this run's harness gets. A store that
+        // cannot be read is skipped, never an error: a run must not fail because the memory is unavailable. The
+        // project the run belongs to also scopes the team rows it may read.
+        if (knowledge && runArgs.repo && runArgs.repo !== 'bench://') {
+            try {
+                const recalled = await knowledge.recall({ subject, projectId: project, repo: runArgs.repo, prompt: runArgs.prompt });
+                // Previously first: what the last session on this repository was asked, and how it ended.
+                const text = [recalled.previousText, knowledge.block(recalled.rows)].filter((t) => t && t.trim()).join('\n\n');
+                if (text) runArgs.knowledge = text;
+            } catch (e) {
+                log.warn(`[Codes] task ${id}: knowledge could not be recalled: ${String((e && e.message) || e).slice(0, 200)}`);
+            }
+        }
+        // The job gets the files and the lines naming them, after the knowledge recall so it is in the same prompt;
+        // the task row keeps the person's own words, so the page's "The brief" does not repeat the paths.
+        const jobArgs = {
+            ...(claims.length
+                ? { ...runArgs, attachments: [...(Array.isArray(runArgs.attachments) ? runArgs.attachments : []), ...fileArgs(claims, turnId)], prompt: withFiles(runArgs.prompt, claims, turnId) }
+                : runArgs),
+            // The harness's per-turn checkpoint refs name the task they belong to: refs/codes/checkpoints/<task>/<run>/<n>
+            task_id: id,
+        };
         const actorRefValue = actorRef && typeof actorRef === 'object' && !Array.isArray(actorRef) ? JSON.stringify(actorRef) : null;
+        // Placement A1: the task's kind, its harness, and why the placer put it there. The person's rules, Bench priors
+        // and learned counts are read once here; the placement itself is pure. A task whose task kind is review is
+        // placed as a review, otherwise as an edit.
+        const taskKind = actorRef && actorRef.bench && actorRef.bench.kind === 'review' ? 'review' : 'edit';
+        let placed = null;
+        if (agent && placementContext && harnesses) {
+            try {
+                const context = await placementContext.forTask({ subject, task: taskKind, ownMachine: async () => ownMachineOf(await fleetFor(subject)), onlyAgent: agent });
+                placed = require('./harness-placement').route({ task: taskKind, harnesses, now: store.now(), context });
+            } catch (e) {
+                log.warn(`[Codes] task ${id}: placement could not be explained: ${String((e && e.message) || e).slice(0, 200)}`);
+            }
+        }
+        const placementLine = placed ? placed.line : null;
+        const placementKey = placed ? placed.option_key : null;
+        const placementKind = placed ? `harness.${taskKind}` : null;
+        let inserted;
         await store.tx(async () => {
-            const inserted = await db.one(`INSERT INTO run_tasks (id, subject, project_id, repo, ref, prompt, agent, push, pull_request, state, via, idempotency_key, actor_ref, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12::jsonb, $13, $13) RETURNING *`,
-            [id, subject, project, args.repo, args.ref, args.prompt, args.agent, !!args.push, !!(args.push && args.push.pull_request), via, key, actorRefValue, at]);
+            inserted = await db.one(`INSERT INTO run_tasks (id, subject, project_id, repo, ref, prompt, agent, push, pull_request, state, via, idempotency_key, actor_ref, placement_line, placement_option_key, placement_step_kind, pin, goal, mode, model_plan, plan_source, preset, created_at, updated_at, agent_chosen)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12::jsonb, $13, $14, $15, $16, $17::jsonb, $18, $19::jsonb, $20, $21, $22, $22, $23) RETURNING *`,
+            [id, subject, project, runArgs.repo || 'bench://', runArgs.ref, runArgs.prompt, agent, !!runArgs.push, !!(runArgs.push && runArgs.push.pull_request), via, key, actorRefValue, placementLine, placementKey, placementKind, pin, runArgs.goal ? JSON.stringify(runArgs.goal) : null, startMode, runArgs.plan ? JSON.stringify(runArgs.plan) : null, runArgs.plan_source || null, runArgs.preset || null, at, agentChosen]);
+            if (claims.length) await filesStore.link(subject, claims, { taskId: id, attemptN: 1, messageId: turnId });
             await taskOutbox.emitTask(inserted, null);
             return inserted;
         });
+        // Sharing (design 2026-11-06): the task is its owner's. The person's default audience for new tasks, then the
+        // Share sheet changes just this one. A sharing system that is unavailable leaves the task unreadable to
+        // others: every read asks canView, and a missing row answers no.
+        if (sharing) {
+            try {
+                const audience = await sharing.defaultOf(subject).catch(() => 'private');
+                await sharing.register({ subject }, inserted.id, audience);
+            } catch (e) {
+                log.warn(`[Codes] task ${id}: not registered with the sharing system: ${String((e && e.message) || e).slice(0, 200)}`);
+            }
+        }
+        // The task's first attempt: every Run job is one attempt, and this one is the task as it was asked.
+        // The budget of the attempt: the task's limits (a benchmark's per-task limits) or the person's default.
+        const budget = budgetFor(runArgs.limits);
+        const first = await attemptStore.create({
+            task: inserted, agent: agent || null, model: model || null, effort: runArgs.effort || null, why,
+            kind: 'first', state: 'queued', budget,
+        });
         let job;
         try {
-            job = await run.submit({ subject, project, args, key: id });
+            if (refusal) throw Object.assign(new Error(refusal), { code: 'codes.no_agent' });
+            // The job's harness runs with a short-lived run token that names the person (Codes C3): the environment
+            // travels with the job's input and the machine's worker hands it to the harness.
+            const funding = await attemptEnv({ subject, taskId: id, attemptId: first.attempt.id, agent: agent || null, budget, pin });
+            await attemptStore.bind(first.attempt.id, { run_mode: funding.mode });
+            job = await run.submit({ subject, project, args: await withEnv(subject, jobArgs, funding.env), key: id, ...(pin ? { node: pin } : {}) });
         } catch (e) {
             const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
-            return await store.tx(async () => {
-                const failed = await db.one(`UPDATE run_tasks SET state = 'failed', error = $2, finished_at = $3::timestamptz, updated_at = $4
-                    WHERE id = $1 RETURNING *`, [id, why, store.iso(), store.now()]);
-                await taskOutbox.emitTask(failed, 'queued');
-                return failed;
+            await attemptStore.end(first.attempt.id, { state: 'failed', reason: refusal ? 'refused' : 'error', finished_at: store.iso() });
+            const failed = await store.tx(async () => {
+                const row = await db.one(`UPDATE run_tasks SET state = 'failed', error = $2, outcome = 'unfinished', outcome_note = $3, end_state = CASE WHEN goal IS NOT NULL THEN 'failed' ELSE end_state END, finished_at = $4::timestamptz, updated_at = $5
+                    WHERE id = $1 RETURNING *`, [id, why, `the task could not start: ${why}`, store.iso(), store.now()]);
+                await taskOutbox.emitTask(row, 'queued');
+                if (benchAttemptEnded && actorRef && asObject(actorRef).bench) {
+                    await benchAttemptEnded(row).catch((publishError) => log.warn(`[Codes] benchmark publish failed for task ${row.id}: ${String(publishError && publishError.message).slice(0, 200)}`));
+                }
+                return row;
             });
+            if (notices) await notices.needs(failed, `the task could not start: ${why}`);
+            await recordPlacementOutcome(failed);
+            return failed;
         }
+        await attemptStore.bind(first.attempt.id, { job_id: job.id, state: 'queued' });
         return await store.tx(async () => {
             const state = STATES.has(job.state) ? job.state : 'queued';
             const startedAt = job.timings && job.timings.started_at ? job.timings.started_at : null;
@@ -165,7 +765,7 @@ function createRunTasks({ store, run, config, log = console, sessions = null, ou
     async function applyJob(row, job) {
         if (!job || !STATES.has(job.state)) return row;
         const result = TERMINAL.has(job.state) ? (asObject(job.result) || null) : undefined;
-        return await recordState(row, {
+        const updated = await recordState(row, {
             state: job.state,
             result,
             error: TERMINAL.has(job.state) ? errorOf(job) : undefined,
@@ -173,6 +773,8 @@ function createRunTasks({ store, run, config, log = console, sessions = null, ou
             finishedAt: job.timings && job.timings.finished_at,
             job,
         });
+        // The attempt ended: the engine decides, and the row carries the outcome (or the next attempt).
+        return (await afterEnd(updated.id)) || updated;
     }
 
     /**
@@ -180,7 +782,15 @@ function createRunTasks({ store, run, config, log = console, sessions = null, ou
      * for a missing delivery, not page-view polling). force reads now, for a cancel or an explicit check.
      */
     async function refresh(row, { force = false } = {}) {
-        if (!row.job_id || TERMINAL.has(row.state)) return row;
+        if (!row.job_id) return row;
+        if (TERMINAL.has(row.state)) {
+            // The task has ended. Its decision (the outcome, or the attempt that follows) is made once, when the
+            // attempt ended; if that failed, it is made here, as the fallback reads Run after 10 quiet minutes.
+            if (!row.outcome && (force || store.now() - Number(row.updated_at) >= STALE_MS)) {
+                return (await afterEnd(row.id)) || row;
+            }
+            return row;
+        }
         if (!force && store.now() - Number(row.updated_at) < STALE_MS) return row;
         let job;
         try { job = await run.read(row.job_id, who(row)); } catch (e) { log.warn(`[Codes] task ${row.id}: ${e.message}`); return row; }
@@ -201,6 +811,540 @@ function createRunTasks({ store, run, config, log = console, sessions = null, ou
         });
     }
 
+    /**
+     * Tell the person once about a task's outcome (Codes C9c): done, or needs them. The notice module claims the task
+     * and state before it sends, so a redelivered event or a second caller changes nothing. A stopped task is the
+     * person's own act and tells them nothing.
+     */
+    async function notifyOutcome(row) {
+        if (!notices || !row) return;
+        if (row.outcome === 'done') {
+            const summary = String((asObject(row.result) || {}).summary || '').trim();
+            await notices.done(row, summary || row.outcome_note || 'the task finished');
+        } else if (row.outcome === 'unfinished') {
+            await notices.needs(row, row.outcome_note || row.error || 'the task needs a person to carry on');
+        }
+    }
+
+    /**
+     * What the goal's budgets say the task has spent (AL1): tokens, model turns and active minutes, summed over every
+     * attempt so far. Null while there is room left; the sentence a person reads when there is not.
+     */
+    function goalBudgetHit(attempts, goal, task) {
+        const budget = goal && goal.budget && typeof goal.budget === 'object' && !Array.isArray(goal.budget) ? goal.budget : {};
+        if (!Object.keys(budget).length) return null;
+        const tokens = (attempts || []).reduce((n, a) => n + (Number(a.tokens) || 0), 0);
+        if (budget.tokens && tokens >= Number(budget.tokens)) return `the task spent ${tokens} of its ${budget.tokens} tokens`;
+        const turns = (attempts || []).reduce((n, a) => n + (Number(a.turns) || 0), 0) || (attempts || []).length;
+        if (budget.turns && turns >= Number(budget.turns)) return `the task used ${turns} of its ${budget.turns} turns`;
+        let minutes = 0;
+        for (const a of attempts || []) {
+            // The clock starts when the attempt did: a row with no start time is not an hour of work, and an old
+            // wall-clock stamp is not this task's activity.
+            const started = a.started_at ? Date.parse(String(a.started_at)) : (a.created_at ? Date.parse(String(a.created_at)) : 0);
+            const finished = a.finished_at ? Date.parse(String(a.finished_at)) : 0;
+            if (started && finished > started) minutes += (finished - started) / 60000;
+        }
+        if (!minutes && task && task.started_at) minutes = Math.max(0, (store.now() - Date.parse(String(task.started_at))) / 60000);
+        if (budget.active_minutes && minutes >= Number(budget.active_minutes)) return `the task was active ${Math.round(minutes)} of its ${budget.active_minutes} minutes`;
+        return null;
+    }
+
+    /** The task ends with an honest end state (AL1): ready, waiting, blocked, failed, dropped or stopped by budget. */
+    async function finishGoal(row, { outcome, note, end_state }) {
+        const saved = await db.one(`UPDATE run_tasks SET outcome = $2, outcome_note = $3, end_state = $4, updated_at = $5
+            WHERE id = $1 RETURNING *`, [row.id, outcome, note, end_state, store.now()]);
+        await notifyOutcome(saved);
+        await recordPlacementOutcome(saved);
+        return saved;
+    }
+
+    /**
+     * The independent verification of one ending (AL1). The harness ran the typed check in the task's workspace; this
+     * sends its bounded output to a cheap model through OpenVibe.AI and keeps the reasoned verdict with the task.
+     * One verdict per ending: a redelivered ending returns the verdict already written.
+     */
+    async function verifyGoalEnding(row, ending, goal) {
+        const prior = asObject(goal.verdict);
+        if (prior && prior.attempt_id === ending.id) return { verdict: prior, goal, row };
+        const key = `${row.id}:${ending.id}`;
+        if (verifying.has(key)) return { verdict: prior, goal, row, skipped: true };
+        verifying.add(key);
+        try {
+            const result = asObject(row.result) || {};
+            const fromJob = asObject(result.goal) || {};
+            const checkOutput = String(fromJob.check_output || '').slice(0, 262144);
+            const proposal = String(fromJob.proposal || result.summary || '').slice(0, 4000);
+            const evidence = String(fromJob.evidence || '').slice(0, 262144);
+            let verdict;
+            if (!Object.keys(fromJob).length) {
+                verdict = { status: 'failed', reason: 'The harness did not run the goal check, so there is no evidence to verify.' };
+            } else if (fromJob.error) {
+                verdict = { status: 'failed', reason: `The goal check could not run: ${String(fromJob.error).slice(0, 500)}` };
+            } else {
+                const verifier = verifierClient();
+                verdict = verifier
+                    ? await verifier.verify({ goal: goal.goal, check: goal.check, proposal, evidence, checkOutput })
+                    : { status: 'failed', reason: 'No independent verifier is configured, so the task needs a person.' };
+            }
+            verdict = { ...verdict, attempt_id: ending.id, at: store.iso() };
+            // The no-progress limit: the same check output and reason twice in a row means the worker did not move.
+            const signature = `${verdict.status}
+${verdict.reason}
+${String(verdict.check_output || '').slice(0, 50000)}`;
+            const no_progress = verdict.status === 'rejected' && goal.last_rejection === signature ? (Number(goal.no_progress) || 0) + 1 : verdict.status === 'rejected' ? 1 : 0;
+            const merged = {
+                ...goal, proposal, check_output: checkOutput, verdict,
+                ...(verdict.status === 'rejected' ? { last_rejection: signature, no_progress } : {}),
+            };
+            const saved = await db.one('UPDATE run_tasks SET goal = $2::jsonb, goal_verdict = $3::jsonb, updated_at = $4 WHERE id = $1 RETURNING *',
+                [row.id, JSON.stringify(merged), JSON.stringify(verdict), store.now()]);
+            const limit = Math.max(1, Number(goal.no_progress_limit) || 3);
+            return {
+                verdict, goal: merged, row: saved, no_progress,
+                blocked: verdict.status === 'rejected' && no_progress >= limit,
+                budgetHit: verdict.status === 'rejected' ? goalBudgetHit(await attemptStore.list(row.id), merged, saved) : null,
+            };
+        } finally { verifying.delete(key); }
+    }
+
+    /**
+     * An attempt ended: the engine decides what happens next (server/domain/attempts.js) and this carries the
+     * decision out — a follow-up attempt, or the task's outcome in plain words.
+     *
+     * Calling it twice for one ending changes nothing: the follow-up's follow_up_of is unique, so the second call
+     * finds the attempt the first one wrote and starts no second job (the portal's 10-30 bug, where two racing ticks
+     * carried one job on twice).
+     */
+    async function afterEnd(taskId) {
+        let row = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [taskId]);
+        if (!row) return null;
+        if (!TERMINAL.has(row.state)) return row;
+        if (row.outcome === 'stopped') return row;      // a person stopped it: nothing carries it on
+        // The conductor's turns are its own: a turn that ended lands its message and the next one starts.
+        if (row.kind === 'conductor') return conductorTurns ? conductorTurns.onTurnEnd(row.id, row.job_id) : row;
+        const actorRef = asObject(row.actor_ref);
+        // A race side is exactly one run: its ending is the comparison's receipt, never a follow-up attempt.
+        if (actorRef && actorRef.race) return row;
+        if (actorRef && actorRef.bench) {
+            const done = row.state === 'succeeded';
+            // A benchmark attempt that ran out of money says so, with what it spent: it is not a crash.
+            const ended = (await attemptStore.list(row.id)).slice(-1)[0] || null;
+            const note = ended && ended.reason === 'budget' && ['usd', 'tokens'].includes(ended.budget_hit)
+                ? attemptStore.budgetNote(ended)
+                : (done ? 'benchmark attempt finished' : (row.error || 'benchmark attempt failed'));
+            const saved = await db.one('UPDATE run_tasks SET outcome = $2, outcome_note = $3, updated_at = $4 WHERE id = $1 RETURNING *',
+                [row.id, done ? 'done' : 'unfinished', note, store.now()]);
+            await notifyOutcome(saved);
+            await recordPlacementOutcome(saved);
+            return saved;
+        }
+        const attempts = await attemptStore.list(row.id);
+        const ending = attempts[attempts.length - 1];
+        if (!ending || !ENDED.has(ending.state)) return row;
+        // AL1: a goal task's "done" is a completion proposal. The check already ran in the task's workspace; an
+        // independent verifier now accepts or rejects it, and the task cannot be ready without an acceptance.
+        const goal = asObject(row.goal);
+        if (goal && config.goals && config.goals.enabled && ending.state === 'done') {
+            const checked = await verifyGoalEnding(row, ending, goal);
+            if (checked.skipped) return row;
+            row = checked.row;
+            if (checked.verdict.status === 'failed') {
+                return await finishGoal(row, { outcome: 'unfinished', note: `waiting: ${checked.verdict.reason}`, end_state: 'waiting' });
+            }
+            if (checked.blocked) {
+                return await finishGoal(row, { outcome: 'unfinished', note: `blocked: the verifier rejected the completion ${checked.no_progress} times without progress: ${checked.verdict.reason}`, end_state: 'blocked' });
+            }
+            if (checked.budgetHit) {
+                return await finishGoal(row, { outcome: 'unfinished', note: `stopped by budget: ${checked.budgetHit}`, end_state: 'stopped_by_budget' });
+            }
+        }
+        // Know K5: what this attempt taught (its Learned: lines, a failure, the command that failed, the commands the
+        // repository uses) is stored before the next attempt is planned, so the next run can recall it. The capture is
+        // idempotent per (subject, kind, text), so a redelivered ending adds no second row.
+        if (knowledge) {
+            try {
+                await knowledge.captureTask(row);
+                await knowledge.captureSummary(row, ending);
+            } catch (e) {
+                log.warn(`[Codes] task ${row.id}: knowledge could not be captured: ${String((e && e.message) || e).slice(0, 200)}`);
+            }
+        }
+        // The proof this attempt's machine collected: the items are kept, and each one is an event on the stream.
+        const collected = await recordProof(row, ending);
+        const plan = await attemptStore.decide({ task: row, attempts, ending, result: row.result, fleet: await fleetFor(row.subject) });
+        if (plan.outcome) {
+            // The outcome in plain words: what the engine decided, and what the proof says about it. A goal task also
+            // carries its honest end state: ready only with an accepted verdict, stopped by budget when the budget ran out.
+            let outcome = taskProof.outcomeOf(collected, { state: plan.outcome, note: plan.note });
+            const savedGoal = asObject(row.goal);
+            const goalVerdict = goal && savedGoal ? asObject(savedGoal.verdict) : null;
+            // An accepted goal is done even when another proof item (a review, a screenshot) failed: the goal's own
+            // independent verdict is the outcome, and the failed item is said in the proof below it.
+            if (goal && plan.outcome === 'done' && goalVerdict && goalVerdict.status === 'accepted') outcome = { state: 'done', note: 'the task finished' };
+            const budgetEnd = ending.reason === 'budget' || /budget/i.test(String(outcome.note || ''));
+            const endState = goal
+                ? (plan.outcome === 'done' && goalVerdict && goalVerdict.status === 'accepted' ? 'ready'
+                    : budgetEnd ? 'stopped_by_budget'
+                        : plan.outcome === 'stopped' ? 'dropped'
+                            : plan.outcome === 'unfinished' ? 'waiting' : 'failed')
+                : null;
+            const saved = await db.one('UPDATE run_tasks SET outcome = $2, outcome_note = $3, end_state = $4, updated_at = $5 WHERE id = $1 RETURNING *',
+                [row.id, outcome.state, outcome.note, endState, store.now()]);
+            await notifyOutcome(saved);
+            await recordPlacementOutcome(saved);
+            // Agent Streams S3: the finished task's report, from its proof. A report that cannot be written never
+            // changes the task: the task is done either way.
+            try { await writeSessionReport(saved, collected, ending); } catch (e) {
+                log.warn('[Codes] the session report of task ' + row.id + ' failed: ' + String((e && e.message) || e).slice(0, 200));
+            }
+            // A message sent while the attempt ran carries the task on after all: the engine is done, the person is
+            // not. This is the manual continue the owner would press next, with the waiting notes taken into it.
+            const waiting = await pendingMessages(row.id);
+            if (waiting.length) {
+                const fresh = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
+                const carried = fresh ? await continueTask(fresh, {}) : { error: 'no such task' };
+                if (!carried.error && carried.job) {
+                    log.info(`[Codes] task ${row.id}: ${waiting.length} waiting message(s) started the next attempt`);
+                    return carried.row;
+                }
+                if (carried.error) log.warn(`[Codes] task ${row.id}: waiting messages could not carry it on: ${carried.error}`);
+            }
+            return saved;
+        }
+        if (!plan.kind) return row;
+        // A message sent while the attempt ran rides the follow-up the engine planned: the person is answered.
+        // Marked delivered only once the job is submitted; a follow-up that never starts leaves the queue for the
+        // owner's next press, and a message arriving after this read stays queued for the attempt after that.
+        const riding = await pendingMessages(row.id);
+        if (riding.length) plan.prompt = `${plan.prompt || ''}${notesSection(riding)}`;
+        // The goal's budgets are checked before the next turn starts: a spent budget ends the task here, with its reason.
+        if (goal) {
+            const hit = goalBudgetHit(attempts, asObject(row.goal) || goal, row);
+            if (hit) return await finishGoal(row, { outcome: 'unfinished', note: `stopped by budget: ${hit}`, end_state: 'stopped_by_budget' });
+        }
+        const done = await startFollowUp(row, plan, ending);
+        if (riding.length && done.created && done.job) await db.exec(`UPDATE codes_task_messages SET state = 'delivered' WHERE task_id = $1 AND state = 'queued' AND id = ANY($2)`, [row.id, riding.map((m) => m.id)]);
+        return done.row || row;
+    }
+
+    /**
+     * Agent Streams S3: the session report of a finished task, from its proof.
+     *
+     * The proof is what the task's own machine collected: the tests that ran, the pages that were shot, the diff and
+     * the second model's opinion. The report is that proof in plain words: what was asked, what came out, what it
+     * cost and how it ended. The raw transcript is never in it, and Report's house redactor runs over every text field
+     * before anything is stored.
+     */
+    async function writeSessionReport(row, proofItems, ending) {
+        const payload = require('../session-report').buildSessionReport({ row, proofItems, ending });
+        if (!payload) return null;
+        return reportClient.send(payload);
+    }
+
+    /**
+     * The proof this attempt's machine collected: the items are kept, and each one is an event on the task's stream.
+     *
+     * The machine collects it in the clone it worked in (harness/job.js), so the tests that ran and the pages that were
+     * shot are about that machine's work. A task from before this change has no proof, and says nothing about one.
+     *
+     * @param {object} row the task
+     * @param {object} ending the attempt that ended
+     * @returns {Promise<object[]>} the items as they are stored
+     */
+    async function recordProof(row, ending) {
+        const result = asObject(row.result) || {};
+        const items = Array.isArray(result.proof && result.proof.items) ? result.proof.items : [];
+        if (!items.length) return [];
+        const attemptN = ending ? Number(ending.n) : null;
+        const recorded = await taskProof.record(row.id, attemptN, items);
+        if (recorded.lines.length) await sessionLines.append(row.id, recorded.lines, attemptN);
+        return recorded.rows;
+    }
+
+    /**
+     * The next attempt: a Run job for the task with the engine's plan in it. The attempt is written first and the job
+     * second, so the fence (follow_up_of) is in place before anything is started.
+     *
+     * The attempt gets a run token of its own, carrying what is left of the task's budget: the task's budget minus
+     * what the earlier attempts spent, as OpenVibe.AI counted it. When nothing is left, the follow-up does not start
+     * and the task ends there, at its budget.
+     */
+    async function startFollowUp(row, plan, ending) {
+        const left = await remainingBudget(row.id);
+        if (left.exhausted) {
+            const stopped = await db.one(`UPDATE run_tasks SET outcome = 'unfinished', outcome_note = $2,
+                end_state = CASE WHEN goal IS NOT NULL THEN 'stopped_by_budget' ELSE end_state END,
+                updated_at = $3 WHERE id = $1 RETURNING *`,
+                [row.id, budgetLeftNote(left), store.now()]);
+            await recordPlacementOutcome(stopped);
+            return { attempt: null, created: false, row: stopped, error: 'the task has no budget left' };
+        }
+        const { attempt, created } = await attemptStore.create({
+            task: row, agent: plan.agent || null, model: plan.model || null, session: plan.session || null,
+            why: plan.why || null, kind: plan.kind || 'manual', followUpOf: ending.id, state: 'queued', budget: left.left,
+        });
+        // Someone else already started the follow-up of this ending: no second job.
+        if (!created) return { attempt, created: false, row };
+        let args;
+        try {
+            args = followUpArgs(row, plan);
+        } catch (e) {
+            await attemptStore.end(attempt.id, { state: 'failed', reason: 'error', finished_at: store.iso() });
+            const failed = await db.one(`UPDATE run_tasks SET outcome = 'unfinished', outcome_note = $2, updated_at = $3 WHERE id = $1 RETURNING *`,
+                [row.id, `the next attempt could not be prepared: ${e.message}`, store.now()]);
+            await notifyOutcome(failed);
+            await recordPlacementOutcome(failed);
+            return { attempt, created: true, row: failed, error: e.message };
+        }
+        let job;
+        try {
+            // The follow-up runs on a run token of its own, with the budget that is left: a follow-up that spends
+            // through AI is capped like any other attempt.
+            const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left, pin: row.pin || null });
+            await attemptStore.bind(attempt.id, { run_mode: funding.mode });
+            job = await run.submit({ subject: row.subject, project: row.project_id, args: await withEnv(row.subject, args, funding.env), key: attempt.id, ...(row.pin ? { node: row.pin } : {}) });
+        } catch (e) {
+            const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
+            await attemptStore.end(attempt.id, { state: 'failed', reason: 'error', finished_at: store.iso() });
+            const failed = await db.one(`UPDATE run_tasks SET outcome = 'unfinished', outcome_note = $2, updated_at = $3 WHERE id = $1 RETURNING *`,
+                [row.id, `the next attempt could not start: ${why}`, store.now()]);
+            await notifyOutcome(failed);
+            await recordPlacementOutcome(failed);
+            return { attempt, created: true, row: failed, error: why };
+        }
+        await attemptStore.bind(attempt.id, { job_id: job.id, state: 'queued' });
+        const updated = await db.one(
+            `UPDATE run_tasks SET job_id = $2, state = 'queued', outcome = NULL, outcome_note = NULL, error = NULL,
+                end_state = NULL, finished_at = NULL, updated_at = $3 WHERE id = $1 RETURNING *`,
+            [row.id, job.id, store.now()]);
+        await taskOutbox.emitTask(updated, row.state);
+        return { attempt, created: true, job, row: updated };
+    }
+
+    /**
+     * A message to the task while it works. A Run job on the person's own machine cannot be interrupted mid-run
+     * (Run has no job-input channel), so a message sent while an attempt is live waits in codes_task_messages — the
+     * conductor's turn queue works the same way. The next attempt carries the waiting notes in its prompt: the
+     * engine's own follow-up takes them, and when the engine ends the task instead, afterEnd carries it on with
+     * them. Nothing the person sent is lost; on a stopped task the queue waits until the owner carries it on.
+     */
+    const MAX_MESSAGE = 4000;
+    function cleanMessage(text) {
+        const t = typeof text === 'string' ? text.trim() : '';
+        if (!t) return { error: 'a message needs words' };
+        if (t.length > MAX_MESSAGE) return { error: `a message is at most ${MAX_MESSAGE} characters` };
+        return { text: t };
+    }
+    /** The messages still waiting for the next attempt, oldest first (also what the task page shows). */
+    async function pendingMessages(taskId) {
+        if (!taskId) return [];
+        return db.many('SELECT * FROM codes_task_messages WHERE task_id = $1 AND state = $2 ORDER BY n ASC', [taskId, 'queued']);
+    }
+    /** Take the waiting messages inside the attempt's own transaction: taken exactly once, by the attempt that runs. */
+    async function takeMessages(taskId) {
+        const rows = await db.many('SELECT * FROM codes_task_messages WHERE task_id = $1 AND state = $2 ORDER BY n ASC FOR UPDATE', [taskId, 'queued']);
+        if (rows.length) await db.exec('UPDATE codes_task_messages SET state = $2 WHERE task_id = $1 AND state = $3', [taskId, 'delivered', 'queued']);
+        return rows;
+    }
+    function notesSection(rows) {
+        return `\n\n---\n## Notes from the owner (sent while the last attempt ran)\n\n${rows.map((m) => String(m.text)).join('\n\n---\n\n')}\n`;
+    }
+    async function queueMessage(row, text) {
+        const n = await db.one('SELECT COALESCE(MAX(n), 0) + 1 AS n FROM codes_task_messages WHERE task_id = $1', [row.id]);
+        return db.one(`INSERT INTO codes_task_messages (id, task_id, n, text, state) VALUES ($1, $2, $3, $4, 'queued') RETURNING *`,
+            [store.newId('msg'), row.id, Number(n.n), text]);
+    }
+    /** A message to the task: it waits while an attempt is live, and carries the task on when nothing runs. */
+    async function messageTask(row, { note = null } = {}) {
+        if (!row || !row.id) return { error: 'no such task' };
+        const clean = cleanMessage(note);
+        if (clean.error) return { error: clean.error };
+        const attempts = await attemptStore.list(row.id);
+        if (!attempts.length) return { error: 'the task has no attempt to carry on' };
+        const live = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
+        if (live) {
+            const message = await queueMessage(row, clean.text);
+            log.info(`[Codes] task ${row.id}: a message waits for the next attempt`);
+            return { queued: true, message, attempt: live, row };
+        }
+        const carried = await continueTask(row, { note: clean.text });
+        if (carried.live) {
+            // An attempt started between the check and the carry-on: the message waits after all.
+            const message = await queueMessage(carried.row || row, clean.text);
+            return { queued: true, message, attempt: carried.attempt, row: carried.row || row };
+        }
+        return carried;
+    }
+
+    /**
+     * The next attempt now: the owner carries the task on (with a note), or switches to another agent. The task's row
+     * is locked while the attempt is written, so two presses start one attempt and not two.
+     *
+     * One continuation at a time (the portal's liveContinuation, 10-30): while an attempt is still live — the automatic
+     * continue after a crash, a wrap-up, another manual press — that attempt is returned, and no second one is started
+     * beside it. Two sessions on one worktree would fight over the same files.
+     */
+    async function continueTask(row, { note = null, agent = null, model = null, effort = null, attachmentIds = [], messageId = null } = {}) {
+        if (!row || !row.id) return { error: 'no such task' };
+        const attempts = await attemptStore.list(row.id);
+        const ending = attempts[attempts.length - 1];
+        if (!ending) return { error: 'the task has no attempt to carry on' };
+        const live = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
+        if (live) return { attempt: live, live: true, row };
+        const text = note ? String(note).trim().slice(0, 4000) : '';
+        const lastResult = asObject(row.result) || {};
+        const basePatch = typeof lastResult.patch === 'string' && lastResult.patch && !lastResult.patch_truncated ? lastResult.patch : null;
+        const soFar = await conversationSoFar(row);
+        const plan = agent
+            ? {
+                kind: 'switch', agent, model: model || null, effort: effort || null, session: null, basePatch,
+                prompt: `${row.prompt}${soFar}\n\n---\n## Hand-over (written by openvibe.codes)\n\n${attemptStore.nameOf(agent)} takes over from ${attemptStore.nameOf(ending.agent)}, which ${attemptStore.wordsOf(ending.reason || 'error')}. Keep the work that was done, do not redo it, and finish the task.\n${text ? `\n---\n## A note from the owner\n\n${text}\n` : ''}`,
+                why: text ? `carried on by the owner: ${text.slice(0, 200)}` : `${attemptStore.nameOf(agent)} took over at the owner's request`,
+            }
+            : {
+                kind: 'manual', agent: ending.agent, model: model || ending.model, effort: effort || ending.effort || null, session: null, basePatch,
+                prompt: `${row.prompt}${soFar}${text ? `\n\n---\n## A note from the owner\n\n${text}\n` : ''}`,
+                why: text ? `carried on by the owner: ${text.slice(0, 200)}` : 'carried on by the owner',
+            };
+        const claims = await claimFiles(row.subject, attachmentIds);
+        const turnId = claims.length ? (messageId || store.newId('msg')) : null;
+        if (claims.length) {
+            plan.attachments = fileArgs(claims, turnId);
+            plan.prompt = withFiles(plan.prompt, claims, turnId);
+        }
+        let attempt = null;
+        const before = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
+        if (!before) return { error: 'no such task' };
+        if (!TERMINAL.has(before.state)) return { error: 'the task is still running' };
+        if (before.outcome === 'stopped') return { error: 'the task was stopped on purpose' };
+        // The next attempt gets a run token of its own, with what is left of the task's budget. When nothing is left
+        // of it, the attempt does not start and the task ends at its budget.
+        const left = await remainingBudget(row.id);
+        if (left.exhausted) {
+            const stopped = await db.one(`UPDATE run_tasks SET outcome = 'unfinished', outcome_note = $2,
+                end_state = CASE WHEN goal IS NOT NULL THEN 'stopped_by_budget' ELSE end_state END,
+                updated_at = $3 WHERE id = $1 RETURNING *`,
+                [row.id, budgetLeftNote(left), store.now()]);
+            await recordPlacementOutcome(stopped);
+            return { error: 'the task has no budget left', row: stopped };
+        }
+        const locked = await store.tx(async () => {
+            const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
+            if (!current) return { error: 'no such task' };
+            if (!TERMINAL.has(current.state)) return { error: 'the task is still running' };
+            if (current.outcome === 'stopped') return { error: 'the task was stopped on purpose' };
+            // A message sent while the last attempt ran rides this one: taken here, in the attempt's own
+            // transaction, so exactly one attempt carries each message.
+            const waiting = await takeMessages(row.id);
+            if (waiting.length) {
+                plan.prompt += notesSection(waiting);
+                if (!text) plan.why = `carried on by the owner: ${String(waiting[0].text).slice(0, 200)}`;
+            }
+            const made = await attemptStore.create({
+                task: current, agent: plan.agent, model: plan.model, effort: plan.effort || null, session: null, why: plan.why, kind: plan.kind, state: 'queued', budget: left.left,
+            });
+            attempt = made.attempt;
+            if (claims.length) await filesStore.link(row.subject, claims, { taskId: row.id, attemptN: Number(attempt.n), messageId: turnId });
+            await db.one(`UPDATE run_tasks SET state = 'queued', outcome = NULL, outcome_note = NULL, error = NULL, end_state = NULL, job_id = NULL, finished_at = NULL, updated_at = $2 WHERE id = $1 RETURNING *`,
+                [row.id, store.now()]);
+            return { row: current };
+        });
+        if (locked.error) return { error: locked.error };
+        let job;
+        try {
+            const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left, pin: row.pin || null });
+            await attemptStore.bind(attempt.id, { run_mode: funding.mode });
+            const args = followUpArgs(row, plan);
+            job = await run.submit({ subject: row.subject, project: row.project_id, args: await withEnv(row.subject, args, funding.env), key: attempt.id, ...(row.pin ? { node: row.pin } : {}) });
+        } catch (e) {
+            const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
+            await attemptStore.end(attempt.id, { state: 'failed', reason: 'error', finished_at: store.iso() });
+            const failed = await db.one(`UPDATE run_tasks SET state = 'failed', error = $2, outcome = 'unfinished', outcome_note = $3, finished_at = $4::timestamptz, updated_at = $5 WHERE id = $1 RETURNING *`,
+                [row.id, why, `the next attempt could not start: ${why}`, store.iso(), store.now()]);
+            await notifyOutcome(failed);
+            await recordPlacementOutcome(failed);
+            return { error: why, row: failed, attempt };
+        }
+        await attemptStore.bind(attempt.id, { job_id: job.id, state: 'queued' });
+        const updated = await db.one('UPDATE run_tasks SET job_id = $2, updated_at = $3 WHERE id = $1 RETURNING *', [row.id, job.id, store.now()]);
+        await taskOutbox.emitTask(updated, row.state);
+        return { attempt, job, row: updated };
+    }
+
+    /** The job's arguments for a follow-up: the task's own repository, the plan's prompt and the session to resume. */
+    /**
+     * The conversation so far (Codes L31 CH4), for the next turn's brief: each earlier turn's agent and the words it
+     * ended with, and what the person said between turns. Compact (each answer cut to 1 200 characters, the whole to
+     * about 6 000), so any agent can pick the conversation up without its predecessor's session; the work itself
+     * travels as the diff (base_patch).
+     */
+    async function conversationSoFar(row) {
+        const attempts = await attemptStore.list(row.id);
+        if (!attempts.length) return '';
+        const ends = await db.many(
+            `SELECT DISTINCT ON (attempt_n) attempt_n, body FROM codes_session_lines
+              WHERE task_id = $1 AND kind IN ('done', 'text') ORDER BY attempt_n, (kind = 'done') DESC, seq DESC`, [row.id],
+        ).catch(() => []);
+        const said = new Map(ends.map((l) => [Number(l.attempt_n), String((l.body && l.body.text) || '').trim()]));
+        const parts = [];
+        for (const a of attempts) {
+            const note = /^carried on by the owner: /.test(a.why || '') ? String(a.why).replace(/^carried on by the owner: /, '') : null;
+            if (note && Number(a.n) > 1) parts.push(`**The owner:** ${note}`);
+            const text = said.get(Number(a.n));
+            const who = attemptStore.nameOf(a.agent);
+            parts.push(`**Turn ${a.n} · ${who}${a.state && a.state !== 'done' ? ` (${attemptStore.wordsOf(a.reason || a.state)})` : ''}:** ${text ? (text.length > 1200 ? `${text.slice(0, 1200)}…` : text) : 'it ended without a word.'}`);
+        }
+        let out = parts.join('\n\n');
+        if (out.length > 6000) out = `…${out.slice(-6000)}`;
+        return `\n\n---\n## The conversation so far (written by openvibe.codes)\n\n${out}\n\nThe changes from these turns are already in your working tree.\n`;
+    }
+
+    function followUpArgs(row, plan) {
+        return parseArgs(JSON.stringify({
+            repo: row.repo, ref: row.ref || null, prompt: plan.prompt || row.prompt,
+            agent: plan.agent || null, permission: 'edit',
+            ...(plan.model ? { model: plan.model } : {}),
+            ...(plan.effort ? { effort: plan.effort } : {}),
+            // The work so far: the last turn's diff (against the branch the task started from, so it holds every
+            // earlier turn's changes too). A diff cut to fit the result channel would not apply, so it is not sent.
+            ...(plan.basePatch ? { base_patch: plan.basePatch } : {}),
+            ...(row.push ? { push: { pull_request: !!row.pull_request } } : {}),
+            ...(plan.session ? { resume: plan.session } : {}),
+            ...(plan.attachments && plan.attachments.length ? { attachments: plan.attachments } : {}),
+            // AL1: every turn of a goal task runs the same check in the workspace it worked in.
+            ...(asObject(row.goal) ? { goal: asObject(row.goal) } : {}),
+        }));
+    }
+
+    /**
+     * Stop the running attempt: the outcome is stopped and nothing carries it on. The task's row is locked, so a stop
+     * and a follow-up never race.
+     */
+    async function stopTask(row) {
+        if (!row || !row.id) return { error: 'no such task' };
+        const attempts = await attemptStore.list(row.id);
+        const running = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
+        if (row.job_id && !TERMINAL.has(row.state)) {
+            try { await run.cancel(row.job_id, who(row)); } catch (e) { log.warn(`[Codes] stop ${row.id}: ${e.message}`); }
+        }
+        const stopped = await store.tx(async () => {
+            const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
+            if (!current) return { error: 'no such task' };
+            if (TERMINAL.has(current.state) && current.outcome) return { error: 'the task has already ended', row: current };
+            const updated = await db.one(
+                `UPDATE run_tasks SET state = 'cancelled', outcome = 'stopped', outcome_note = $2,
+                    end_state = CASE WHEN goal IS NOT NULL THEN 'dropped' ELSE end_state END,
+                    finished_at = COALESCE(finished_at, $3::timestamptz), updated_at = $4 WHERE id = $1 RETURNING *`,
+                [row.id, 'the task was stopped on purpose', store.iso(), store.now()]);
+            await taskOutbox.emitTask(updated, current.state);
+            return { row: updated };
+        });
+        if (stopped.error) return stopped;
+        if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
+        return { row: stopped.row, attempt: running || null };
+    }
+
     async function latestProject(subject) {
         const row = await db.maybe('SELECT project_id FROM run_tasks WHERE subject = $1 ORDER BY created_at DESC LIMIT 1', [subject]);
         return row ? row.project_id : null;
@@ -208,14 +1352,34 @@ function createRunTasks({ store, run, config, log = console, sessions = null, ou
 
     function present(row) {
         const result = TERMINAL.has(row.state) ? presentResult(asObject(row.result)) : undefined;
+        const goal = asObject(row.goal);
+        const verdict = asObject(row.goal_verdict) || (goal ? asObject(goal.verdict) : null);
         return drop({
             id: row.id, state: STATES.has(row.state) ? row.state : 'failed', repo: String(row.repo).slice(0, 300), ref: row.ref || null,
             agent: row.agent || null, url: `${config.baseUrl}/run/tasks/${row.id}`, created_at: iso(row.created_at), updated_at: iso(row.updated_at),
             error: row.error ? String(row.error).slice(0, 1000) : null, result,
+            ...(row.model_plan ? { model_plan: asObject(row.model_plan) } : {}),
+            ...(row.preset ? { preset: row.preset } : {}),
+            ...(row.role_runs ? { role_runs: presentRoleRuns(row.role_runs) } : {}),
+            ...(goal ? { goal: { ...goal, ...(verdict ? { verdict } : {}) } } : {}),
         });
     }
 
-    return { start, refresh, applyJob, applyEvent, recordState, latestProject, present, who };
+    /**
+     * The environment one conductor turn runs with: the person's own plan login when the harness has one, else a
+     * short-lived run token for its provider (the same funding a coding task gets). `mode` is kept on the attempt.
+     */
+    async function fundTurn({ subject, taskId, attemptId = null, agent = null }) {
+        return await attemptEnv({ subject, taskId, attemptId, agent, budget: null });
+    }
+
+    return {
+        start, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
+        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn,
+        attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
+        messageTask, pendingMessages,
+        setForge(f) { forge = f || null; },
+    };
 }
 
-module.exports = { createRunTasks, presentResult, TERMINAL, STATE_LABEL, STATES, RANK, STALE_MS, sessionLogOf, errorOf, asObject };
+module.exports = { createRunTasks, presentResult, TERMINAL, STATE_LABEL, STATES, RANK, STALE_MS, sessionLogOf, errorOf, asObject, ATTEMPT_STATE, reasonOf, usageOf };

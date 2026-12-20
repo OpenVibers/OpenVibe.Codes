@@ -7,7 +7,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visib
 .skip { position: absolute; left: -9999px; }
 .skip:focus { left: 16px; top: 8px; background: var(--bg-card, #131c2e); padding: 8px 12px; z-index: 10; }
 .account-bar { max-width: 1040px; margin: 0 auto; padding: 6px 16px 0; text-align: right; font-size: 14px; color: var(--text-secondary, #96a7c2); }
-.page { max-width: 1040px; margin: 0 auto; padding: 16px 16px 64px; min-height: 60vh; }
+.page { max-width: 1040px; margin: 0 auto; padding: 12px 16px 64px; min-height: 60vh; }
 h1 { font-size: 1.8rem; line-height: 1.2; margin: 1rem 0 .6rem; overflow-wrap: anywhere; }
 h1 small { font-size: .95rem; color: var(--text-secondary, #96a7c2); font-weight: 400; }
 h2 { font-size: 1.3rem; margin: 1.8rem 0 .5rem; }
@@ -16,7 +16,7 @@ h3 { font-size: 1.08rem; margin: 1.2rem 0 .4rem; }
 .muted { color: var(--text-muted, #7386a3); }
 .small { font-size: .85rem; }
 .versions { color: var(--text-secondary, #96a7c2); font-size: .9rem; }
-.crumbs { font-size: .9rem; color: var(--text-muted, #7386a3); margin: 8px 0; overflow-wrap: anywhere; }
+.crumbs { font-size: .9rem; color: var(--text-muted, #7386a3); margin: 0 0 10px; overflow-wrap: anywhere; }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .88em; }
 code { overflow-wrap: anywhere; }
 pre { background: var(--bg-secondary, #0f1729); border: 1px solid var(--border, #1f2d47); border-radius: 8px; padding: 10px 12px; overflow-x: auto; white-space: pre; }
@@ -36,9 +36,9 @@ ul.cards li { border: 1px solid var(--border, #1f2d47); border-radius: 10px; pad
 ul.cards span { color: var(--text-secondary, #96a7c2); font-size: .9rem; }
 ol.steps li { margin: .4rem 0; }
 .badge { display: inline-block; font-size: .75rem; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border-light, #2c3d5c); white-space: nowrap; }
-.badge.ok { border-color: var(--success, #22c55e); color: var(--success-text, var(--success, #22c55e)); }
-.badge.warn { border-color: var(--warning, #f59e0b); color: var(--warning-text, var(--warning, #f59e0b)); }
-.badge.bad { border-color: var(--error, #ef4444); color: var(--error-text, var(--error, #ef4444)); }
+.badge.ok { border-color: color-mix(in srgb, var(--success, #22c55e) 45%, transparent); color: var(--success-text, var(--success, #22c55e)); }
+.badge.warn { border-color: color-mix(in srgb, var(--warning, #f59e0b) 45%, transparent); color: var(--warning-text, var(--warning, #f59e0b)); }
+.badge.bad { border-color: color-mix(in srgb, var(--error, #ef4444) 45%, transparent); color: var(--error-text, var(--error, #ef4444)); }
 /* API explorer: one block per route, the method as a badge */
 .api-op { border: 1px solid var(--border, #1f2d47); border-radius: 10px; padding: 10px 14px; margin: 12px 0; background: var(--bg-card, #131c2e); scroll-margin-top: 72px; }
 .api-op h3 { margin: 0 0 4px; font-size: 1rem; overflow-wrap: anywhere; }
@@ -48,7 +48,7 @@ ol.steps li { margin: .4rem 0; }
 .badge.method-delete { border-color: var(--error, #ef4444); color: var(--error-text, var(--error, #ef4444)); }
 .notice, .problem, .result { border-left: 3px solid var(--info, #38bdf8); padding: 8px 12px; margin: 12px 0; background: var(--bg-card, #131c2e); border-radius: 0 8px 8px 0; }
 .notice.ok, .result.ok { border-left-color: var(--success, #22c55e); }
-.notice.warn { border-left-color: var(--warning, #f59e0b); }
+.notice.warn { border-left-color: color-mix(in srgb, var(--warning, #f59e0b) 60%, transparent); }
 .notice.bad, .problem, .result.bad { border-left-color: var(--error, #ef4444); }
 .problem p, .result p, .notice p { margin: .3rem 0; }
 button, .button { font: inherit; display: inline-block; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border-light, #2c3d5c); background: var(--bg-tertiary, #172238); color: var(--text-primary, #e6edf7); cursor: pointer; text-decoration: none; }
@@ -63,6 +63,7 @@ form.stack button { align-self: flex-start; }
 form.inline-form { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 2px 0; }
 form.inline-box { border: 1px solid var(--border, #1f2d47); border-radius: 8px; padding: 10px 12px; }
 fieldset { border: 1px solid var(--border, #1f2d47); border-radius: 8px; display: flex; flex-direction: column; gap: 6px; }
+.field { display: flex; flex-direction: column; gap: 4px; }
 .secret-box { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--warning, #f59e0b); border-radius: 10px; padding: 12px 14px; max-width: 760px; }
 .secret-box label { display: flex; flex-direction: column; gap: 4px; }
 .secret-box input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; width: 100%; }
@@ -78,6 +79,7 @@ meter.headroom { width: 8rem; max-width: 100%; vertical-align: middle; }
 /* The home page's showcase sections (openvibe-shared/showcase.css) sit inside .page, which has its own gutter. */
 .page .sc-hero, .page .sc-sec, .page .sc-cta { padding-left: 0; padding-right: 0; }
 .page .sc-ic .ov-icon { --ovi-size: 28px !important; }
+.page>.ov-shipped-home{box-sizing:border-box;max-width:1040px;margin:32px auto 0;padding-inline:max(16px,env(safe-area-inset-left,0px)) max(16px,env(safe-area-inset-right,0px))}
 .codes-hero-code { margin: 0; padding: 16px; border-radius: 14px; border: 1px solid var(--border, #1f2d47); background: var(--bg-primary, #0a0f1c); font-size: 13px; line-height: 1.6; overflow: auto; }
 
 
@@ -118,3 +120,45 @@ meter.headroom { width: 8rem; max-width: 100%; vertical-align: middle; }
 
 /* Touch targets on phones (fleet audit 2026-10-29): the touch-only hit area for this group. Nothing moves with a mouse. */
 @media (pointer: coarse) { .codes-faq details > summary { min-height: 44px; } }
+
+/* Tables on a phone (phone sweep, 2026-11-01): a table of three columns or more whose cells name their column (data-label) shows each row as a card, the first
+   cell its title and every other cell named by its column (html.js gives each cell its data-label). Narrower tables
+   stay tables. Nothing is left out and nothing scrolls sideways. */
+@media (max-width: 640px) {
+    .table-wrap:has(> table thead th:nth-child(3)):has(> table td[data-label]) { overflow: visible; }
+    .table-wrap > table:has(thead th:nth-child(3)):has(td[data-label]) { display: block; }
+    .table-wrap > table:has(thead th:nth-child(3)):has(td[data-label]) thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    .table-wrap > table:has(thead th:nth-child(3)):has(td[data-label]) tbody { display: grid; gap: 10px; }
+    .table-wrap > table:has(thead th:nth-child(3)):has(td[data-label]) tr { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid var(--border, #1f2d47); border-radius: 14px; background: var(--bg-card, var(--bg-secondary, #101828)); }
+    .table-wrap > table:has(thead th:nth-child(3)):has(td[data-label]) td { display: block; min-width: 0; padding: 0; border: 0; overflow-wrap: anywhere; }
+    .table-wrap > table:has(thead th:nth-child(3)):has(td[data-label]) td:first-child { font-weight: 700; color: var(--text-primary, #e6edf7); }
+    .table-wrap > table:has(thead th:nth-child(3)):has(td[data-label]) td[data-label]:not(:first-child)::before { content: attr(data-label); display: block; margin-bottom: 2px; font-size: 12px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--text-muted, #7386a3); }
+    .table-wrap > table:has(thead th:nth-child(3)):has(td[data-label]) td:empty { display: none; }
+}
+/* Design rule 201: the intro is one line on a computer, at most two on a phone. */
+/* Intros are never clamped on a phone: they wrap (design rule never-hide-content; UI notes 274 and 153, 12-09). */
+/* Design rule 201 (the owner, 11-14): a page starts within 12 px of the bar, 8 px on a phone. */
+@media (max-width: 640px) { .page { padding-top: 8px; } }
+
+/* A command people copy: it wraps inside its box (the install command ran past the phone's edge, UI note #45, 12-09)
+   and a Copy button sits under it where the clipboard works (js/copy.js). */
+.cmd { display: grid; gap: 8px; justify-items: start; margin: 0 0 14px; }
+.cmd pre { margin: 0; width: 100%; box-sizing: border-box; white-space: pre-wrap; }
+.cmd pre code { overflow-wrap: anywhere; }
+.cmd .copy { min-height: 40px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--border, #1f2d47); background: var(--bg-secondary, #0f1729); color: var(--text-primary, #e6edf7); font: inherit; font-weight: 600; cursor: pointer; }
+.cmd .copy:hover { border-color: var(--accent, #60a5fa); }
+
+
+@media (pointer: coarse) {
+  .skills-page .inline-form :is(input, select, button, .ov-sel),
+  .skills-page form.stack :is(input, select, textarea, button, .run-btn),
+  .skills-page .ov-sel { min-height: 44px !important; }
+  .skills-page form.stack label:has(input[type=checkbox]),
+  .skills-page .inline-form label:has(input[type=checkbox]) { min-height: 44px; align-items: center; }
+}
+
+/* Task 79 (12-16): at 320 px provider names in the agent cards wrap instead of cutting inside a label (#172). */
+.sc-card small { overflow-wrap: anywhere; }
+
+/* Task 119 (12-16): optional setup chips are visibly marked (#2240). */
+.c4-setup-chip-opt { margin-left: 2px; font-size: 12px; opacity: .78; }

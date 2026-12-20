@@ -48,24 +48,40 @@ function createRunClient({ config, fetchImpl = globalThis.fetch, now = () => Dat
         if (!res.ok) throw new RunError(res.status, (doc && doc.code) || 'run.error', (doc && (doc.detail || doc.title)) || `Run answered ${res.status}`);
         return doc;
     }
-    /** A coding job for `subject` in `project`, only on that person's own machine. */
-    async function submit({ subject, project, args, key }) {
+    /**
+     * A coding job for `subject` in `project`, only on that person's own machine. A conductor's turn asks for more: its
+     * wall time (a session that works through a plan), its TTL and its own memory, all bounded here; and when its
+     * machine is known (`node`, the OpenVibe.Bot device id `dev_…`), the job is pinned to it (contracts 0.250.0): Run
+     * runs it nowhere else, and refuses it `409 run.job.node_offline` when the machine is away.
+     */
+    async function submit({ subject, project, args, key, limits = null, ttlMs = null, node = null }) {
+        const wall = Math.max(1000, Math.min(90 * 60_000, Number(limits && limits.wall_ms) || Number(args && args.limits && args.limits.ms) || 30 * 60_000));
         const body = {
             class: 'code', artifact: { name: 'openvibe-codes', version: JOB_PROTOCOL }, args,
-            limits: { wall_ms: 30 * 60_000, cpu_ms: 30 * 60_000, mem_bytes: 4 * 1024 ** 3 },
-            ttl_ms: 45 * 60_000, egress: 'public',
+            limits: {
+                wall_ms: wall,
+                cpu_ms: Math.max(1000, Math.min(90 * 60_000, Number(limits && limits.cpu_ms) || wall)),
+                mem_bytes: Math.max(1024 ** 2, Math.min(16 * 1024 ** 3, Number(limits && limits.mem_bytes) || 4 * 1024 ** 3)),
+            },
+            ttl_ms: Math.max(60_000, Math.min(86_400_000, Number(ttlMs) || 45 * 60_000)),
+            egress: 'public',
             requirements: { kind: 'run.code', mobility: 'job', latency_class: 'background', objective: 'balanced', trust: ['user-owned'] },
+            // The machine the job runs on, pinned: a conductor's folder and memory are there (Codes C9c). Absent, Run
+            // places the job where it fits, as before.
+            ...(node ? { node: String(node).slice(0, 64) } : {}),
         };
         const out = await call('POST', '/api/v1/jobs', { subject, project, body, key });
         return out.job;
     }
     const read = (jobId, who) => call('GET', `/api/v1/jobs/${encodeURIComponent(jobId)}`, who);
     const cancel = (jobId, who) => call('POST', `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, who);
+    /** What the person typed to their running job (Run's job_stdin, 2026-11-16): a sign-in's code. → { job_id, sent } */
+    const stdin = (jobId, who, input) => call('POST', `/api/v1/jobs/${encodeURIComponent(jobId)}/stdin`, { ...who, body: input });
     async function streamUrl(jobId, who) {
         const t = await call('POST', `/api/v1/jobs/${encodeURIComponent(jobId)}/stream/ticket`, who);
         return `${base}/api/v1/jobs/${encodeURIComponent(jobId)}/stream?ticket=${encodeURIComponent(t.ticket)}`;
     }
-    return { submit, read, cancel, streamUrl, enabled: !!tokens };
+    return { submit, read, cancel, stdin, streamUrl, enabled: !!tokens };
 }
 
 module.exports = { createRunClient, RunError, SCOPE };

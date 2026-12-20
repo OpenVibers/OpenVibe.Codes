@@ -1,9 +1,9 @@
 # engine/
 
 The agent engine: the pieces of the private agent portal (learned in production, on this workstation, since June 2026)
-that every Codes surface shares — the CLI on a Node, the hosted runner and, until it retires, the portal itself.
+that every Codes surface shares — the CLI on a Link, the hosted runner and, until it retires, the portal itself.
 
-CommonJS, Node 22, no dependencies.
+CommonJS, Link 22, no dependencies.
 
 ```js
 const engine = require('./engine');
@@ -13,6 +13,60 @@ engine.outcome(attempts);                                            // { state,
 ```
 
 ## The modules
+
+### `adapters/` — every harness Codes can run, with the portal's argv and environment
+
+Six harnesses, each one the portal's runner script, ported: `claude-code` and `claude-other` (Claude Code, and Claude
+Code on another provider with the cm-style environment), `codex`, `command-code`, `opencode`, `minimax-code`, `muse` and `antigravity` (Antigravity CLI). An
+adapter says how its CLI is started (the argv and the environment — the portal's, not a guess), how what it prints is
+read into the one transcript shape (the portal's feed converters), and what its reasoning levels are.
+
+```js
+const { adapterFor } = require('./engine/adapters');
+
+adapterFor('codex').build({ prompt, cwd, model: 'gpt-5-codex', effort: 'medium', permission: 'edit' });
+// → { cmd: 'codex', argv: ['exec', '--json', '--skip-git-repo-check', '-C', cwd, '-s', 'workspace-write', …], env: {}, stdin: prompt }
+```
+
+The effort is fitted to the harness, never handed over as it came: the 2026-10-29 incident killed a job that copied
+Codex's "medium" to Command Code, which accepts off, low, high and max.
+
+The harness's own turn cap and wall clock follow the task's limits (`budget.caps()`): 25 turns above the step limit and
+5 minutes past the time limit, or 100000 / no timer when the owner set none. `claude-code` and `command-code` carry it
+as `--max-turns`, `minimax-code` as `--max-steps` and `--timeout`; every adapter is stopped by the same wall clock in
+`runCli()`. Claude Code also gets `mcp__ov_know` when the machine has the shared Know MCP server registered.
+
+### `jobrunner.js` — one attempt of one harness, the way the portal runs one
+
+The prompt is assembled (`prompt.js`), the harness is started (`adapters/`), what it prints goes through the transcript
+normaliser (`transcript.js`) into job lines (`joblines.js`), and a budget stop buys one wrap-up turn on the same session
+(`budget.js`).
+
+### `prompt.js` — the prompt every job gets
+
+The git rule, the house rules, the lessons, the repo digest (`repomap.js`), then the brief. The lessons come from the
+shared Know store's own `recall()` (the portal's `know/lessons.js`; on a Link its path is configuration —
+`CODES_KNOW_LESSONS` — never a hard-coded home). A store that cannot be read gives no lessons, not an error.
+
+### `logins.js` — what this machine has
+
+Each CLI: installed, signed in, and the limit windows it can read. Nothing else: no key, no token, no account name.
+
+### `runtime.js` — what each harness can actually do
+
+The runtime capability manifest: terminal-status quality, steering, checkpointing, subagent lifecycle, context
+handoff and where the permission boundary is enforced, per harness, as data. Every offer carries the fields as
+`harness:<field>-<value>` capabilities (`server/domain/harness-placement.js`), so a task requires what it needs and
+the router excludes the rest with a reason instead of a provider-name check. `pick()` also takes `needs` and skips a
+ladder rung whose harness does not declare it. `[docs/harness-runtime.md](../docs/harness-runtime.md)` has the table.
+
+```js
+const runtime = require('./engine/runtime');
+
+runtime.fits('cm', { subagents: 'native' });   // true
+runtime.fits('mm', { subagents: 'native' });   // false: MiniMax Code declares no subagents
+runtime.capabilities(runtime.forHarness('codex'));
+```
 
 ### `router.js` — what kind of task is this, and which runner may take it
 
@@ -43,7 +97,11 @@ The ladder is the portal's, so the portal's jobs keep their routing. Codes suppl
 
 Pure: it takes the attempts and returns the outcome and the next step. It never reads a log folder, a marker file or a
 process table — the caller passes the data in. The failure reasons are the portal's: `limit`, `auth`, `capacity`,
-`refused`, `error`, `budget`, `stopped`, `crash`, `timeout`, `incomplete`, `context`, `hung`.
+`refused`, `error`, `budget`, `stopped`, `crash`, `timeout`, `incomplete`, `context`, `hung`, `turns`.
+
+A harness that stops at its own turn cap (`max_turns`, `error_max_turns`, `turn limit_exceeded`) is `turns`: the next
+step is `continue` in the same session on the same harness, never `switch`. Only when there is no session to resume may
+another runner take it. A continuation of an attempt the owner settled (Fine / Mark handled) is never switched.
 
 An attempt is `{ key, runner, name, runnerName, status, updated, error, next, prev, parent, resolvedNote, stopped, budget, wrapUp, facts }`.
 
@@ -70,11 +128,16 @@ Three limits: steps (tool calls), minutes (wall clock) and dollars. A limit that
 price is never a zero budget. The first limit reached wins. Steps and minutes buy **one** wrap-up turn, so the work
 already done lands; dollars stay a hard stop.
 
-Public: `limitsFor(cfg, runner, override)`, `evaluate(used, limits)`, `state(status)`, `wrapUp(hit, opts)`,
-`wrapUpPrompt(hit)`, `STATES`.
+Public: `limitsFor(cfg, runner, override)`, `caps(limits)`, `evaluate(used, limits)`, `state(status)`,
+`wrapUp(hit, opts)`, `wrapUpPrompt(hit)`, `STATES`.
 
 ```js
-const { evaluate, wrapUp } = require('./engine/budget');
+const { evaluate, caps, wrapUp } = require('./engine/budget');
+
+caps({ steps: 350, minutes: 45 });
+// { maxTurns: 375, timeoutMs: 3000000, timeout: '50m' }
+caps({ steps: null, minutes: null });
+// { maxTurns: 100000, timeoutMs: 0, timeout: '100000m' } — no limit means none
 
 evaluate({ steps: 120, minutes: 30, usd: 1.2 }, { steps: 100, minutes: 60, usd: 5 });
 // { hit: 'steps', limits: { steps: 100, minutes: 60, usd: 5 }, used: { steps: 120, minutes: 30, usd: 1.2 } }
@@ -169,6 +232,60 @@ const { failureError } = require('./engine/runerror');
 
 failureError('{"type":"result","is_error":true,"result":"API Error: usage limit reached"}', '');
 // 'API Error: usage limit reached'
+```
+
+### `finding.js` — one finding, and the evidence bar it must meet
+
+The `agent.finding@1` shape (OpenVibe.Contracts), validated here because Codes is the producer. The verdict is the
+evidence bar, not the severity: `confirmed` needs the split severity (likelihood, impact, overall never above impact)
+and a confidence with its reason; `needs_validation` is a lead with a claimed cause, exact blockers and a local or
+deployment plan, and no severity; `rejected` carries its reason. `findingId(file, text)` is the stable identity from the
+repository-relative file and the whitespace-normalised, lowercased text, so re-wrapping keeps the id.
+
+```js
+const { findingId, validate, isLead } = require('./engine/finding');
+
+findingId('server/x.js', 'The  cache NEVER expires');   // 'server/x.js:the cache never expires'
+validate({ verdict: 'confirmed', /* … */ });
+// { valid: false, errors: ['a confirmed finding needs severity', …] }
+isLead({ verdict: 'needs_validation' });                // true
+```
+
+### `findings.js` — a review that remembers what it already said
+
+The review's ledger across revisions. `parse(text)` reads the findings of a JSON answer (or the older numbered
+`VERDICT: FIX` bullets); `merge(prior, current)` reconciles them into ACTIVE/RESOLVED records and counts what was
+addressed, reappeared, is still open and is new; `priorBrief(records)` is the compact block a re-review prompt gets;
+`lifecycleLine()` is the one line a person reads. The resolved set is capped, and an approval is an empty list — no
+synthetic "no issues" finding.
+
+```js
+const { fromReview, priorBrief, lifecycleLine } = require('./engine/findings');
+
+const first = fromReview('{"verdict":"changes_requested","findings":[{"file":"a.js","line":1,"text":"it races"}]}');
+const again = fromReview('{"verdict":"approved","findings":[]}', first.findings);
+// again.line = 'Findings: 1 addressed, 0 reappeared, 0 still open, 0 new'
+```
+
+### `skills.js` — metadata always, the procedure only when the task matches
+
+A skill is a folder with a `SKILL.md` under `.openvibe/skills`, `.claude/skills`, `.agents/skills` or `skills`. The
+frontmatter is small and deliberate: `name`, `description`, `invocation` (`model` or `user`), `when_to_use`,
+`references`, `scripts`. `index(root)` reads every skill and validates it — a 500-line body cap, the name against its
+folder, every `references/…` and `scripts/…` pointer really inside the folder — and a broken skill is reported, never
+prompted from. `brief(skills, { prompt })` always lists the metadata, loads the body only for a skill the task names or
+its when-to-use words match (at most three, 24,000 characters), and names the reference and script files instead of
+pasting them; a `user` skill waits for its name. The harness jobs opt in with `"skills": true` (or
+`CODES_SKILLS_LOADER=1`), so an existing prompt does not change.
+
+```js
+const skills = require('./engine/skills');
+
+const { skills: found } = skills.index(cwd);
+const { block } = skills.brief(found, { prompt: job.prompt, root: cwd });
+// '## Skills in this repository' + one metadata line per skill + the triggered bodies
+skills.load(found[0]);                         // the body, on demand
+skills.readReference(found[0], 'references/traps.md');
 ```
 
 ## Tests

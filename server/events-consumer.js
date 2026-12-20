@@ -15,7 +15,11 @@
  * backoff; it is off without EVENTS_URL/CODES_EVENTS_SECRET/the OAuth client secret, under CODES_DRILL, or when
  * CODES_EVENTS_SUBSCRIBE=0.
  *
- *   const consumer = createEventsConsumer({ config, store, tasks, run, accountData, accountSend, log });
+ *   github.check.completed | github.pr.updated | github.pr.commented
+ *                         GitHub webhooks through OpenVibe.Events (AL5): routed to the pr-bindings (server/domain/
+ *                         pr-bindings.js), which wake the bound ticket's worker. The inbox dedupes redeliveries.
+ *
+ *   const consumer = createEventsConsumer({ config, store, tasks, run, accountData, accountSend, bindings, log });
  *   app.use('/internal/events', consumer.router);
  */
 const express = require('express');
@@ -27,7 +31,9 @@ const { TERMINAL, STATES } = require('./domain/run-tasks');
 const RUN_TOPICS = Object.freeze([
     'run.job.queued', 'run.job.started', 'run.job.succeeded', 'run.job.failed', 'run.job.cancelled', 'run.job.expired',
 ]);
-const TOPICS = Object.freeze([...RUN_TOPICS, ...accountDataLib.TOPICS]);
+/** GitHub through OpenVibe.Events (AL5): one envelope per pull request (server/github.js there). */
+const GITHUB_TOPICS = Object.freeze(['github.check.completed', 'github.pr.updated', 'github.pr.commented']);
+const TOPICS = Object.freeze([...RUN_TOPICS, ...accountDataLib.TOPICS, ...GITHUB_TOPICS]);
 const EVENT_ID_RE = /^evt_[0-9A-HJKMNP-TV-Z]{26}$/;
 const JOB_RE = /^job_[0-9A-HJKMNP-TV-Z]{26}$/;
 const STATE_OF_TOPIC = {
@@ -42,7 +48,7 @@ function errorText(error) {
     return null;
 }
 
-function createEventsConsumer({ config, store, tasks, run, accountData, accountSend = null, log = console, now = store.now }) {
+function createEventsConsumer({ config, store, tasks, run, accountData, accountSend = null, bindings = null, races = null, log = console, now = store.now }) {
     const db = store.db;
     const secrets = (config.events && config.events.secrets ? config.events.secrets : []).filter((x) => typeof x === 'string' && x.length >= 32);
     const stats = { received: 0, applied: 0, duplicates: 0, ignored: 0, refused: 0, failed: 0, last_at: null };
@@ -67,7 +73,30 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
         const seen = await db.maybe('SELECT task_id FROM codes_events_inbox WHERE event_id = $1', [event.event_id]);
         if (seen) return { duplicate: true, outcome: null, task_id: seen.task_id || undefined };
         const row = await db.maybe('SELECT * FROM run_tasks WHERE job_id = $1', [jobId]);
-        if (!row) return await ignore(event, 'ignored:not_a_codes_task');
+        if (!row) {
+            // A race's check job is its own row (codes_race_checks), never a person's task: its run.job.* events
+            // land on the race's test_suite judgement instead.
+            if (!races) return await ignore(event, 'ignored:not_a_codes_task');
+            const check = await db.maybe('SELECT * FROM codes_race_checks WHERE job_id = $1', [jobId]);
+            if (!check) return await ignore(event, 'ignored:not_a_codes_task');
+            const requester = payload.requester && typeof payload.requester === 'object' ? payload.requester.id : null;
+            if (requester && requester !== check.subject) return await ignore(event, 'ignored:another_subject', check.id);
+            if (payload.project_id && payload.project_id !== check.project_id) return await ignore(event, 'ignored:another_project', check.id);
+            let job = null;
+            if (TERMINAL.has(state)) job = await run.read(jobId, { subject: check.subject, project: check.project_id });
+            const applied = await store.tx(async () => {
+                const inserted = await db.maybe(
+                    `INSERT INTO codes_events_inbox (event_id, event_type, task_id, outcome, processed_at)
+                     VALUES ($1, $2, $3, $4, $5::timestamptz) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,
+                    [event.event_id, event.event_type, check.id, state, store.iso()],
+                );
+                if (!inserted) return { duplicate: true, outcome: null, task_id: check.id };
+                await races.applyCheck(check, { state, job, error: errorText(payload.error) });
+                await db.exec('UPDATE codes_events_inbox SET outcome = $2 WHERE event_id = $1', [event.event_id, state]);
+                return { duplicate: false, outcome: state, task_id: check.id };
+            });
+            return applied;
+        }
         const requester = payload.requester && typeof payload.requester === 'object' ? payload.requester.id : null;
         if (requester && requester !== row.subject) return await ignore(event, 'ignored:another_subject', row.id);
         if (payload.project_id && payload.project_id !== row.project_id) return await ignore(event, 'ignored:another_project', row.id);
@@ -77,7 +106,7 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
         let job = null;
         if (TERMINAL.has(state)) job = await run.read(jobId, tasks.who(row));
 
-        return await store.tx(async () => {
+        const applied = await store.tx(async () => {
             const inserted = await db.maybe(
                 `INSERT INTO codes_events_inbox (event_id, event_type, task_id, outcome, processed_at)
                  VALUES ($1, $2, $3, $4, $5::timestamptz) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,
@@ -90,6 +119,13 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
             await db.exec('UPDATE codes_events_inbox SET outcome = $2 WHERE event_id = $1', [event.event_id, state]);
             return { duplicate: false, outcome: state, task_id: row.id };
         });
+        // The attempt ended: the engine decides what happens next. It runs outside the transaction, because a
+        // follow-up starts a Run job. A failure here is logged, not fatal: the delivery is applied, and the decision
+        // is made again by the fallback (the read of Run after 10 quiet minutes).
+        if (!applied.duplicate) {
+            try { await tasks.afterEnd(applied.task_id); } catch (err) { log.warn(`[Codes] task ${applied.task_id} decision failed: ${err.message}`); }
+        }
+        return applied;
     }
 
     const router = express.Router();
@@ -121,6 +157,49 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
             return res.json({ event_id: event.event_id, outcome });
         }
 
+        if (GITHUB_TOPICS.includes(event.event_type)) {
+            // A ticket follows its pull request (AL5). The inbox claims the id first: a redelivery answers
+            // duplicate, and the wake below runs once.
+            const seen = await db.maybe('SELECT task_id, outcome FROM codes_events_inbox WHERE event_id = $1', [event.event_id]);
+            if (seen) { stats.duplicates++; return res.json({ event_id: event.event_id, duplicate: true, outcome: null }); }
+            // A merge is also a race's implicit judgement (a Codes race that opened both pull requests): it goes to
+            // the same bench.match@1 id, whether or not the task has an AL5 binding.
+            let raceResult = null;
+            if (races) {
+                try { raceResult = await races.handleGithubEvent(event); }
+                catch (err) { log.warn(`[Codes] race judgement for ${event.event_id} failed: ${String(err && err.message).slice(0, 200)}`); }
+            }
+            if (!bindings) {
+                const outcome = raceResult && String(raceResult.outcome).startsWith('race:') ? raceResult.outcome : 'ignored:no_bindings';
+                const result = await ignore(event, outcome);
+                if (result.duplicate) stats.duplicates++; else stats.ignored++;
+                return res.json({ event_id: event.event_id, duplicate: result.duplicate, outcome: result.outcome,
+                    ...(raceResult && raceResult.race_ids && raceResult.race_ids.length ? { races: raceResult.race_ids } : {}) });
+            }
+            let result;
+            try {
+                result = await store.tx(async () => {
+                    const inserted = await db.maybe(
+                        `INSERT INTO codes_events_inbox (event_id, event_type, task_id, outcome, processed_at)
+                         VALUES ($1, $2, NULL, 'wake', $3::timestamptz) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,
+                        [event.event_id, event.event_type, store.iso()],
+                    );
+                    if (!inserted) return { duplicate: true, outcome: null, task_ids: [], followed_up: [] };
+                    const r = await bindings.handleGithubEvent(event);
+                    await db.exec('UPDATE codes_events_inbox SET outcome = $2 WHERE event_id = $1', [event.event_id, r.outcome]);
+                    return { duplicate: false, ...r };
+                });
+            } catch (err) {
+                stats.failed++;
+                log.error(`[Codes] github event ${event.event_id} (${event.event_type}) failed:`, err.message);
+                return problem(503, 'codes.event_failed', 'processing failed; it will be retried');
+            }
+            if (result.duplicate) { stats.duplicates++; return res.json({ event_id: event.event_id, duplicate: true, outcome: null }); }
+            if (String(result.outcome).startsWith('ignored:')) stats.ignored++; else stats.applied++;
+            return res.json({ event_id: event.event_id, duplicate: false, outcome: result.outcome, ...(result.followed_up && result.followed_up.length ? { task_ids: result.followed_up } : {}),
+                ...(raceResult && raceResult.race_ids && raceResult.race_ids.length ? { races: raceResult.race_ids } : {}) });
+        }
+
         if (!RUN_TOPICS.includes(event.event_type)) {
             const result = await ignore(event, 'ignored:type');
             if (result.duplicate) stats.duplicates++; else stats.ignored++;
@@ -138,7 +217,7 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
         return res.json({ event_id: event.event_id, duplicate: false, outcome: result.outcome, ...(result.task_id ? { task_id: result.task_id } : {}) });
     });
 
-    return { router, topics: TOPICS, runTopics: RUN_TOPICS, stats: () => ({ ...stats, enabled: secrets.length > 0 }) };
+    return { router, topics: TOPICS, runTopics: RUN_TOPICS, githubTopics: GITHUB_TOPICS, stats: () => ({ ...stats, enabled: secrets.length > 0 }) };
 }
 
 /** Create any missing subscription for `topics` at Events (idempotent; retried in the background at boot). */
@@ -179,7 +258,7 @@ function startSubscriptions(opts = {}) {
             if (mine.some((s) => s.topic_pattern === topic)) continue;
             const r = await call('POST', '/api/v1/subscriptions', { topic_pattern: topic, endpoint, secret });
             if (!r.ok && r.status !== 409) throw new Error(`subscribing to ${topic}: ${r.status} ${r.body.code || ''}`);
-            if (r.ok) log.log(`[Events consumer] subscription created: ${r.body.id} (${topic} → ${endpoint})`);
+            if (r.ok) log.log(`[Events consumer] subscription created: ${r.body.id} (${topic} to ${endpoint})`);
         }
     };
     const delays = [0, 10_000, 60_000, 5 * 60_000, 15 * 60_000];
@@ -199,4 +278,4 @@ function startSubscriptions(opts = {}) {
     return { topics, endpoint, stop() { stopped = true; if (timer) clearTimeout(timer); timer = null; } };
 }
 
-module.exports = { createEventsConsumer, startSubscriptions, RUN_TOPICS, TOPICS, EVENT_ID_RE };
+module.exports = { createEventsConsumer, startSubscriptions, RUN_TOPICS, GITHUB_TOPICS, TOPICS, EVENT_ID_RE };

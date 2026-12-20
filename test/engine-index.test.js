@@ -11,10 +11,10 @@ const DIR = path.join(__dirname, '..', 'engine');
 
 (async () => {
     await check('the engine exports every module and the names a caller wants', () => {
-        for (const name of ['router', 'chain', 'budget', 'transcript', 'effort', 'scope', 'runerror']) {
+        for (const name of ['router', 'chain', 'budget', 'transcript', 'effort', 'scope', 'runerror', 'proof', 'review']) {
             assert.ok(engine[name], `${name} is exported`);
         }
-        for (const name of ['classify', 'pick', 'outcome', 'nextStep', 'evaluate', 'limitsFor', 'parse', 'parseText', 'fitEffort', 'pickModel']) {
+        for (const name of ['classify', 'pick', 'outcome', 'nextStep', 'evaluate', 'limitsFor', 'caps', 'parse', 'parseText', 'fitEffort', 'pickModel']) {
             assert.equal(typeof engine[name], 'function', `${name} is a function`);
         }
     });
@@ -27,7 +27,7 @@ const DIR = path.join(__dirname, '..', 'engine');
             for (const m of source.matchAll(/require\('([^']+)'\)/g)) {
                 const name = m[1];
                 if (name.startsWith('.')) continue;
-                assert.ok(builtins.has(name.replace(/^node:/, '')), `${file} requires ${name}, which is not a node builtin`);
+                assert.ok(builtins.has(name.replace(/^link:/, '')), `${file} requires ${name}, which is not a node builtin`);
             }
         }
     });

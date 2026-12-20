@@ -7,9 +7,10 @@
  */
 const assert = require('assert');
 const http = require('http');
-const { createNetworkSender } = require('openvibe-sdk/account-data');
+const { createNetworkSender, uncovered } = require('openvibe-sdk/account-data');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
 const { ids } = require('openvibe-contracts');
+const { TABLES, TASK_KEYED, EXEMPT } = require('../server/account-data');
 const { boot, check, done } = require('./helpers/boot');
 
 const SECRET = `whsec_${'fixture'.repeat(6)}`;
@@ -36,10 +37,37 @@ async function startNetworkStub() {
     const db = t.ctx.store.db;
     const ada = ids.newId('user');
     const bo = ids.newId('user');
-    const task = (subject, prompt) => db.exec(`INSERT INTO run_tasks (id, subject, project_id, job_id, repo, prompt, state, result, created_at, updated_at)
-        VALUES ($1, $2, $3, $4, 'https://github.com/a/b', $5, 'succeeded', '{"ok":true}'::jsonb, 1, 2)`, [ids.newId('task').replace(/^[a-z]+_/, 'tsk_'), subject, ids.newId('project'), `job_${ids.ulid()}`, prompt]);
-    await task(ada, 'Ada’s task');
-    await task(bo, 'Bo’s task');
+    const task = async (subject, prompt) => {
+        const id = ids.newId('task').replace(/^[a-z]+_/, 'tsk_');
+        await db.exec(`INSERT INTO run_tasks (id, subject, project_id, job_id, repo, prompt, state, result, created_at, updated_at)
+            VALUES ($1, $2, $3, $4, 'https://github.com/a/b', $5, 'succeeded', '{"ok":true}'::jsonb, 1, 2)`, [id, subject, ids.newId('project'), `job_${ids.ulid()}`, prompt]);
+        return id;
+    };
+    const adaTask = await task(ada, 'Ada’s task');
+    const boTask = await task(bo, 'Bo’s task');
+    // Everything later stages keep about a person or their tasks (C2 attempts, C3 run tokens, C8 proof, C4b settings,
+    // the outbox, telemetry): each must leave with the person, and only theirs.
+    for (const [subject, taskId] of [[ada, adaTask], [bo, boTask]]) {
+        await db.exec("INSERT INTO codes_attempts (id, task_id, n, state, agent) VALUES ($1, $2, 1, 'done', 'codex')", [`att_${ids.ulid()}`, taskId]);
+        await db.exec("INSERT INTO codes_task_proof (id, task_id, attempt_n, n, kind, label, ok) VALUES ($1, $2, 1, 1, 'tests', 'tests', true)", [`prf_${ids.ulid()}`, taskId]);
+        await db.exec("INSERT INTO codes_run_tokens (id, task_id, subject, provider, jti, expires_at) VALUES ($1, $2, $3, 'openai', $4, now())", [`rtk_${ids.ulid()}`, taskId, subject, `jti_${ids.ulid()}`]);
+        // A race and its check row name the person too: the race is exported and erased, the check cascades with it.
+        const raceId = `rce_${ids.ulid()}`;
+        await db.exec("INSERT INTO codes_races (id, subject, project_id, repo, prompt, sides, shown, state, match_id, created_at, updated_at) VALUES ($1, $2, $3, 'https://github.com/a/b', $4, '[]'::jsonb, '[]'::jsonb, 'running', $5, 1, 2)",
+            [raceId, subject, ids.newId('project'), `${subject} race`, `mat_${ids.ulid()}`]);
+        await db.exec("INSERT INTO codes_race_checks (id, race_id, slot, subject, project_id, repo, ref, state, created_at, updated_at) VALUES ($1, $2, 'a', $3, $4, 'https://github.com/a/b', 'race/a', 'queued', 1, 2)",
+            [`rch_${ids.ulid()}`, raceId, subject, ids.newId('project')]);
+        await db.exec("INSERT INTO codes_user_settings (subject, default_agent) VALUES ($1, 'codex')", [subject]);
+        await db.exec("INSERT INTO codes_model_plans (subject, scope, plan) VALUES ($1, 'account', '{\"mode\":\"single\"}'::jsonb)", [subject]);
+        await db.exec("INSERT INTO codes_outbox (event_id, topic, subject, payload) VALUES ($1, 'codes.task.updated', $2, '{}'::jsonb)", [`evt_${ids.ulid()}`, subject]);
+        await db.exec("INSERT INTO telemetry_samples (at, service, operation, subject) VALUES (now(), 'codes', 'task.start', $1)", [subject]);
+        await db.exec("INSERT INTO codes_events_inbox (event_id, event_type, task_id) VALUES ($1, 'run.job.finished', $2)", [`evt_${ids.ulid()}`, taskId]);
+        await db.exec("INSERT INTO codes_notices (task_id, kind) VALUES ($1, 'done')", [taskId]);
+        await db.exec(`INSERT INTO codes_machine_fleet (subject, machine, name, agent, installed, signed_in, windows, online, reported_at)
+            VALUES ($1, 'dev_laptop', 'laptop', 'codex', true, true, '[]'::jsonb, true, now())`, [subject]);
+        await db.exec(`INSERT INTO codes_knowledge (id, subject, kind, text, repo, dedupe_key, created_at, updated_at, last_seen_at)
+            VALUES ($1, $2, 'lesson', $3, 'github.com/a/b', $4, 1, 1, 1)`, [`kn_${ids.ulid()}`, subject, `${subject} learned this (README.md)`, ids.ulid()]);
+    }
     const deliver = async (event, { secret = SECRET } = {}) => {
         const body = JSON.stringify({ event, seq: 1 });
         const res = await fetch(`${t.base}/internal/events`, { method: 'POST', body, headers: { 'Content-Type': 'application/json', ...(secret ? signDeliveryHeaders(body, secret) : {}) } });
@@ -48,6 +76,20 @@ async function startNetworkStub() {
     const ev = (id, type, payload) => ({ event_id: id, event_type: type, source: 'network', version: 1, timestamp: new Date().toISOString(), payload });
 
     try {
+        await check('every table that names a person is covered, task-keyed or exempted with a reason', async () => {
+            const missing = await uncovered(db, {
+                tables: TABLES,
+                taskKeyed: TASK_KEYED.map((k) => k.table),
+                exempt: {
+                    account_data_events: 'the ledger of requests itself: which export and deletion Codes applied',
+                    event_outbox: 'no person column (the SDK outbox keeps envelopes); dropped with the console in 0002 anyway',
+                    config_snapshots: 'D11 configuration revisions: created_by names the owner who changed a setting, not a person\'s account data',
+                    ...EXEMPT,
+                },
+            });
+            assert.deepStrictEqual(missing, [], `a table with a person column is neither covered nor exempted: ${missing.join(', ')}`);
+        });
+
         await check('an unsigned delivery is refused', async () => {
             const r = await deliver(ev(`evt_${ids.ulid()}`, 'network.account.deleted', { deletion_id: `del_${ids.ulid()}`, subject: ada, aliases: [] }), { secret: null });
             assert.strictEqual(r.status, 401);
@@ -64,6 +106,29 @@ async function startNetworkStub() {
             assert.strictEqual(file.content.length, 1);
             assert.strictEqual(file.content[0].prompt, 'Ada’s task');
             assert.deepStrictEqual(file.content[0].result, { ok: true });
+            for (const name of ['attempts.json', 'proof.json', 'settings.json', 'model-plans.json', 'run-tokens.json']) {
+                const f = part.body.files.find((x) => x.name === name);
+                assert.ok(f, `${name} is in the export`);
+                assert.strictEqual(f.content.length, 1, `${name} holds Ada’s row only`);
+            }
+            const tok = part.body.files.find((x) => x.name === 'run-tokens.json').content[0];
+            assert.ok(!('jti' in tok), 'a run token’s jti stays out of the export');
+            const telemetry = part.body.files.find((x) => x.name === 'telemetry.json');
+            assert.ok(telemetry, 'telemetry.json is in the export (the SDK covers the table)');
+            assert.strictEqual(telemetry.content.length, 1, 'Ada’s sample only');
+            assert.deepStrictEqual(Object.keys(telemetry.content[0]).sort(), ['at', 'latency_ms', 'operation', 'resource', 'service', 'status']);
+            const fleet = part.body.files.find((x) => x.name === 'fleet.json');
+            assert.ok(fleet, 'fleet.json is in the export');
+            assert.strictEqual(fleet.content.length, 1, 'Ada’s fleet only');
+            assert.strictEqual(fleet.content[0].agent, 'codex');
+            const kn = part.body.files.find((x) => x.name === 'knowledge.json');
+            assert.ok(kn, 'knowledge.json is in the export');
+            assert.strictEqual(kn.content.length, 1, 'Ada’s knowledge only');
+            assert.match(kn.content[0].text, /learned this \(README\.md\)/);
+            const races = part.body.files.find((x) => x.name === 'races.json');
+            assert.ok(races, 'races.json is in the export');
+            assert.strictEqual(races.content.length, 1, 'Ada’s race only');
+            assert.strictEqual(races.content[0].prompt, `${ada} race`);
         });
 
         await check('a deletion erases them, keeps everyone else’s, and confirms once', async () => {
@@ -76,6 +141,19 @@ async function startNetworkStub() {
             const confirmations = stub.calls.filter((c) => c.url === `/internal/account-deletions/${deletionId}/confirmations`);
             assert.strictEqual(confirmations.length, 1);
             assert.strictEqual(confirmations[0].body.erased.run_tasks, 1);
+            for (const [table, key, who] of [
+                ['codes_attempts', 'task_id', [boTask]], ['codes_task_proof', 'task_id', [boTask]], ['codes_events_inbox', 'task_id', [boTask]],
+                ['codes_notices', 'task_id', [boTask]], ['codes_machine_fleet', 'subject', [bo]],
+                ['codes_run_tokens', 'subject', [bo]], ['codes_user_settings', 'subject', [bo]], ['codes_model_plans', 'subject', [bo]], ['codes_outbox', 'subject', [bo]],
+                ['codes_knowledge', 'subject', [bo]],
+            ]) {
+                const left = (await db.many(`SELECT ${key} FROM ${table}`)).map((r) => r[key]);
+                assert.deepStrictEqual(left, who, `${table}: only Bo’s row is left`);
+            }
+            assert.deepStrictEqual((await db.many('SELECT subject FROM codes_races')).map((r) => r.subject), [bo], 'codes_races: only Bo’s race is left');
+            assert.deepStrictEqual((await db.many('SELECT subject FROM codes_race_checks')).map((r) => r.subject), [bo], 'codes_race_checks: Ada’s check cascaded with her race');
+            const samples = await db.many('SELECT subject FROM telemetry_samples ORDER BY subject NULLS FIRST');
+            assert.deepStrictEqual(samples.map((r) => r.subject), [null, bo], 'Ada’s telemetry sample stays, without her');
         });
     } finally {
         await t.close();

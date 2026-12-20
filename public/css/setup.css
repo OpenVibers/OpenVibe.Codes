@@ -1,0 +1,120 @@
+/* Codes' guided setup (/setup, 2026-11-03): the progress, the step chips, and each step's card. Loaded on /setup only. */
+.c4-setup{display:grid;grid-template-columns:minmax(0,1fr);gap:0;min-width:0}
+.c4-setup-head{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin:0 0 16px;min-width:0}
+.c4-setup-head .c4-title{margin:0}
+.c4-setup-progress{display:flex;align-items:center;gap:12px}
+.c4-setup-bar{flex:1;max-width:420px;height:8px;border-radius:99px;background:var(--c4-quiet-bg);overflow:hidden}
+.c4-setup-bar>span{display:block;height:100%;border-radius:99px;background:var(--c4-accent);transition:width .4s cubic-bezier(.2,.8,.2,1)}
+.c4-setup-count{color:var(--c4-muted);font-size:13px;font-weight:600;white-space:nowrap}
+.c4-setup-nav{display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:2px 0 4px;list-style:none}
+.c4-setup-chip{display:inline-flex;align-items:center;gap:8px;min-height:40px;padding:0 14px 0 6px;border:1px solid var(--c4-line);border-radius:999px;background:var(--c4-surface);color:var(--c4-ink);font-size:13px;font-weight:600;text-decoration:none;white-space:nowrap}
+.c4-setup-chip-n{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--c4-quiet-bg);color:var(--c4-muted);font-size:12px;font-weight:700}
+.c4-setup-chip-n svg,.c4-setup-n svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
+.c4-setup-chip.is-done .c4-setup-chip-n{background:var(--c4-ok-bg);color:var(--c4-ok-ink)}
+.c4-setup-chip.is-next{border-color:var(--c4-accent);box-shadow:0 0 0 1px var(--c4-accent)}
+.c4-setup-chip.is-next .c4-setup-chip-n{background:var(--c4-accent);color:var(--c4-on-accent)}
+.c4-setup-step{scroll-margin-top:84px}
+.c4-setup-step.is-next{border-color:var(--c4-accent);box-shadow:0 0 0 1px var(--c4-accent),0 8px 24px -14px var(--c4-accent)}
+.c4-setup-step-head{display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:14px;align-items:start}
+.c4-setup-n{display:grid;place-items:center;width:40px;height:40px;border-radius:50%;background:var(--c4-quiet-bg);color:var(--c4-muted);font-size:16px;font-weight:750}
+.c4-setup-step.is-next .c4-setup-n{background:var(--c4-accent);color:var(--c4-on-accent)}
+.c4-setup-step.is-done .c4-setup-n{background:var(--c4-ok-bg);color:var(--c4-ok-ink)}
+.c4-setup-step-title h2{margin:0;font-size:17px;letter-spacing:-.01em}
+.c4-setup-step-title p{margin:4px 0 0;color:var(--c4-muted);font-size:13px;line-height:1.45}
+.c4-setup-body{margin:14px 0 0 54px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}
+.c4-setup-body .c4-hint{margin:0}
+.c4-setup-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.c4-setup-how{margin:0;padding-left:20px;display:grid;grid-template-columns:minmax(0,1fr);gap:10px;font-size:13.5px;line-height:1.5}
+.c4-setup-how>li{min-width:0}
+.c4-setup-how a{color:var(--c4-accent)}
+.c4-setup-cmd{display:grid;gap:4px;margin-top:6px;min-width:0}
+.c4-setup-cmd-label{font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--c4-muted)}
+.c4-setup-cmd-box{display:flex;align-items:flex-start;gap:8px;min-width:0;padding:8px 8px 8px 12px;border-radius:10px;background:var(--c4-ghost);border:1px solid var(--c4-line)}
+.c4-setup-cmd code{flex:1;min-width:0;padding:4px 0;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--c4-ink);white-space:pre-wrap;overflow-wrap:anywhere;user-select:all;-webkit-user-select:all}
+.c4-setup-copy{flex:none;min-height:32px;padding:0 12px;border:1px solid var(--c4-line);border-radius:8px;background:var(--c4-surface);color:var(--c4-ink);font:inherit;font-size:12px;font-weight:650;cursor:pointer}
+.c4-setup-copy:hover{border-color:var(--c4-accent);color:var(--c4-accent)}
+.c4-setup-copy:focus-visible{outline:2px solid var(--c4-accent);outline-offset:2px}
+.c4-setup-cmd code:focus-visible{outline:2px solid var(--c4-accent);outline-offset:2px}
+.c4-setup-agent{scroll-margin-top:84px}
+.c4-setup-agent:target{background:var(--c4-open-bg);border-radius:10px}
+.c4-setup-agent-help{grid-column:1/-1;display:grid;gap:4px;padding:2px 0 4px 20px;min-width:0}
+.c4-setup-more summary{cursor:pointer;color:var(--c4-accent);font-size:13px;min-height:32px;display:flex;align-items:center}
+.c4-setup-ready{border-color:var(--c4-dot-ok);background:linear-gradient(135deg,var(--c4-ok-bg),var(--c4-surface) 60%)}
+.c4-setup-ready h2{margin:0 0 4px;font-size:19px}
+.c4-setup-ready p{margin:0 0 12px;color:var(--c4-muted)}
+.c4-setup-link{margin:0 0 14px}
+@media (max-width:640px){
+  .c4-setup .c4-card{padding:16px}
+  .c4-setup-head{gap:10px}
+  .c4-setup-head .c4-title h1{font-size:26px}
+  .c4-setup-progress{gap:10px}
+  .c4-setup-bar{max-width:none}
+  /* Every step's chip on the screen at once: they wrap, none is cut at the edge. */
+  .c4-setup-nav{gap:6px}
+  .c4-setup-chip{min-height:36px;padding:0 12px 0 4px;font-size:12.5px}
+  .c4-setup-chip-n{width:26px;height:26px}
+  .c4-setup-step-head{grid-template-columns:34px minmax(0,1fr) auto;gap:10px}
+  .c4-setup-step-title h2{font-size:16px}
+  .c4-setup-step-title p{font-size:12.5px}
+  .c4-setup-n{width:34px;height:34px;font-size:14px}
+  .c4-setup-body{margin:12px 0 0;gap:10px}
+  .c4-setup-how{padding-left:18px}
+  .c4-setup-agent-help{padding-left:0}
+  .c4-setup-actions>.c4-button,.c4-setup-actions>.c4-opill{flex:1 1 auto;justify-content:center}
+}
+
+/* 2026-11-16: Sign in on a machine, from here. The steps light up as they happen; the link and the code arrive when the
+   machine gives them; a signed-in agent settles with a check. Calm shortens the moves, Off stops them. */
+.c4-signin { display: grid; gap: 12px; margin-top: 8px; }
+.c4-signin-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.c4-signin-on { color: var(--text-secondary, #a9b6cb); font-size: 14px; }
+.c4-signin-machines { display: flex; flex-wrap: wrap; gap: 6px; }
+.c4-signin-machine { display: inline-flex; align-items: center; gap: 7px; min-height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line, #22304a); background: transparent; color: inherit; font: inherit; font-size: 14px; cursor: pointer; transition: background-color .2s, border-color .2s, transform .12s; }
+.c4-signin-machine.is-on { border-color: var(--accent, #4f7dff); background: color-mix(in srgb, var(--accent, #4f7dff) 14%, transparent); }
+.c4-signin-machine:active { transform: scale(.96); }
+.c4-signin-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted, #7d8ba3); }
+.c4-signin-dot.is-online { background: var(--ok, #22c55e); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok, #22c55e) 25%, transparent); }
+.c4-signin-live { display: grid; gap: 12px; padding: 14px; border-radius: 16px; background: color-mix(in srgb, var(--accent, #4f7dff) 6%, var(--surface, #121a2b)); border: 1px solid color-mix(in srgb, var(--accent, #4f7dff) 22%, var(--line, #22304a)); animation: c4-signin-in .35s cubic-bezier(.2, .9, .3, 1) both; }
+@keyframes c4-signin-in { from { opacity: 0; transform: translateY(calc(8px * var(--ov-move, 1))); } }
+.c4-signin-steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; counter-reset: s; }
+.c4-signin-steps li { position: relative; padding-top: 14px; font-size: 12px; color: var(--text-muted, #7d8ba3); counter-increment: s; transition: color .25s; }
+.c4-signin-steps li::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 4px; border-radius: 4px; background: var(--line, #22304a); }
+.c4-signin-steps li::after { content: ""; position: absolute; top: 0; left: 0; height: 4px; width: 0; border-radius: 4px; background: var(--accent, #4f7dff); transition: width .5s cubic-bezier(.2, .9, .3, 1); }
+.c4-signin-steps li.is-now { color: var(--text, #e8edf6); }
+.c4-signin-steps li.is-now::after { width: 45%; animation: c4-signin-work 1.4s ease-in-out infinite alternate; }
+.c4-signin-steps li.is-done { color: var(--text-secondary, #a9b6cb); }
+.c4-signin-steps li.is-done::after { width: 100%; }
+@keyframes c4-signin-work { to { width: 85%; } }
+.c4-signin-say { margin: 0; font-size: 14px; line-height: 1.45; }
+.c4-signin-say.is-bad { color: var(--bad, #ef4444); }
+.c4-signin-link.is-in { animation: c4-signin-pop .42s cubic-bezier(.2, 1.3, .4, 1) both; }
+@keyframes c4-signin-pop { from { opacity: 0; transform: scale(.92); } }
+.c4-signin-device { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 13px; color: var(--text-secondary, #a9b6cb); }
+.c4-signin-device code { font: 700 22px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .08em; color: var(--text, #e8eefc); white-space: nowrap; padding: 6px 12px; border-radius: 12px; border: 1px solid var(--line, #22304a); background: var(--bg, #0b0f1a); }
+.c4-signin-device.is-in { animation: c4-signin-pop .42s cubic-bezier(.2, 1.3, .4, 1) both; }
+.c4-signin-code { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.c4-signin-code label { display: grid; gap: 6px; flex: 1 1 220px; min-width: 0; font-size: 13px; color: var(--text-secondary, #a9b6cb); }
+.c4-signin-code input { min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line, #22304a); background: var(--bg, #0b0f1a); color: inherit; font: 15px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.c4-signin.is-done .c4-signin-live { border-color: color-mix(in srgb, var(--ok, #22c55e) 45%, transparent); background: color-mix(in srgb, var(--ok, #22c55e) 8%, var(--surface, #121a2b)); }
+.c4-signin.is-done .c4-signin-code, .c4-signin.is-done .c4-signin-link { display: none; }
+.c4-signin-terminal { margin-top: 6px; font-size: 13px; color: var(--text-secondary, #a9b6cb); }
+.c4-signin-terminal summary { cursor: pointer; min-height: 32px; display: flex; align-items: center; }
+html[data-ov-motion="off"] .c4-signin-live, html[data-ov-motion="off"] .c4-signin-link.is-in, html[data-ov-motion="off"] .c4-signin-device.is-in, html[data-ov-motion="off"] .c4-signin-steps li::after { animation: none; transition: none; }
+
+/* 2026-11-17: your agent home. The form is the choices form's; the agents are chips; what the machine does arrives as a
+   short list that slides in line by line. Calm shortens the move, Off stops it. */
+.c4-home { display: grid; gap: 14px; }
+.c4-home textarea { background: #fff; border: 1px solid var(--c4-line); border-radius: 7px; padding: 10px; color: var(--c4-ink); font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 96px; width: 100%; min-width: 0; resize: vertical; }
+:root[data-theme-mode="dark"] .c4-home textarea { background: #11181b; }
+.c4-home-wide { display: grid; gap: 5px; }
+.c4-home-field { display: grid; gap: 5px; align-content: start; min-width: 0; }
+.c4-home-label { font-size: 12px; color: var(--c4-muted); }
+.c4-home-agent { min-height: 44px; }
+.c4-home-where { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 14px; }
+.c4-home-where li { display: inline-flex; align-items: center; gap: 7px; }
+.c4-home-log { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-secondary, #a9b6cb); overflow-wrap: anywhere; }
+.c4-home-log li { animation: c4-home-line .24s ease-out both; }
+.c4-home-log li:last-child { color: var(--c4-ink, inherit); }
+.c4-signin-say.is-bad { color: var(--danger-text, var(--danger, #ef4444)); }
+@keyframes c4-home-line { from { opacity: 0; transform: translateY(calc(6px * var(--ov-move, 1))); } }
+html[data-ov-motion=off] .c4-home-log li { animation: none; }

@@ -23,11 +23,20 @@
 const crypto = require('crypto');
 const express = require('express');
 const cache = require('openvibe-shared/cache-policy');
+const { usernames } = require('openvibe-contracts');
 const { createSsoClient, COOKIES, parseCookies, sanitizeNext } = require('openvibe-sdk/sso');
 
 const ACCESS_COOKIE = 'codes_at';
 const REFRESH_COOKIE = 'codes_rt';
 const HINT_COOKIE = 'ov_sso_hint';
+
+// The Dock's private-issuer token (Network server/auth/dock-tokens.js): the Companion extension's one-click
+// sign-in. It is never a session here — only the agent view's two read routes opt in, and only for `agent.view`.
+const DOCK_CLIENT_ID = 'companion';
+const DOCK_AUDIENCE = 'openvibe.network';
+const DOCK_SCOPE = 'agent.view';
+const DOCK_FAMILY_RE = /^fam_[0-9a-f]{24}$/;
+const DOCK_SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 function pkcePair() {
     const verifier = crypto.randomBytes(32).toString('base64url');
@@ -82,6 +91,15 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
     const cookieBase = () => ({ sameSite: 'lax', secure: config.cookies.secure !== false, httpOnly: true, path: '/' });
     const nextOf = (value) => sanitizeNext(value, { baseUrl: config.baseUrl, networkUrl: config.networkUrl });
 
+    // Older tokens can contain an unrelated display name. Keep their sessions, not arbitrary labels.
+    function labelOf(claims) {
+        const name = typeof claims.username === 'string' ? claims.username.slice(0, 64) : null;
+        if (!name) return null;
+        if (usernames) return usernames.displayUsername(name, claims.display_name);
+        const label = claims.display_name;
+        return typeof label === 'string' && /^[A-Za-z0-9_.-]+$/.test(label) && label.toLowerCase() === name.toLowerCase() ? label : name;
+    }
+
     /** The person, in the shape this site's pages read (req.viewer). */
     function viewerFrom(claims, token) {
         const subject = typeof claims.subject_id === 'string' ? claims.subject_id : null;
@@ -91,8 +109,9 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
             kind: 'user',
             subject,
             username,
-            displayName: typeof claims.display_name === 'string' ? claims.display_name.slice(0, 80) : (username || 'you'),
+            displayName: labelOf(claims) || 'you',
             role,
+            githubLogin: typeof claims.github_login === 'string' && /^[A-Za-z0-9-]{1,39}$/.test(claims.github_login) ? claims.github_login : null,
             avatarUrl: typeof claims.avatar_url === 'string' && /^https:\/\/[^\s"'<>]{1,500}$/.test(claims.avatar_url) ? claims.avatar_url : null,
             profileColor: typeof claims.profile_color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(claims.profile_color) ? claims.profile_color : null,
             token,
@@ -102,7 +121,7 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
     /** The public profile the navbar and the API read. */
     const meOf = (claims) => ({
         username: typeof claims.username === 'string' ? claims.username.slice(0, 64) : null,
-        display_name: typeof claims.display_name === 'string' ? claims.display_name.slice(0, 80) : null,
+        display_name: labelOf(claims),
         subject_id: typeof claims.subject_id === 'string' ? claims.subject_id : null,
         role: typeof claims.role === 'string' ? claims.role : 'user',
         avatar_url: typeof claims.avatar_url === 'string' ? claims.avatar_url.slice(0, 500) : null,
@@ -151,6 +170,28 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
         };
     }
 
+    /**
+     * The Dock token, verified exactly as Network's own Dock guard verifies it (signature against Network's keys,
+     * the private `<network issuer>/dock` issuer, audience openvibe.network) and then its claim shape: no typed
+     * token, no role or staff caps, client `companion`, a refresh family, and a canonical person. Only a token
+     * that names the scope `agent.view` is a reader; the rest is a 403, and anything that does not verify is a 401.
+     * Codes cannot see Network's oauth_tokens table, so a revoked access token is refused by its expiry here.
+     */
+    async function dockViewer(token) {
+        if (!token) return { status: 401, code: 'auth.required' };
+        const issuer = `${String(config.networkIssuer || config.networkUrl).replace(/\/+$/, '')}/dock`;
+        const v = await keys.verifyUser(token, { issuer, audience: DOCK_AUDIENCE });
+        if (!v.ok) return { status: 401, code: 'auth.required', reason: v.reason };
+        const claims = v.claims;
+        const shaped = claims.typ === undefined && claims.purpose === undefined && claims.actor_type === undefined
+            && claims.client_id === DOCK_CLIENT_ID && claims.role === undefined && claims.staff_caps === undefined
+            && DOCK_FAMILY_RE.test(String(claims.fam || '')) && DOCK_SUBJECT_RE.test(String(claims.subject_id || ''));
+        if (!shaped) return { status: 401, code: 'auth.required' };
+        const scopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
+        if (!scopes.includes(DOCK_SCOPE)) return { status: 403, code: 'auth.scope', scopes };
+        return { viewer: { ...viewerFrom(claims, token), dock: true }, token, scopes };
+    }
+
     /** A call with the person's own token; a 401 refreshes the session once and tries again. */
     async function asViewer(req, res, fn) {
         const token = req.token || (req.viewer && req.viewer.token) || null;
@@ -181,6 +222,16 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
             const claims = await sso.verify(sso.extractToken(req));
             if (!claims) return res.status(401).json({ error: 'Not signed in' });
             return res.json({ user: meOf(claims) });
+        });
+
+        // The navbar needs a Network access token for the Dock. Keep /auth/me's
+        // profile response token-free; this same-origin answer is never cached.
+        r.get('/navbar-token', async (req, res) => {
+            res.set('Cache-Control', 'private, no-store');
+            const token = sso.extractToken(req);
+            const claims = await sso.verify(token);
+            if (!claims) return res.status(401).json({ error: 'Not signed in' });
+            return res.json({ token, expires_at: claims.exp ? claims.exp * 1000 : null });
         });
 
         // Sign-out stays a same-site action: another site cannot sign a person out.
@@ -226,7 +277,7 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
         return r;
     }
 
-    return { middleware, routes, asViewer, tokenGrant: (fields) => sso.tokenGrant(fields), pkcePair, client: sso, checkClient: (o) => sso.checkClient(o) };
+    return { middleware, routes, asViewer, dockViewer, tokenGrant: (fields) => sso.tokenGrant(fields), pkcePair, client: sso, checkClient: (o) => sso.checkClient(o) };
 }
 
 module.exports = { createSso, pkcePair, sanitizeNext, ownOrigins, authorizeUrl, ACCESS_COOKIE, REFRESH_COOKIE };

@@ -24,11 +24,27 @@ const PUBLIC_DIR = path.join(__dirname, '..', '..', 'public');
 // The product's own places: the main ones carry an icon (phones get them as the bottom tab bar), the rest fold into
 // the navbar's More (Shared 4.22). Search is the navbar's magnifier and What shipped is the footer's.
 const NAV = [
-    { label: 'Get started', href: '/start', icon: 'fa-play' },
-    { label: 'Run on your machine', href: '/run', icon: 'fa-microchip' },
-    { label: 'Agents', href: '/harnesses', icon: 'fa-robot' },
-    { label: 'Improve OpenVibe', href: '/improve', icon: 'fa-code', more: true },
-    { label: 'Community', href: '/policy', icon: 'fa-people-group', more: true },
+    { label: 'Get started', href: '/start', icon: 'play' },
+    { label: 'Run locally', href: '/run', icon: 'chip' },
+    { label: 'Agents', href: '/harnesses', icon: 'robot' },
+    { label: 'Skills', href: '/skills', icon: 'puzzle' },
+    { label: 'Improve OpenVibe', href: '/improve', icon: 'code', more: true },
+    { label: 'Community', href: '/policy', icon: 'members', more: true },
+];
+
+// The workspace's own sections (Codes C4c). The shared Frame owns the page's navigation (openvibe.design/patterns/
+// single-navbar), so on the workspace pages the Frame navbar's links ARE these sections and the page carries no
+// sidebar of its own. The product's own places (Get started, Run locally) move into More for a signed-in
+// person, so a workspace page has one navigation and not two.
+const WORKSPACE_NAV = [
+    { label: 'Home', href: '/', icon: 'home' },
+    { label: 'Tasks', href: '/tasks', icon: 'list' },
+    { label: 'Conductor', href: '/conductor', icon: 'nodes' },
+    { label: 'Agents', href: '/agents', icon: 'robot' },
+    { label: 'Memory', href: '/memory', icon: 'brain' },
+    { label: 'Knowledge', href: '/knowledge', icon: 'book' },
+    { label: 'Usage', href: '/usage', icon: 'chart' },
+    { label: 'Settings', href: '/settings', icon: 'gear' },
 ];
 
 const hashes = new Map();
@@ -55,16 +71,40 @@ function renderPage(o) {
     const viewer = o.viewer || { kind: 'anonymous' };
     const signedIn = viewer.kind === 'user';
     const pathNow = o.path || '/';
+    // The workspace pages share the compact Frame: no second app bar under the Frame's own (a query must not change it).
+    const pathOnly = pathNow.split('?')[0];
+    const c4Workspace = pathOnly === '/' || /^\/(tasks|conductor|approvals|agents|machines|memory|knowledge|usage|settings)(\/|$)/.test(pathOnly);
     const loginNext = encodeURIComponent(pathNow);
-    const canonical = `${o.config.baseUrl}${pathNow.split('?')[0]}`;
+    const canonical = `${o.config.baseUrl}${pathOnly}`;
+    if ((o.index || o.agent) && !signedIn) {
+        o = { ...o, ...require('../public-seo').metadata(pathOnly, o) };
+        o.jsonLd = require('../public-seo').structuredData(pathOnly, o, canonical);
+    }
+    // One navigation per page. On the workspace pages a signed-in person's navbar carries the workspace sections, with
+    // the current one active, and the product's own places fold into More; a visitor who is not signed in keeps the
+    // product's links, because the sections hold the visitor's own work and a visitor has none yet.
+    const here = (href) => pathOnly === href || (href !== '/' && pathOnly.startsWith(`${href}/`));
+    // A signed-in person's workspace is one app (Codes L31): its rail is the navigation (the conversations, and the
+    // workspace's own pages at its foot), so the navbar keeps only the product's places, in More. The catalogue of
+    // harnesses is named for what it is, beside the workspace's own Agents page in the rail.
+    const inApp = signedIn && c4Workspace;
+    const links = inApp
+        ? NAV.map((l) => ({ ...l, more: true, label: l.href === '/harnesses' ? 'Agent catalogue' : l.label }))
+        : NAV.map((l) => ({ ...l, active: pathNow === l.href || pathNow.startsWith(`${l.href}/`) }));
     const nav = {
         service: 'codes',
+        brandName: SITE_NAME,
         apiBase: NETWORK_URL,
-        links: NAV.map((l) => ({ label: l.label, href: l.href, ...(l.icon ? { icon: l.icon } : {}), ...(l.more ? { more: true } : {}), active: pathNow === l.href || pathNow.startsWith(`${l.href}/`) })),
-        appBar: [{ label: 'Home', href: '/', icon: 'fa-house' }, { label: 'Start', href: '/start', icon: 'fa-play' }, { label: 'Run', href: '/run', icon: 'fa-microchip' }, { label: 'Agents', href: '/harnesses', icon: 'fa-robot' }],   // phones: the bottom tab bar (Shared 4.20)
+        links,
+        // Phones: one tab bar, the Frame's own (Shared 4.20). On a workspace page a signed-in person gets the workspace's
+        // sections there — the first four (Home, Tasks, Conductor, Agents) and More, which opens the navbar's drawer with
+        // the rest; the section the person is in is marked. Everyone else keeps the product's four.
+        // Phones: in the app the rail is a drawer and the conversation owns the screen, so no tab bar (L31).
+        appBar: inApp ? false : [{ label: 'Home', href: '/', icon: 'home' }, { label: 'Start', href: '/start', icon: 'play' }, { label: 'Run', href: '/run', icon: 'chip' }, { label: 'Agents', href: '/harnesses', icon: 'robot' }],
         history: { type: 'page', title: o.title || SITE_NAME },
         silentLogin: `${o.config.baseUrl}/auth/login?silent=1&next={url}`,
         sessionUrl: '/auth/me',
+        tokenUrl: '/auth/navbar-token',
         loginUrl: '/auth/login?next={path}',           // filled from the current page (boost moves between pages)
         logoutUrl: '/auth/logout?next={path}',   // Sign out in the shared navbar ends this site's session too
         notificationsRealtime: true,             // the bell hears new notifications over OpenVibe.Events (Shared 1.22.0)
@@ -72,23 +112,29 @@ function renderPage(o) {
     // This site's own account links live in the shared navbar's account menu (the page's account
     // bar below is only for visitors without JavaScript).
     // Your projects and apps live on the developer platform (OpenVibe.Services).
-    if (signedIn) nav.menu = { before: [{ label: 'Your projects', href: 'https://openvibe.services/projects', icon: 'fa-folder' }] };
-    const footer = { service: 'codes', variant: 'auto', path: o.path, mount: '#ov-footer', brandName: SITE_NAME, updates: '/updates' };   // full on the front page only (Shared 4.19)
+    if (signedIn) nav.menu = { before: [{ label: 'Your projects', href: 'https://openvibe.services/projects', icon: 'folder' }] };
+    const footer = { service: 'codes', variant: signedIn && c4Workspace ? 'compact' : 'auto', path: o.path, mount: '#ov-footer', brandName: SITE_NAME, ...(signedIn && c4Workspace ? { shipped: false } : { updates: '/updates' }) };   // workspace pages use a compact frame
     const account = signedIn
         ? html`Signed in as <strong>${viewer.displayName || viewer.username || 'you'}</strong> · <a href="/auth/logout?next=${loginNext}">Sign out</a>`
         : html`<a href="/auth/login?next=${loginNext}">Sign in with OpenVibe</a>`;
     const crumbs = (o.crumbs || []).length
         ? html`<nav class="crumbs" aria-label="Breadcrumbs">${o.crumbs.map((c, i) => html`${i ? ' / ' : ''}${c.href ? html`<a href="${c.href}">${c.label}</a>` : c.label}`)}</nav>`
         : '';
-    const scripts = (o.sharedScripts || []).map((name) => html`<script src="${ovServe.url(name)}" defer></script>`).concat((o.scripts || []).map((rel) => html`<script src="${asset(rel)}" defer></script>`));
-    return shell.page({
+    const scripts = (o.sharedScripts || []).map((name) => html`<script src="${ovServe.url(name)}" defer></script>`);
+    if (String(o.body || '').includes('data-ov-machines')) scripts.push(raw('<script src="/shared/machines.js" defer></script>'));
+    scripts.push(...(o.scripts || []).map((rel) => html`<script src="${asset(rel)}" defer></script>`));
+    const document = shell.page({
         name: SITE_NAME,
         lang: 'en',
+        // The workspace pages carry their own phone tab bar, so the page's bottom inset is theirs (C4c).
+        bodyClass: o.bodyClass || (c4Workspace ? 'ov-workspace' : ''),
         title: o.title || `${SITE_NAME}: code with any agent`,
         titleSuffix: o.title ? ` · ${SITE_NAME}` : '',
         siteName: SITE_NAME,
-        description: o.description || 'The open coding-agent harness: Claude Code, Codex, OpenCode, Command Code, Aider, the DeepSeek API and your own models behind one router, and the way to improve OpenVibe itself.',
+        description: o.description || 'The open coding-agent harness: Claude Code, Codex, OpenCode, Command Code, Aider, Muse Code, the DeepSeek API and your own models behind one router, and the way to improve OpenVibe itself.',
         canonical,
+        image: new URL(require('openvibe-shared/social').url('codes'), o.config.baseUrl).href,
+        imageAlt: 'OpenVibe Codes — coding agents',
         robots: o.index ? 'index, follow' : 'noindex, nofollow',
         // A page with a Markdown twin (o.agent) advertises it in the head and the Link header; the twin itself
         // is server/agent-pages.js.
@@ -106,14 +152,15 @@ ${(o.css || []).map((rel) => `<link rel="stylesheet" href="${esc(asset(rel))}">`
 ${(o.styles || []).map((name) => `<link rel="stylesheet" href="${esc(ovServe.url(name))}">`).join('\n')}
 ${render(scripts)}
 <meta name="ov-boost" content="codes@${esc(RELEASE)}">
-<script src="${ovServe.url('boost.js')}" data-main="#main" defer></script>`,
+<script src="${ovServe.url('boost.js')}" data-main="#main" defer></script>
+${o.head || ''}`,
         body: `<a class="skip" href="#main">Skip to content</a>
 <div id="navbar-mount"></div>
 <noscript><div class="account-bar" role="navigation" aria-label="Account">${render(account)}</div></noscript>
 <main id="main" class="page">
 ${render(crumbs)}
 ${render(o.body)}
-${o.path === '/' ? frame.shipped({ service: 'codes', title: `Recently shipped on ${SITE_NAME}` }) : ''}
+${o.path === '/' && !signedIn ? frame.shipped({ service: 'codes', title: `Recently shipped on ${SITE_NAME}` }) : ''}
 </main>
 <script>
 window.__OV_PAGE = ${JSON.stringify({ navbar: nav, footer }).replace(/</g, '\\u003c')};
@@ -122,6 +169,8 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 </script>`,
     });
+    // Footer groups follow the page h1 independently of its final content heading.
+    return document.replace(/<footer\b[\s\S]*?<\/footer>/g, footer => footer.replace(/<(\/?)h3\b/g, '<$1h2'));
 }
 
 function render(v) { return require('./html').render(v); }
@@ -131,7 +180,8 @@ function send(res, status, o) {
     // A page rendered for a signed-in person names them in the account bar: never shared caches.
     const personal = o.viewer && o.viewer.kind === 'user';
     if (!res.get('Cache-Control')) res.set('Cache-Control', !personal && o.cache ? o.cache : cache.htmlHeaders({ private: true }));
-    res.set('Vary', 'Cookie');
+    res.vary('Cookie');
+    res.vary('Accept');
     if (o.agent) {
         const site = String(o.config.baseUrl).replace(/\/+$/, '');
         res.set('Link', require('openvibe-shared/agent-layer').linkHeaderTags(`${site}${String(o.path || '/').split('?')[0]}`, `${site}/llms.txt`).header);

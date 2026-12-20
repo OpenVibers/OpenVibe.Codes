@@ -1,0 +1,14 @@
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const codes = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'codes.css'), 'utf8');
+const run = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'run.css'), 'utf8');
+const skills = fs.readFileSync(path.join(__dirname, '..', 'server', 'http', 'skills-pages.js'), 'utf8');
+const layout = fs.readFileSync(path.join(__dirname, '..', 'server', 'render', 'layout.js'), 'utf8');
+assert.match(codes, /@media \(pointer: coarse\) \{[\s\S]*\.skills-page \.inline-form :is\(input, select, button, \.ov-sel\)[\s\S]*min-height: 44px !important/);
+assert.match(codes, /\.skills-page form\.stack label:has\(input\[type=checkbox\]\)[\s\S]*min-height: 44px/);
+assert.match(run, /@media \(pointer: coarse\) \{[\s\S]*\.run-field select, \.run-field \.ov-sel, \.run-field \[data-ov-select\] \{ min-height: 44px; \}/);
+assert.match(skills, /bodyClass: 'skills-page'/);
+assert.match(layout, /bodyClass: o\.bodyClass \|\| \(c4Workspace \? 'ov-workspace' : ''\)/);
+console.log('ui-notes-targets: Codes Run pickers and Skills controls are 44 px on touch');

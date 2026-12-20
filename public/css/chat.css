@@ -1,0 +1,270 @@
+/* Codes' own parts of the chat app (plan L31 CH1). The conversation UI is the network's: openvibe-shared thread.css
+   draws the rail (kit.sidebar), the turns, the agents' faces, the hand-overs, the approvals, the panel ("What it did")
+   and the composer, in the person's theme. Here: the state in the head, the result card, the composer's pickers and
+   lines, a new chat's greeting, its three ways to start and the ideas rail, and the workspace's other pages. */
+.ch{--ch-rail:var(--bg-secondary,#141a21);--ch-card:var(--bg-card,#171e26);--ch-hover:var(--bg-hover,rgba(127,140,160,.12));--ch-ink:var(--text-primary,#e8edf3);--ch-soft:var(--text-secondary,#b4bfcc);--ch-muted:var(--text-muted,#8793a3);--ch-line:var(--border,rgba(127,140,160,.22));--ch-accent:var(--accent,#7c6cff);--ch-on-accent:var(--on-accent,#fff);--ch-ok:var(--success,#22c55e);--ch-bad:var(--danger,#ef4444);--ch-warn:var(--warning,#f59e0b);
+  font-size:15px}
+.ch-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.ch-i{width:18px;height:18px;flex:none}
+/* The page is the app: no footer under it, no phone tab bar over it (the rail is the navigation here). */
+body:has(.ch) #ov-footer,body:has(.ch) .openvibe-footer{display:none}
+body.ov-workspace:has(.ch){padding-bottom:0}
+main.page:has(> .ch){max-width:none;margin:0;padding:0}
+@media (max-width:760px){body:has(.ch) .ovnav-appbar{display:none!important}body:has(.ch){--ovnav-appbar-h:0px}}
+
+/* The state in the head: it breathes while something works; nothing spins. */
+.ch-state{display:inline-flex;align-items:center;gap:6px;flex:none;padding:3px 10px;border-radius:999px;font-size:12.5px;font-weight:600;color:var(--ch-soft);background:var(--ch-hover);white-space:nowrap}
+.ch-state.is-ok{color:var(--ch-ok);background:color-mix(in srgb,var(--ch-ok) 12%,transparent)}
+.ch-state.is-bad{color:var(--ch-bad);background:color-mix(in srgb,var(--ch-bad) 12%,transparent)}
+.ch-state.is-busy{color:var(--ch-accent);background:color-mix(in srgb,var(--ch-accent) 12%,transparent)}
+.ch-dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--ch-muted)}
+.ch-dot.is-busy{background:var(--ch-accent);animation:ch-breathe 1.6s ease-in-out infinite}
+@keyframes ch-breathe{0%,100%{opacity:.45}50%{opacity:1}}
+.ch-icon-btn{display:inline-grid;place-items:center;width:36px;height:36px;flex:none;border:0;border-radius:10px;background:transparent;color:var(--ch-soft);cursor:pointer}
+.ch-icon-btn:hover{background:var(--ch-hover);color:var(--ch-ink)}
+.ch-error{margin:0;padding:10px 14px;border-radius:12px;color:var(--ch-bad);background:color-mix(in srgb,var(--ch-bad) 10%,transparent);font-size:14px}
+.ch-muted{color:var(--ch-muted);font-size:13px}
+.ch-caret{width:14px;height:14px;transition:rotate .2s}
+details[open]>summary .ch-caret{rotate:180deg}
+
+/* How it ended: a card in the last reply (the kit's), with the files, the proof and the pull request. */
+.ch-result{display:grid;gap:2px;margin:-6px}
+.ch-res-line,.ch-res-fold summary{display:flex;align-items:center;gap:9px;margin:0;padding:9px 10px;border-radius:11px;font-size:14px;min-width:0}
+.ch-res-line.is-bad{color:var(--ch-bad)}
+.ch-res-line>span{min-width:0;overflow-wrap:anywhere}
+.ch-res-fold summary{cursor:pointer;list-style:none}
+.ch-res-fold summary::-webkit-details-marker{display:none}
+.ch-res-fold summary:hover{background:var(--ch-hover)}
+.ch-res-fold summary .ch-caret{margin-left:auto}
+.ch-res-fold ul{list-style:none;margin:0 0 6px;padding:0 10px 4px 37px;display:grid;gap:4px;font-size:13px}
+.ch-res-fold li{display:flex;align-items:center;gap:8px;min-width:0}
+.ch-res-fold li code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ch-res-fold li .ch-i{width:15px;height:15px}
+.ch-res-fold li.is-ok .ch-i{color:var(--ch-ok)}.ch-res-fold li.is-bad .ch-i{color:var(--ch-bad)}
+.ch-res-fold li span{color:var(--ch-muted)}
+.ch-res-line a{color:var(--ch-accent);font-weight:600}
+.ch-res-line.ch-muted{font-size:13.5px}
+/* What one turn changed by itself (Codes next (4)): a fold under that turn's reply */
+.ch-turn-files{margin:8px -6px -6px}
+.ch-proof li{flex-wrap:wrap}
+.ch-proof em{font-style:normal;font-size:12px;font-weight:650;color:var(--ch-muted)}
+.ch-proof li.is-ok em{color:var(--ch-ok)}.ch-proof li.is-bad em{color:var(--ch-bad)}
+.ch-proof li>span{flex-basis:100%;padding-left:23px}
+.ch-shots{list-style:none;margin:2px 0 0;padding:0 0 0 23px;flex-basis:100%;display:grid;gap:2px;font-size:12.5px;color:var(--ch-muted)}
+.ch-shots li.is-bad{color:var(--ch-bad)}
+.ch-diff{margin:6px 0 0}
+.ch-diff summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--ch-soft)}
+.ch-diff pre{max-height:50vh;overflow:auto;margin:6px 0 0;padding:10px 12px;border-radius:10px;background:var(--ch-rail);font-size:12px;line-height:1.5}
+.ch-add{color:var(--ch-ok);font-variant-numeric:tabular-nums;font-size:12.5px}.ch-del{color:var(--ch-bad);font-variant-numeric:tabular-nums;font-size:12.5px}
+
+/* The composer's pickers and chips (in the kit composer's tools). */
+.ch-chip{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;border:1px solid var(--ch-line);background:var(--ch-card);color:var(--ch-soft);font:inherit;font-size:13px;text-decoration:none;cursor:pointer}
+.ch-chip:hover{color:var(--ch-ink);border-color:color-mix(in srgb,var(--ch-accent) 40%,var(--ch-line))}
+.ch-chip .ch-i{width:15px;height:15px}
+.ch-chip-static{cursor:default;padding:4px 10px 4px 4px}
+.ch-chip-static .ovt-avatar{width:22px;height:22px;margin:0;border-radius:7px;font-size:10px}
+.ch-pick{position:relative;display:inline-flex;align-items:center;gap:6px;max-width:100%;height:32px;padding:0 10px;border-radius:999px;border:1px solid var(--ch-line);color:var(--ch-soft);font-size:13px}
+.ch-pick:hover{background:var(--ch-hover);color:var(--ch-ink)}
+.ch-pick select{appearance:none;-webkit-appearance:none;border:0;background:transparent;color:inherit;font:inherit;font-weight:600;padding:0 22px 0 0;max-width:min(200px,42vw);text-overflow:ellipsis;cursor:pointer}
+.ch-pick select:focus{outline:none}
+.ch-pick:focus-within{border-color:color-mix(in srgb,var(--ch-accent) 55%,var(--ch-line))}
+.ch-pick .ch-caret{position:absolute;right:10px;width:14px;height:14px;pointer-events:none}
+.ch-pick:has(.ch-caret){padding-right:30px}
+.ch-pick .ch-i:not(.ch-caret){width:15px;height:15px}
+.ch-pick-repo input{width:min(240px,48vw);border:0;background:transparent;color:inherit;font:inherit;font-size:13px}
+.ch-pick-repo input:focus{outline:none}
+.ch .ovt-c-note.is-bad{color:var(--ch-bad)}
+.ch .ovt-composer.is-sending textarea{opacity:.6}
+
+/* A new chat: the greeting, then the composer (the kit's start page puts them together in the middle). */
+.ch-hello{display:grid;justify-items:center;gap:6px;text-align:center}
+.ch-hello h1{margin:4px 0 0;font-size:clamp(22px,2.6vw,30px);letter-spacing:-.03em;line-height:1.15;text-wrap:balance}
+.ch-hello p{margin:0;max-width:52ch;color:var(--ch-soft);line-height:1.5}
+.ch .ovt.is-start .ovt-head .ovt-title{opacity:0}
+.ch .ovt.is-start .ovt-head{border-bottom:0;background:none;backdrop-filter:none;-webkit-backdrop-filter:none}
+/* What you are making: one segmented switch that belongs to the composer's form (11-07: was three tall cards). */
+.ch-modes{display:inline-flex;gap:3px;max-width:100%;margin:12px auto 0;padding:4px;border:1px solid var(--ch-line);border-radius:999px;background:color-mix(in srgb,var(--ch-ink) 4%,transparent);min-width:0}
+.ch-mode{position:relative;display:inline-flex;align-items:center;gap:7px;height:40px;padding:0 14px;border-radius:999px;color:var(--ch-soft);font-size:14px;white-space:nowrap;cursor:pointer;transition:background-color .2s,color .2s,box-shadow .2s}
+.ch-mode:hover{color:var(--ch-ink)}
+.ch-mode input{position:absolute;inset:0;margin:0;opacity:0;cursor:pointer}
+.ch-mode-i{display:grid;place-items:center;color:var(--ch-muted)}
+.ch-mode-i .ch-i{width:16px;height:16px}
+.ch-mode b{font-weight:650;letter-spacing:-.01em}
+.ch-mode:has(input:checked){color:var(--ch-ink);background:var(--ch-card);box-shadow:0 1px 2px rgba(0,0,0,.18),inset 0 0 0 1px color-mix(in srgb,var(--ch-accent) 45%,var(--ch-line))}
+.ch-mode:has(input:checked) .ch-mode-i{color:var(--ch-accent)}
+.ch-mode:has(input:focus-visible){outline:2px solid var(--ch-accent);outline-offset:2px}
+@media (max-width:520px){.ch-mode{padding:0 11px;font-size:13.5px}.ch-mode:not(:has(input:checked)) .ch-mode-i{display:none}}
+/* What it is (11-07): icon chips, one tap each; a game shows 2D / 3D beside it. */
+.ch-kinds{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.ch-kind,.ch-dim{position:relative;display:inline-flex;align-items:center;gap:7px;height:36px;padding:0 12px 0 7px;border:1px solid var(--ch-line);border-radius:999px;color:var(--ch-soft);font-size:13px;font-weight:600;white-space:nowrap;cursor:pointer;transition:border-color .15s,background-color .15s,color .15s}
+.ch-kind input,.ch-dim input{position:absolute;inset:0;margin:0;opacity:0;cursor:pointer}
+.ch-kind:hover,.ch-dim:hover{color:var(--ch-ink)}
+.ch-kind:has(input:checked),.ch-dim:has(input:checked){color:var(--ch-ink);border-color:color-mix(in srgb,var(--ch-accent) 65%,var(--ch-line));background:color-mix(in srgb,var(--ch-accent) 12%,transparent)}
+.ch-kind:has(input:focus-visible),.ch-dim:has(input:focus-visible){outline:2px solid var(--ch-accent);outline-offset:2px}
+.ch-dims{display:none;gap:4px;padding-left:4px;border-left:1px solid var(--ch-line);margin-left:2px}
+.ch-dim{height:32px;padding:0 11px;font-size:12.5px;font-weight:750;letter-spacing:.03em}
+.ch-kinds:has([data-ch-kind][value="game"]:checked) .ch-dims{display:inline-flex}
+@media (pointer:coarse){.ch-kind{height:40px}.ch-dim{height:40px}}
+/* Each picker and line shows for the way it belongs to (the kit's attach menu with them: files ride with a
+   task on your code or an OpenVibe site, never with Something new). */
+.ch:has([data-ch-mode][value="new"]:checked) :is(.ch-for-openvibe,.ch-for-code,.ch-for-agents,.ovt-attach-menu,.ovt-attach),
+.ch:has([data-ch-mode][value="openvibe"]:checked) :is(.ch-for-new,.ch-for-code),
+.ch:has([data-ch-mode][value="code"]:checked) :is(.ch-for-new,.ch-for-openvibe){display:none}
+/* The repositories used last, one tap each: a sideways row that never wraps the composer taller. */
+.ch-recent{display:flex;gap:6px;margin:8px 0 0;overflow-x:auto;scrollbar-width:none}
+.ch-recent .ch-chip{flex:none;font-size:12.5px;padding:4px 10px;color:var(--ch-muted)}
+.ch-recent .ch-chip-new{color:var(--ch-accent);border-color:color-mix(in srgb,var(--ch-accent) 40%,var(--ch-line))}
+/* An OpenVibe site picked from the words: which projects Codes will work on. */
+.ch-picked{display:flex;align-items:flex-start;gap:7px;margin:6px 2px 0;font-size:12.5px;line-height:1.45;color:var(--ch-soft)}
+.ch-picked .ch-i{width:15px;height:15px;margin-top:1px;color:var(--ch-accent)}
+.ch-picked b{color:var(--ch-ink);font-weight:650}
+/* Where the work runs, under the bar. */
+.ch-where{margin:6px 2px 0;font-size:12.5px;line-height:1.45;color:var(--ch-soft)}
+.ch-where>span{display:flex;align-items:flex-start;gap:7px}
+.ch-where .ch-i{width:15px;height:15px;margin-top:1px;color:var(--ch-accent)}
+.ch-where b{color:var(--ch-ink);font-weight:650}
+.ch-where a{color:var(--ch-accent);font-weight:600}
+.ch-where-tail{color:var(--ch-muted)}
+.ch-on{display:inline-flex;align-items:center;gap:4px;font-style:normal;font-weight:600;color:var(--ch-ok)}
+.ch-on::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
+/* The ideas rail, under the composer: it drifts sideways and stops under a pointer, the keyboard or its own pause.
+   Two copies make the loop seamless; the second is hidden from assistive tech and the keyboard. Motion off
+   makes it a still row that scrolls by hand; Calm keeps the drift, slower. */
+.ch-spark{display:flex;align-items:center;gap:4px;max-width:780px;margin:12px auto 0}
+.ch-spark-view{flex:1;min-width:0;overflow:hidden;-webkit-mask-image:linear-gradient(90deg,transparent,#000 5%,#000 95%,transparent);mask-image:linear-gradient(90deg,transparent,#000 5%,#000 95%,transparent)}
+.ch-spark-track{display:flex;width:max-content;animation:ch-drift var(--ch-drift,80s) linear infinite}
+.ch-spark-list{display:flex;gap:8px;margin:0;padding:2px 8px 2px 0;list-style:none}
+.ch-spark:hover .ch-spark-track,.ch-spark:focus-within .ch-spark-track,.ch-spark.is-paused .ch-spark-track{animation-play-state:paused}
+@keyframes ch-drift{to{translate:-50% 0}}
+.ch-idea{display:inline-flex;align-items:center;gap:8px;padding:8px 14px 8px 11px;border-radius:14px;border:1px solid var(--ch-line);background:var(--ch-card);color:var(--ch-soft);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer;transition:color .15s,border-color .15s}
+.ch-idea:hover,.ch-idea:focus-visible{color:var(--ch-ink);border-color:color-mix(in srgb,var(--ch-accent) 45%,var(--ch-line))}
+.ch-idea .ch-i{width:15px;height:15px;color:var(--ch-accent)}
+.ch-spark-pause{width:32px;height:32px}
+.ch-spark-pause .ch-i{width:15px;height:15px}
+.ch-spark .ch-i-play,.ch-spark.is-paused .ch-i-pause{display:none}
+.ch-spark.is-paused .ch-i-play{display:block}
+html[data-ov-motion=off] .ch-spark-view{overflow-x:auto;scrollbar-width:none}
+html[data-ov-motion=off] .ch-spark-list[aria-hidden],html[data-ov-motion=off] .ch-spark-pause{display:none}
+
+/* The workspace's other pages (Agents, Machines, Usage, Settings…) in the conversation's place: they keep their own
+   heading, so the head above them is only the phone's way to the rail. */
+.ch .ovt-page .c4{max-width:none;padding:0 0 44px}
+@media (min-width:761px){.ch .ovt.is-page .ovt-head{display:none}}
+@media (max-width:760px){.ch .ovt.is-page .ovt-head{min-height:44px}.ch .ovt-page .c4{padding:0 0 32px}.ch .ovt-page .c4-main{padding-top:6px}}
+
+/* A phone: the three cards stack, the repository box takes the row. */
+@media (max-width:760px){
+  .ch-pick-repo{flex:1 1 100%}
+  .ch-pick-repo input{width:auto;flex:1;min-width:0}
+  .ch-hello{gap:8px}
+  .ch-hello h1{font-size:23px}
+  .ch-hello p{font-size:14px}
+}
+/* The conductor's usage in the side panel (the failover, 2026-11-03): a meter per agent, the one that takes the next turn. */
+.ch .ovt-panel-rows .ch-usage-meter{display:block;height:5px;margin-top:6px;border-radius:3px;background:var(--ch-hover);overflow:hidden}
+.ch .ch-usage-meter>span{display:block;height:100%;border-radius:3px;background:var(--ch-ok)}
+.ch .ch-usage-meter.is-near>span{background:var(--ch-warn)}
+.ch .ch-usage-meter.is-full>span{background:var(--ch-bad)}
+.ch .ch-usage-next{font-style:normal;font-weight:600;font-size:12px;color:var(--ch-accent);margin-left:4px}
+.ch .ch-usage-note{margin:8px 0 0;padding:8px 10px;border-radius:8px;background:var(--ch-hover);color:var(--ch-soft);font-size:12px;line-height:1.45}
+.ch .ch-usage-foot{margin:8px 0 0;color:var(--ch-muted);font-size:12px;line-height:1.45}
+.ch .ch-usage-foot a{color:var(--ch-accent)}
+/* The home's line to the guided setup (2026-11-03): how far along, and what is next. */
+/* Setup, under the composer: a ring with the count, two left-aligned lines, never a centred line that wraps mid-phrase. */
+.ch .ch-setup-nudge{display:flex;align-items:center;gap:12px;width:100%;max-width:780px;margin:16px auto 0;padding:10px 12px 10px 10px;min-height:56px;box-sizing:border-box;border:1px solid var(--ch-line);border-radius:16px;background:var(--ch-card);color:var(--ch-soft);text-decoration:none;transition:border-color .15s,transform .15s}
+.ch .ch-setup-nudge:hover{border-color:color-mix(in srgb,var(--ch-accent) 50%,var(--ch-line))}
+.ch .ch-setup-ring{flex:none;position:relative;display:grid;place-items:center;width:38px;height:38px;border-radius:50%;background:conic-gradient(var(--ch-accent) calc(var(--p) * 1%),color-mix(in srgb,var(--ch-ink) 10%,transparent) 0)}
+.ch .ch-setup-ring::before{content:"";position:absolute;inset:4px;border-radius:50%;background:var(--ch-card)}
+.ch .ch-setup-ring b{position:relative;font-size:12px;font-weight:800;color:var(--ch-ink);font-variant-numeric:tabular-nums}
+.ch .ch-setup-text{display:grid;gap:1px;flex:1;min-width:0;text-align:left}
+.ch .ch-setup-text b{color:var(--ch-ink);font-size:14px;font-weight:650}
+.ch .ch-setup-text small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;color:var(--ch-muted)}
+.ch .ch-setup-nudge-go{flex:none;width:16px;height:16px;transform:rotate(-90deg)}
+/* ── 11-09: the composer's Options (openvibe-shared thread.composer options). Inside the panel each picker is a full row:
+   its name on the left in small type, the value as the control, the caret on the right; the kinds are a wrap of chips. ── */
+.ovt-opts-body .ch-pick{display:flex;width:100%;height:52px;padding:0 40px 0 14px;border:0;border-radius:14px;background:color-mix(in srgb,var(--ch-ink) 5%,transparent);color:var(--ch-ink);font-size:15px}
+.ovt-opts-body .ch-pick:hover{background:color-mix(in srgb,var(--ch-ink) 8%,transparent)}
+.ovt-opts-body .ch-pick .ch-sr,.ovt-opts-body .ch-kinds>.ch-sr{position:static;width:auto;height:auto;overflow:visible;clip:auto;flex:none;min-width:88px;color:var(--ch-muted);font-size:13px;font-weight:600}
+.ovt-opts-body .ch-pick select{flex:1;max-width:none;height:100%;font-size:15px;text-align:right;text-align-last:right;padding-right:6px}
+.ovt-opts-body .ch-pick .ch-i:not(.ch-caret){display:none}
+.ovt-opts-body .ch-pick .ch-caret{right:14px}
+.ovt-opts-body .ch-kinds{display:flex;flex-wrap:wrap;gap:6px;padding:10px 12px 12px;border-radius:14px;background:color-mix(in srgb,var(--ch-ink) 5%,transparent)}
+.ovt-opts-body .ch-kinds>.ch-sr{flex-basis:100%;margin-bottom:2px}
+.ovt-opts-body .ch-kind,.ovt-opts-body .ch-dim{height:40px}
+/* In the bar: the repository as one chip that takes the room left. */
+.ovt-c-tools .ch-pick-repo{flex:1 1 180px;min-width:0}
+.ovt-c-tools .ch-pick-repo input{width:100%}
+/* What Codes will do and where it runs: one quiet list under the box, each row an icon and a line, the same size. */
+.ch-picked,.ch-where>span{min-height:24px;align-items:center}
+.ch-where a{display:inline-flex;align-items:center;min-height:32px;padding:0 10px;margin-left:2px;border-radius:999px;background:color-mix(in srgb,var(--ch-accent) 12%,transparent);text-decoration:none}
+/* The modes: three equal parts, the question above follows the checked one. */
+.ch-modes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:min(420px,100%)}
+.ch-mode{justify-content:center}
+@media (max-width:520px){.ch-mode{padding:0 8px}.ch-mode:not(:has(input:checked)) .ch-mode-i{display:inline-grid}}
+.ch-hello h1>span{animation:ch-ask-in .28s cubic-bezier(.2,.9,.3,1) both}
+@keyframes ch-ask-in{from{opacity:0;transform:translateY(4px)}}
+
+/* Motion (ask 40, 11-09, the owner: "more fluid… transitions… custom animations… resize"): one highlight slides between the
+   three modes, each mode's own parts rise in as they appear, and the ideas cross-fade when their set changes. Calm keeps
+   short fades (gentle, not still). */
+.ch-modes{position:relative;isolation:isolate}
+.ch-modes.has-glide .ch-mode:has(input:checked){background:transparent;box-shadow:none}
+.ch-modes.has-glide::before{content:"";position:absolute;z-index:-1;top:4px;bottom:4px;left:0;width:var(--ch-glide-w,0);border-radius:999px;
+transform:translateX(var(--ch-glide-x,0));background:var(--ch-card);box-shadow:0 1px 2px rgba(0,0,0,.18),inset 0 0 0 1px color-mix(in srgb,var(--ch-accent) 45%,var(--ch-line));
+transition:transform .34s cubic-bezier(.2,.9,.25,1.12),width .34s cubic-bezier(.2,.9,.25,1)}
+.ch-modes.is-placing::before{transition:none}
+.ch :is(.ch-for-new,.ch-for-openvibe,.ch-for-code){animation:ch-rise .32s cubic-bezier(.2,.8,.2,1) both}
+[data-ch-ideas-track]{transition:opacity .18s ease,transform .18s ease}
+[data-ch-ideas-track].is-swapping{opacity:0;transform:translateY(4px)}
+@keyframes ch-rise{from{opacity:0;transform:translateY(6px)}}
+@keyframes ch-fade{from{opacity:0}}
+html[data-ov-motion=reduced] .ch :is(.ch-for-new,.ch-for-openvibe,.ch-for-code){animation-name:ch-fade;animation-duration:.2s}
+html[data-ov-motion=reduced] .ch-modes.has-glide::before{transition-duration:.18s;transition-timing-function:ease}
+
+/* ── The composer's row (11-14, the owner: "things are offset … clashing with each other and looking all buggy"):
+   one row on one line — the + (attach), the mic, the repository chip and the options on the left, Send on the
+   right, all 40 px tall, the same row on a computer. The repository chip shrinks with an ellipsis, so the row
+   never wraps, even at 360 px. ── */
+.ch .ovt-composer{grid-template-columns:minmax(0,1fr)}   /* the box never grows past its column, so the page never widens */
+.ch .ovt-composer .ovt-c-row{flex-wrap:nowrap}
+.ch .ovt-composer .ovt-c-tools{flex-wrap:nowrap;gap:6px}   /* the kit's own rule lets the row wrap; ours does not */
+.ch .ovt-composer .ovt-c-tools > *{flex:none}
+.ch .ovt-composer .ovt-c-tools > .ovt-attach-menu{order:-1}   /* the + first: the kit puts the mic in front of it */
+.ch .ovt-composer .ovt-c-tools > .ovt-opts-chips{flex:0 1 auto;min-width:0;overflow:hidden}
+.ch .ovt-composer .ovt-c-tools .ch-pick{height:40px;flex:0 1 auto;min-width:0;overflow:hidden}
+.ch .ovt-composer .ovt-c-tools .ch-pick select{flex:0 1 auto;min-width:0;max-width:100%}
+.ch .ovt-composer .ovt-c-tools .ch-pick-repo{flex:0 1 auto;min-width:64px;max-width:min(220px,max(72px,calc(100vw - 240px)))}
+.ch .ovt-composer .ovt-c-tools .ch-pick-repo input{flex:1 1 auto;width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis}
+/* The note is the box's own line: the composer grows with it, and nothing under the composer is covered by it. */
+.ch .ovt-composer .ovc-files{min-width:0;max-width:100%}   /* the chips scroll sideways; the page never grows */
+.ch .ovt-composer > .ovt-c-note{position:static;margin:6px 4px 0;text-align:left;font-size:12.5px}
+.ch .ovt-dock:has(.ovt-c-note:not(:empty)){padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
+.ch .ovt.is-start .ovt-dock:has(.ovt-c-note:not(:empty)){padding-bottom:max(24px,env(safe-area-inset-bottom,0px))}
+
+/* The messenger full-page (public/js/messenger.js, openvibe-shared ov-run.js OpenVibeRun.page): it fills the screen under
+   the navbar and above a phone's app bar; each side scrolls on its own. */
+.co-messenger { height: calc(100dvh - var(--ovnav-real-h, 52px) - var(--ovnav-appbar-h, 0px)); min-height: 420px; box-sizing: border-box; }
+html.co-has-messenger, html.co-has-messenger body { overflow: hidden; }
+
+/* Replays (plan §AD.6): the panel's share section, and the note at the top of the public page. */
+.ch-replay { display: grid; gap: 10px; font-size: 14px; }
+.ch-replay p { margin: 0; color: var(--ch-soft, var(--text-secondary)); line-height: 1.45; }
+.ch-replay-link { display: grid; gap: 6px; }
+.ch-replay-link span { font-size: 12.5px; color: var(--ch-soft, var(--text-secondary)); }
+.ch-replay-link input { box-sizing: border-box; width: 100%; min-height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border, rgba(127,127,127,.25)); background: var(--bg-primary, transparent); color: var(--text-primary); font: 13px ui-monospace, monospace; -webkit-appearance: none; appearance: none; }
+.ch-replay-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.ch-replay-acts form { margin: 0; }
+.ch-replay-acts .ovk-btn { min-height: 40px; }
+.ch-replay-note { margin: 0; padding: 8px 16px 10px; font-size: 13.5px; color: var(--ch-soft, var(--text-secondary)); border-bottom: 1px solid var(--border, rgba(127,127,127,.18)); }
+.ch-is-replay .ovt-dock:empty { display: none; }
+
+/* Task 66 (12-16): the practice prompts' resting border was 1.43:1 against the page, so it read as plain text.
+   A stronger mix of the secondary text keeps the edge visible without turning every idea into a selection (#912). */
+.ch-idea { border-color: color-mix(in srgb, var(--ch-soft) 65%, var(--ch-line)); }
+
+/* Task 95 (12-16): the setup rail filter shows its focus ring (#2015, #2178). */
+#ch-rail-q:focus-visible { outline: 2px solid var(--accent, #7c6cff); outline-offset: 2px; }
+
+/* Task 186 UI note #1136: the session overlay is on chat pages, which do not load run.css. */
+button.ovse-yai-r { white-space: normal; overflow: visible; text-overflow: clip; max-width: 100%; }
+.ovse-yai-r .ovse-yai-t b { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }

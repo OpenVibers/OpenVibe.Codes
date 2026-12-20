@@ -56,20 +56,33 @@ async function startNetwork({ sandboxAudiences = ['openvibe.events', 'openvibe.m
         users: new Map(), byUsername: new Map(), projects: new Map(), members: new Map(), apps: new Map(), creds: new Map(),
         grants: new Map(), quotas: new Map(), usage: new Map(), audit: [], codes: new Map(), refresh: new Map(),
         catalog: null, down: false, requests: [], tokenRequests: [], exportTokens: [], exportTtl: 300,
+        vault: new Map(),   // OpenVibe.AI's stand-in: a person's own keys, by subject and provider
+        nodes: new Map(),   // Network's node principals (a person's machines), by principal id
     };
     let issuer = null;
     let nextUserId = 1;
 
     const problem = (json, status, code, detail) => json(status, { type: `https://openvibe.network/problems/${code}`, title: 'Error', status, code, detail, error: detail, request_id: `req_${crypto.randomBytes(6).toString('hex')}` }, { 'Content-Type': 'application/problem+json' });
 
-    function addUser(username, { role = 'user' } = {}) {
-        const u = { id: nextUserId++, subject: ids.newId('user'), username, display_name: username, role };
+    function addUser(username, { role = 'user', githubLogin = null } = {}) {
+        const u = { id: nextUserId++, subject: ids.newId('user'), username, display_name: username, role, github_login: githubLogin };
         st.users.set(u.id, u); st.byUsername.set(username, u);
         return u;
     }
-    function userToken(u, { ttl = 3600, iat = null } = {}) {
+    function userToken(u, { ttl = 3600, iat = null, audience = null } = {}) {
         const now = iat != null ? iat : Math.floor(Date.now() / 1000);
-        return signJwt({ iss: issuer, sub: u.id, subject_id: u.subject, username: u.username, display_name: u.display_name, role: u.role, aud: ['openvibe.network'], iat: now, exp: now + ttl }, privatePem);
+        return signJwt({ iss: issuer, sub: u.id, subject_id: u.subject, username: u.username, display_name: u.display_name, role: u.role, ...(u.github_login ? { github_login: u.github_login } : {}), aud: audience || ['openvibe.network'], iat: now, exp: now + ttl }, privatePem);
+    }
+    /**
+     * A Dock token exactly as Network mints one for the public client `companion`: the private `<network>/dock`
+     * issuer, audience openvibe.network, client_id, scope and refresh family, and no role or staff caps.
+     */
+    function dockToken(u, { ttl = 3600, iat = null, scope = 'agent.view', clientId = 'companion', subject = u.subject, fam = 'fam_0123456789abcdef01234567' } = {}) {
+        const now = iat != null ? iat : Math.floor(Date.now() / 1000);
+        return signJwt({
+            iss: `${issuer}/dock`, sub: u.id, id: u.id, subject_id: subject, username: u.username, display_name: u.display_name,
+            client_id: clientId, scope, fam, aud: ['openvibe.network', 'openvibe.chat'], iat: now, exp: now + ttl,
+        }, privatePem);
     }
     function userFrom(req) {
         const h = String(req.headers.authorization || '');
@@ -281,8 +294,14 @@ async function startNetwork({ sandboxAudiences = ['openvibe.events', 'openvibe.m
                     return json(200, { access_token: userToken(user), refresh_token: rt, token_type: 'Bearer' });
                 }
                 if (body.grant_type === 'client_credentials') {
+                    // A run token (Codes C3): it may name the person it acts for and live longer than five minutes.
                     const now = Math.floor(Date.now() / 1000);
-                    return json(200, { access_token: serviceAuth.signServiceToken({ iss: issuer, sub: 'svc:codes', actor_type: 'service', aud: [body.audience || 'openvibe.events'], cap: String(body.scope || '').split(/\s+/).filter(Boolean), iat: now, exp: now + 300, jti: crypto.randomUUID() }, privatePem), token_type: 'Bearer', expires_in: 300 });
+                    const ttl = Math.min(7200, Math.max(60, Number(body.ttl) || 300));
+                    const claims = { iss: issuer, sub: 'svc:codes', actor_type: 'service', aud: [body.audience || 'openvibe.events'], cap: String(body.scope || '').split(/\s+/).filter(Boolean), iat: now, exp: now + ttl, jti: crypto.randomUUID() };
+                    if (body.on_behalf_of) claims.on_behalf_of = String(body.on_behalf_of);
+                    st.tokenRequests[st.tokenRequests.length - 1].on_behalf_of = body.on_behalf_of || null;
+                    st.tokenRequests[st.tokenRequests.length - 1].ttl = body.ttl || null;
+                    return json(200, { access_token: serviceAuth.signServiceToken(claims, privatePem), token_type: 'Bearer', expires_in: ttl });
                 }
             }
             const a = st.apps.get(body.client_id);
@@ -298,6 +317,81 @@ async function startNetwork({ sandboxAudiences = ['openvibe.events', 'openvibe.m
             if (!wanted.length) return json(400, { error: 'invalid_scope', error_description: `no grants for audience ${body.audience}` });
             return json(200, { access_token: mintApp(a, body.audience, wanted), token_type: 'Bearer', expires_in: 300, scope: wanted.join(' ') });
         }
+        // ── OpenVibe.AI's stand-in (Codes C3): the vault of a person's own keys and the two model endpoints ──
+        // The person's own keys on Your AI (L36): read with their own token; tests put rows in st.selfKeys.
+        if (url.pathname === '/api/v1/me/credentials' && req.method === 'GET') {
+            st.meRequests = st.meRequests || [];
+            st.meRequests.push(String(req.headers.authorization || ''));
+            if (!String(req.headers.authorization || '').startsWith('Bearer ')) return problem(json, 401, 'token.missing', 'a person token is required');
+            return json(200, { credentials: st.selfKeys || [] });
+        }
+        if (url.pathname.startsWith('/api/v1/credentials/')) {
+            const parts = url.pathname.split('/').filter(Boolean);   // api, v1, credentials, subject, provider
+            const subject = parts[3]; const provider = parts[4];
+            if (!subject || !provider) return problem(json, 404, 'route.not_found', 'no such route');
+            const key = `${subject}:${provider}`;
+            const view = (row) => row && ({ subject: row.subject, owner: 'codes', provider: row.provider, base_url: row.base_url || null, key_hint: `\u2026${String(row.key || '').slice(-4)}`, models: {}, budget_usd_per_day: row.budget_usd_per_day == null ? null : row.budget_usd_per_day, spent_usd_today: row.spent_usd_today || 0, created_at: row.created_at, updated_at: row.updated_at, last_used_at: row.last_used_at || null });
+            if (req.method === 'PUT') {
+                let body = {};
+                try { body = JSON.parse(raw.toString('utf8') || '{}'); } catch { return problem(json, 400, 'input.invalid', 'body is not JSON'); }
+                const prev = st.vault.get(key);
+                const row = { subject, provider, key: body.key != null ? String(body.key) : (prev ? prev.key : ''), base_url: body.base_url != null ? body.base_url : (prev ? prev.base_url : null), budget_usd_per_day: body.budget_usd_per_day != null ? body.budget_usd_per_day : (prev ? prev.budget_usd_per_day : null), spent_usd_today: prev ? prev.spent_usd_today : 0, created_at: prev ? prev.created_at : new Date().toISOString(), updated_at: new Date().toISOString(), last_used_at: prev ? prev.last_used_at : null };
+                st.vault.set(key, row);
+                return json(200, view(row));
+            }
+            if (req.method === 'GET') {
+                const row = st.vault.get(key);
+                if (!row) return problem(json, 404, 'credential.not_found', 'no credential stored for that subject');
+                return json(200, view(row));
+            }
+            if (req.method === 'DELETE') {
+                if (!st.vault.has(key)) return problem(json, 404, 'credential.not_found', 'no credential stored for that subject');
+                st.vault.delete(key);
+                return json(204, {});
+            }
+            return problem(json, 404, 'route.not_found', 'no such route');
+        }
+        if (url.pathname === '/v1/messages' || url.pathname === '/v1/chat/completions') {
+            const credential = String(req.headers['x-openvibe-credential'] || '');
+            st.modelRequests = st.modelRequests || [];
+            st.modelRequests.push({ path: url.pathname, credential, authorization: String(req.headers.authorization || '') });
+            if (st.modelFails) return json(503, { type: 'error', error: { type: 'overloaded_error', message: st.modelFails } });
+            return json(200, url.pathname === '/v1/messages'
+                ? { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], model: 'openvibe', usage: { input_tokens: 1, output_tokens: 1 } }
+                : { id: 'chatcmpl_1', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], model: 'openvibe', usage: { prompt_tokens: 1, completion_tokens: 1 } });
+        }
+        if (url.pathname === '/api/v1/link/compute' && req.method === 'GET') {
+            const u = userFrom(req);
+            if (!u) return problem(json, 401, 'auth.required', 'sign in to see where work can run');
+            const candidates = [...st.nodes.values()].filter((n) => n.owner === u.subject && n.view.status === 'active').map((n) => ({
+                id: n.view.principal, principal_id: n.view.principal, kind: 'personal', name: n.view.name || n.view.principal,
+                status: n.view.last_seen_at ? 'ready' : 'unavailable', reason: n.view.last_seen_at ? null : 'This machine is offline.',
+                price: { amount_usd: 0, unit: 'hour' },
+            }));
+            return json(200, { sources: [
+                { kind: 'personal', name: 'Your Link machines', status: candidates.some((c) => c.status === 'ready') ? 'ready' : 'unavailable', reason: null },
+                { kind: 'cloud', name: 'OpenVibe cloud machines', status: 'coming_soon', reason: 'No cloud pool is accepting jobs yet.' },
+                { kind: 'exchange', name: 'Exchange GPU rentals', status: 'coming_soon', reason: 'A live quote is required.', price: null },
+                { kind: 'community', name: 'Community machines', status: 'coming_soon', reason: 'Shared placement is being connected.' },
+            ], candidates });
+        }
+        // ── Network's Link principals (Codes C4b): a person's own machines ──
+        if (url.pathname === '/api/v1/me/nodes' || url.pathname.startsWith('/api/v1/me/nodes/')) {
+            const u = userFrom(req);
+            if (!u) return problem(json, 401, 'auth.required', 'sign in to see your machines');
+            if (req.method === 'GET' && url.pathname === '/api/v1/me/nodes') {
+                const mine = [...st.nodes.values()].filter((n) => n.owner === u.subject).map((n) => ({ ...n.view }));
+                return json(200, { nodes: mine });
+            }
+            const m = /^\/api\/v1\/me\/nodes\/([^/]+)\/revoke$/.exec(url.pathname);
+            if (req.method === 'POST' && m) {
+                const node = st.nodes.get(decodeURIComponent(m[1]));
+                if (!node || node.owner !== u.subject) return problem(json, 404, 'registry.unknown_node', 'no such machine of yours');
+                node.view = { ...node.view, status: 'revoked', revoked_at: new Date().toISOString() };
+                return json(200, node.view);
+            }
+            return problem(json, 404, 'route.not_found', 'no such route');
+        }
         if (url.pathname.startsWith('/api/v1/projects')) {
             const u = userFrom(req);
             if (u === 'expired') return problem(json, 401, 'auth.expired', 'access token expired; refresh it');
@@ -306,13 +400,31 @@ async function startNetwork({ sandboxAudiences = ['openvibe.events', 'openvibe.m
             const parts = url.pathname.replace(/^\/api\/v1\/projects\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
             return await projectsApi(req, raw, json, u, parts, url.searchParams);
         }
+        // The sharing system's (openvibe-sdk/share) name lookups and notifications.
+        if (url.pathname === '/internal/identity/resolve' && req.method === 'GET') {
+            const name = String(url.searchParams.get('username') || '').toLowerCase();
+            const u = st.byUsername.get(name);
+            if (!u) return problem(json, 404, 'identity.name_not_found', 'no such person');
+            return json(200, { subject: { type: 'user', id: u.subject }, username: u.username, display_name: u.display_name });
+        }
+        if (url.pathname === '/internal/identity/resolve-batch' && req.method === 'POST') {
+            const ids = JSON.parse(raw.toString('utf8') || '{}').subject_ids || [];
+            const results = {};
+            for (const subjectId of ids) {
+                const u = [...st.users.values()].find((x) => x.subject === subjectId);
+                if (u) results[subjectId] = { subject: { type: 'user', id: u.subject }, username: u.username, display_name: u.display_name };
+            }
+            return json(200, { results });
+        }
+        if (url.pathname === '/internal/notifications/push' && req.method === 'POST') return json(200, { ok: true });
+
         return json(404, { error: 'not found' });
     });
     issuer = srv.url;
 
     return {
         url: srv.url, publicPem, privatePem, state: st, requests: st.requests, tokenRequests: st.tokenRequests,
-        addUser, userToken,
+        addUser, userToken, dockToken,
         /** An authorization code the mock will exchange for this user if the verifier matches. */
         issueCode(user, challenge) { const code = `code_${crypto.randomBytes(8).toString('hex')}`; st.codes.set(code, { user, challenge }); return code; },
         setAllowance(projectId, caps) { st.projects.get(projectId).allowance = caps; },
@@ -320,6 +432,7 @@ async function startNetwork({ sandboxAudiences = ['openvibe.events', 'openvibe.m
         setUsage(projectId, body) { st.usage.set(projectId, body); },
         setQuota(projectId, capability, limit, window, unit) { st.quotas.set(`${projectId} ${capability}`, { project_id: projectId, capability, limit, window, unit, updated_at: new Date().toISOString() }); },
         setCatalog(list) { st.catalog = list; },
+        addNode(subject, view) { st.nodes.set(view.principal, { owner: subject, view }); return view; },
         setDown(v) { st.down = v; },
         mintApp: (appId, audience, cap, extra = {}) => { const a = st.apps.get(appId); const now = Math.floor(Date.now() / 1000); return serviceAuth.signServiceToken({ iss: issuer, sub: `app:${a.id}`, actor_type: 'app', aud: [audience], cap, ns: [a.project_id], project_id: a.project_id, env: a.environment, iat: now, exp: now + 300, jti: `tok_${crypto.randomBytes(8).toString('hex')}`, ...extra }, privatePem); },
         /** A Network client-credentials token: a first-party service (svc:<id>) or an app (app:<id>), for audience, holding cap. */
@@ -328,4 +441,28 @@ async function startNetwork({ sandboxAudiences = ['openvibe.events', 'openvibe.m
     };
 }
 
-module.exports = { startNetwork, signJwt };
+/**
+ * An in-process stand-in for the part of OpenVibe.Bot Codes reads (Codes C9c): GET /api/v1/machines, the person's own
+ * machines with their fleet and their Network id. `machines` are seeded with addMachine({ id: 'dev_…', node_id,
+ * name, online, fleet, fleet_at }) — the device id is what Run pins a job to, the node id what Network knows it by.
+ * Every request is recorded, with its Bearer, so a test can assert who read what.
+ */
+async function startBot() {
+    const st = { machines: [], requests: [], down: false };
+    const srv = await listen((req, raw, json) => {
+        const url = new URL(req.url, 'http://x');
+        st.requests.push({ method: req.method, path: url.pathname, authorization: String(req.headers.authorization || '') });
+        if (st.down) return json(503, { code: 'bot.unavailable', detail: 'Bot is restarting' });
+        if (url.pathname !== '/api/v1/machines') return json(404, { code: 'route.not_found', detail: 'no such route' });
+        if (!String(req.headers.authorization || '').startsWith('Bearer ')) return json(401, { code: 'auth.required', detail: 'sign in to see your machines' });
+        return json(200, { machines: st.machines });
+    });
+    return {
+        url: srv.url, state: st, requests: st.requests,
+        addMachine(m) { const row = { online: true, fleet: null, fleet_at: null, ...m }; st.machines.push(row); return row; },
+        setDown(v) { st.down = v; },
+        close: srv.close,
+    };
+}
+
+module.exports = { startNetwork, startBot, signJwt };

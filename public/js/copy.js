@@ -5,10 +5,11 @@
         var target = document.querySelector(btn.getAttribute('data-copy'));
         if (!target || !navigator.clipboard) return;
         btn.hidden = false;
+        var label = btn.textContent;
         btn.addEventListener('click', function () {
             navigator.clipboard.writeText(target.value || target.textContent || '').then(function () {
                 btn.textContent = 'Copied';
-                setTimeout(function () { btn.textContent = 'Copy secret'; }, 2000);
+                setTimeout(function () { btn.textContent = label; }, 2000);
             }, function () { target.select && target.select(); });
         });
     });

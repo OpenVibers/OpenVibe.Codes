@@ -58,8 +58,8 @@ first `docs/adr/` — the plan (§8) lists **ADR-050 Codes Harness Fabric** amon
 - **The product half of T16 does not exist in Codes yet.** There is no workspace, editor, terminal, task feed, diff,
   review verdict, cost, or branch/PR code in `server/` — the strings do not appear. T16's product line is
   "repository browser, workspace, editor, terminal, task feed, tests, diff, harness explanation, review verdict, cost,
-  branch/PR flow — usable hosted and on a Node (T14) for local harnesses", and T16's dependency line is
-  "T1 (Fabric offers), T2 (projects/grants), T5 (metering/Vibes), T17 (Actor for planning), T14 (Run/Node for
+  branch/PR flow — usable hosted and on a Link (T14) for local harnesses", and T16's dependency line is
+  "T1 (Fabric offers), T2 (projects/grants), T5 (metering/Vibes), T17 (Actor for planning), T14 (Run/Link for
   execution)". The plan does not use the phrase "forge model"; the repository/branch/PR authority it describes is
   Forgejo/GitHub under T16, and the project/grant authority is T2.
 - **Forgejo is a Codes deliverable that must not gate Codes.** T16: "**Forgejo belongs here,** not in generic
@@ -82,13 +82,16 @@ first `docs/adr/` — the plan (§8) lists **ADR-050 Codes Harness Fabric** amon
    (`app.js:79-80`), never a runtime surprise.
 3. **One harness × agent pair is one `platform.resource-offer@1` of `kind: harness`** with the catalog row as its
    `platform.harness-offer@1` `detail` (`harness-placement.js:31-58`). Offers carry `task:<kind>`, `harness:<flag>` and
-   `runtime:<class>` capabilities; a row that declares no runtime declares none (no default is synthesized).
+   `runtime:<class>` capabilities; a row that declares no runtime declares none (no default is synthesized). They also
+   carry one `harness:<field>-<value>` capability per field of the runtime capability manifest
+   (`engine/runtime.js`, `docs/harness-runtime.md`) — terminal status, steering, checkpointing, subagents, context
+   handoff and enforcement — so the router routes on the harness's declared behavior, never on a provider name.
 4. **The read surface is `GET /api/v1/harnesses` and `POST /api/v1/harnesses/route`, plus the read-only docs page.**
    These are additive and public-read; they expose the catalog and the placement decision with reasons and candidates
    (`api.js:61-81`). Nothing in this surface launches a harness, streams a run, meters usage or resumes a session.
 5. **The write half is deferred, and its dependencies are named, not guessed.** Workspace, branch, PR/review, usage and
    execution depend on T1 (`platform.agent-offer@1` / Fabric offers), T2 (projects and grants), T5 (metering/Vibes),
-   T14 (Run/Node execution) and T17 (Actor planning), per T16's dependency line. This record fixes no interface for
+   T14 (Run/Link execution) and T17 (Actor planning), per T16's dependency line. This record fixes no interface for
    them; they are **open** until those tracks land.
 6. **Forgejo does not gate the fabric.** Codes must understand repository/branch/fork/PR/MR, CI and provenance, and
    the platform supports GitHub and Forgejo adapters "regardless of which is canonical" (T16). The migration to

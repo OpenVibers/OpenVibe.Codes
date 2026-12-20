@@ -23,6 +23,7 @@ const { createHarnesses } = require('../server/domain/harnesses');
 const placement = require('../server/domain/harness-placement');
 const cli = require('./adapters/cli');
 const { apiAgent } = require('./adapters/api');
+const acp = require('./adapters/acp');
 const ev = require('./events');
 const { createStore } = require('./sessions');
 
@@ -53,21 +54,120 @@ function projectProvider(env) {
     return { x_openvibe: { provider: { base_url: env.OPENVIBE_AI_PROVIDER_URL || 'https://api.openai.com/v1', model: env.OPENVIBE_AI_PROVIDER_MODEL || 'gpt-5-mini', secret: env.OPENVIBE_AI_SECRET } } };
 }
 
+/** The Exchange's compatible API. The SDK's Exchange client adds /v1/chat/completions to this origin. */
+const EXCHANGE_URL = 'https://api.openvibe.exchange';
+
+const trimSlash = (s) => String(s || '').replace(/\/+$/, '');
+const yes = (v) => /^(1|true|yes|on)$/i.test(String(v == null ? '' : v).trim());
+
+/** Is this address OpenVibe's own (the Exchange, or OpenVibe.AI behind it)? The direct DeepSeek path never names it. */
+function platformHost(value) {
+    try {
+        const host = new URL(String(value)).hostname.toLowerCase();
+        return ['openvibe.ai', 'openvibe.services', 'openvibe.exchange'].some((name) => host === name || host.endsWith(`.${name}`));
+    } catch { return false; }
+}
+
+/**
+ * The Exchange key the deepseek agent sends with: the person's own Exchange key first, then the service's, then a
+ * Network token minted from the app's client credentials (the way the openvibe-ai harness gets its bearer). A hosted
+ * run's older environment (a Codes run token at AI as DEEPSEEK_BASE_URL/DEEPSEEK_API_KEY) is accepted as the person's
+ * key too, unless the request names one of their own provider keys with OPENVIBE_CODES_HEADERS (that key rides a
+ * header the SDK's Exchange client cannot add, so that run keeps the AI path).
+ */
+function exchangeKeyOf(env) {
+    if (env.OPENVIBE_EXCHANGE_KEY) return { key: env.OPENVIBE_EXCHANGE_KEY };
+    if (env.OPENVIBE_EXCHANGE_SERVICE_KEY) return { key: env.OPENVIBE_EXCHANGE_SERVICE_KEY };
+    if (env.OPENVIBE_APP_ID && env.OPENVIBE_APP_SECRET) return { token: networkToken() };
+    if (env.DEEPSEEK_API_KEY && platformHost(env.DEEPSEEK_BASE_URL) && !env.OPENVIBE_CODES_HEADERS) return { key: env.DEEPSEEK_API_KEY };
+    return null;
+}
+
+/**
+ * The deepseek harness: OpenVibe.Exchange's compatible API by default, through the SDK's Exchange client, with the
+ * same model id and tool loop. The direct DeepSeek API stays only for an operator's own key on a self-hosted run:
+ *
+ *   - OPENVIBE_CODES_DEEPSEEK_DIRECT=1 with DEEPSEEK_API_KEY → always direct (their own key, their own endpoint);
+ *   - DEEPSEEK_API_KEY with no Exchange key and no DEEPSEEK_BASE_URL (or a non-OpenVibe one) → direct, the old
+ *     behaviour for a machine that runs DeepSeek with its own key;
+ *   - a request naming the person's own provider key (OPENVIBE_CODES_HEADERS) → direct to the platform address,
+ *     because that credential header cannot ride the Exchange client.
+ * A bare hosted run token at OpenVibe.AI (DEEPSEEK_BASE_URL there, DEEPSEEK_API_KEY = run token) goes through
+ * Exchange: api.openvibe.exchange speaks the same compatible API and takes the same person's token.
+ */
+/**
+ * The model the Exchange should run: the agent's own id (deepseek-chat), or an Exchange catalog id when
+ * OPENVIBE_EXCHANGE_MODEL names one. The id is sent as it is, the same model id the agent asked for; the Exchange's
+ * router chooses the offer that can run the request (today its DeepSeek offer does not declare tools, so a tool loop
+ * is answered by a tool-capable offer and the result names the model that ran).
+ */
+function exchangeModelOf(model, env) {
+    return String((env && env.OPENVIBE_EXCHANGE_MODEL) || model || 'deepseek-chat').trim();
+}
+
+function deepseekAdapter(env) {
+    const ownKey = env.DEEPSEEK_API_KEY;
+    const ownBase = trimSlash(env.DEEPSEEK_BASE_URL);
+    const forced = yes(env.OPENVIBE_CODES_DEEPSEEK_DIRECT);
+    const ownCredential = Boolean(env.OPENVIBE_CODES_HEADERS);
+    const exchange = ownCredential && !env.OPENVIBE_EXCHANGE_KEY && !env.OPENVIBE_EXCHANGE_SERVICE_KEY ? null : exchangeKeyOf(env);
+    const direct = ownKey && (forced || ownCredential || (!exchange && (ownBase ? !platformHost(ownBase) : true)));
+    if (direct) {
+        return apiAgent({ id: 'deepseek', name: 'DeepSeek', baseUrl: ownBase || 'https://api.deepseek.com', keyEnv: 'DEEPSEEK_API_KEY', model: 'deepseek-chat', priceIn: 0.00027, priceOut: 0.0011 });
+    }
+    if (exchange) {
+        const baseUrl = trimSlash(env.OPENVIBE_EXCHANGE_URL) || EXCHANGE_URL;
+        return apiAgent({
+            id: 'deepseek', name: 'DeepSeek', model: 'deepseek-chat',
+            exchange: { baseUrl, ...exchange },
+            // The agent's model id is sent as it is; OPENVIBE_EXCHANGE_MODEL names an Exchange catalog id instead.
+            mapModel: exchangeModelOf,
+            priceIn: 0.00027, priceOut: 0.0011,
+            available: () => ({ available: true, where: baseUrl }),
+        });
+    }
+    return apiAgent({
+        id: 'deepseek', name: 'DeepSeek', model: 'deepseek-chat', priceIn: 0.00027, priceOut: 0.0011,
+        available: () => ({ available: false, reason: 'set OPENVIBE_EXCHANGE_KEY (an Exchange key from openvibe.exchange) for the default path, or DEEPSEEK_API_KEY and OPENVIBE_CODES_DEEPSEEK_DIRECT=1 for your own DeepSeek key' }),
+    });
+}
+
 /** The adapter for each catalog harness (the catalog row's id). */
 function adaptersFor(env) {
     return {
         'claude-code': cli.claudeCode,
+        // Claude Code on the person's own endpoint: the same CLI, the connection's environment (Codes C3).
+        'claude-other': cli.claudeOther,
+        // MiniMax Code: the person's own MiniMax sign-in on this machine.
+        'minimax-code': cli.minimaxCode,
+        muse: cli.muse,
+        // Antigravity CLI: the person's own Google sign-in on this machine (engine/adapters/antigravity.js).
+        antigravity: cli.antigravity,
         codex: cli.codex,
         opencode: cli.opencode,
         'command-code': cli.commandCode,
         aider: cli.aider,
-        deepseek: apiAgent({ id: 'deepseek', name: 'DeepSeek', baseUrl: env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com', keyEnv: 'DEEPSEEK_API_KEY', model: 'deepseek-chat', priceIn: 0.00027, priceOut: 0.0011 }),
+        deepseek: deepseekAdapter(env),
         // OpenVibe.AI's OpenAI-compatible endpoint: its router picks the model, each answer reports its cost.
         // OPENVIBE_AI_SECRET names a project secret granted to ai (ADR-056): AI sends each request to the project's own
         // provider (OPENVIBE_AI_PROVIDER_URL, OPENVIBE_AI_PROVIDER_MODEL) with that key, revealed per request by Network.
-        'openvibe-ai': apiAgent({ id: 'openvibe-ai', name: 'OpenVibe.AI', baseUrl: env.OPENVIBE_AI_URL || 'https://ai.openvibe.services/v1', token: networkToken(), model: 'openvibe', extra: projectProvider }),
+        'openvibe-ai': apiAgent({ id: 'openvibe-ai', name: 'OpenVibe.AI', baseUrl: env.OPENVIBE_AI_URL || 'https://ai.openvibe.services/v1', token: networkToken(), model: 'openvibe', extra: projectProvider, advisorEndpoint: true }),
         'openai-compatible': apiAgent({ id: 'openai-compatible', name: 'Your own model', baseUrl: env.OPENVIBE_CODES_BASE_URL || 'http://127.0.0.1:8080/v1', keyEnv: 'OPENVIBE_CODES_API_KEY', model: env.OPENVIBE_CODES_MODEL || 'local' }),
+        // The Agent Client Protocol's agents (harness/acp-agents.json, pinned from the public ACP registry): Gemini CLI,
+        // Qwen Code, Kimi Code, Grok, Copilot, Cline, Kilo, deepagents, Claude and Codex through their ACP bridges, …,
+        // all through one client (harness/adapters/acp.js), each with the person's own sign-in on the machine.
+        ...acpAdapters(env),
     };
+}
+
+/** One ACP adapter per pinned agent: npx or uvx at its exact version, or one the person installed (on PATH). */
+function acpAdapters(env = process.env) {
+    const out = {};
+    for (const a of require('./acp-agents.json').agents) {
+        const launch = acp.launchOf(a, { which: (bin) => onPath(bin, env) });
+        if (launch) out[a.id] = acp.acpAgent({ id: a.id, name: a.name, cmd: launch.cmd, args: launch.args, env: launch.env });
+    }
+    return out;
 }
 
 /** Is the executable on PATH? (No shell, no `which`.) */
@@ -78,12 +178,52 @@ function onPath(bin, env) {
     return null;
 }
 
+// A binary's version, asked once per binary and kept by its path and modification time (`agents` asked every CLI on every
+// call: about 1 s on a machine with six of them).
+let versionCache = null;
+function cachedVersion(bin, ask, env) {
+    let key = null;
+    try { const st = fs.statSync(bin); key = `${bin}|${st.mtimeMs}|${st.size}`; } catch { return ask(); }
+    const file = path.join(env.OPENVIBE_CODES_HOME || path.join(env.HOME || require('os').homedir(), '.openvibe-codes'), 'cache', 'versions.json');
+    if (!versionCache) { try { versionCache = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { versionCache = {}; } }
+    if (Object.prototype.hasOwnProperty.call(versionCache, key)) return versionCache[key];
+    const v = ask() || null;
+    versionCache[key] = v;
+    try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(versionCache)); } catch { /* a read-only home: ask next time */ }
+    return v;
+}
+
+const checkCache = new Map();
+function cachedCheck(adapter, env) {
+    const file = path.join(env.OPENVIBE_CODES_HOME || path.join(env.HOME || require('os').homedir(), '.openvibe-codes'), 'cache', 'checks.json');
+    const key = `${adapter.id}|${env.OPENVIBE_CODES_PROFILE || ''}`;
+    if (!checkCache.size) { try { for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(file, 'utf8')))) checkCache.set(k, v); } catch { /* none yet */ } }
+    const hit = checkCache.get(key);
+    if (hit && Date.now() - hit.at < adapter.checkTtlMs) return hit.value;
+    const value = adapter.check(env);
+    checkCache.set(key, { at: Date.now(), value });
+    try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(Object.fromEntries(checkCache))); } catch { /* read-only: check next time */ }
+    return value;
+}
+
 function availability(adapter, env) {
     if (!adapter) return { available: false, reason: 'no adapter for this harness yet' };
     if (adapter.kind === 'cli') {
         const where = onPath(adapter.bin, env);
-        return where ? { available: true, where } : { available: false, reason: `\`${adapter.bin}\` is not on PATH (install ${adapter.name})` };
+        if (!where) return { available: false, reason: `\`${adapter.bin}\` is not on PATH (install ${adapter.name})` };
+        // A harness that needs something else besides the binary (Claude Code on another provider needs its endpoint
+        // and its token) says so in its own words.
+        if (adapter.check) {
+            // A check may ask a server (Muse asks Meta for its usage: 0.35 s): its answer holds for two minutes.
+            const c = (adapter.checkTtlMs ? cachedCheck(adapter, env) : adapter.check(env)) || {};
+            if (!c.available) return { available: false, reason: c.reason || `${adapter.name} is not set up here` };
+        }
+        const out = { available: true, where };
+        // The version the binary reports about itself, when it answers.
+        if (adapter.version) { const v = cachedVersion(where, () => adapter.version(env), env); if (v) out.version = v; }
+        return out;
     }
+    if (typeof adapter.available === 'function') return adapter.available(env);
     if (adapter.id === 'openvibe-ai') return env.OPENVIBE_AI_TOKEN || (env.OPENVIBE_APP_ID && env.OPENVIBE_APP_SECRET) ? { available: true, where: adapter.baseUrl } : { available: false, reason: 'set OPENVIBE_APP_ID and OPENVIBE_APP_SECRET (an app of your project on openvibe.services with ai.app.run)' };
     if (adapter.id === 'openai-compatible') return env.OPENVIBE_CODES_BASE_URL ? { available: true, where: env.OPENVIBE_CODES_BASE_URL } : { available: false, reason: 'set OPENVIBE_CODES_BASE_URL (and OPENVIBE_CODES_MODEL) to your server' };
     return env[adapter.keyEnv] ? { available: true, where: adapter.baseUrl } : { available: false, reason: `set ${adapter.keyEnv}` };
@@ -116,6 +256,16 @@ function handoffNote({ prompt, from, why, tally, cwd }) {
     ].filter((l) => l !== '').join('\n');
 }
 
+/**
+ * Why an agent cannot take a run at this permission, or null. An agent with no edits-only mode (OpenCode, Command Code:
+ * their unattended flag approves the shell too) takes an "edit" run only inside a sandbox; on the person's own
+ * computer it takes "full" (they asked for anything) or nothing.
+ */
+function unfitFor(adapter, { permission, sandboxed }) {
+    if (!adapter || adapter.editsOnly !== false || permission !== 'edit' || sandboxed) return null;
+    return `${adapter.name || adapter.id} has no edits-only mode: outside a sandbox it would run any command. Use --permission full, or run it on a paired machine`;
+}
+
 function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch, store = createStore({ env }), catalog = createHarnesses() } = {}) {
     const adapters = adaptersFor(env);
 
@@ -124,15 +274,16 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
     }
 
     /** The placement decision among the agents available here; `exclude` leaves harnesses out (a hand-off's earlier attempts). */
-    function route({ task = 'edit', requirements = {}, exclude = [] } = {}) {
+    function route({ task = 'edit', requirements = {}, exclude = [], permission = null, sandboxed = false } = {}) {
         const opts = {};
         const why = {};
         for (const h of catalog.list()) {
             const a = availability(adapters[h.id], env);
-            const down = !a.available || exclude.includes(h.id);
+            const unfit = unfitFor(adapters[h.id], { permission, sandboxed });
+            const down = !a.available || exclude.includes(h.id) || !!unfit;
             for (const agent of catalog.agents(h.id)) {
                 const id = `${h.id}:${agent.id || agent.model}`;
-                if (down) { opts[id] = { health: 'down' }; why[id] = exclude.includes(h.id) ? 'already tried in this run' : a.reason; }
+                if (down) { opts[id] = { health: 'down' }; why[id] = exclude.includes(h.id) ? 'already tried in this run' : unfit || a.reason; }
             }
         }
         const decision = placement.route({ task, extra: requirements, harnesses: catalog, opts });
@@ -140,7 +291,7 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
         return decision;
     }
 
-    function run({ prompt, task = 'edit', agent = null, model = null, cwd = process.cwd(), permission = 'edit', resume = null, handoff = true, maxAttempts = 3, stallMs = 10 * 60_000, timeoutMs, maxTurns, requirements = {}, signal } = {}) {
+    function run({ prompt, task = 'edit', agent = null, model = null, effort = null, advisor = null, cwd = process.cwd(), permission = 'edit', resume = null, handoff = true, maxAttempts = 3, stallMs = 10 * 60_000, timeoutMs, maxTurns, requirements = {}, signal, adapterOptions = null, sandboxed = false } = {}) {
         if (!prompt || !String(prompt).trim()) throw new Error('a run needs a prompt');
         if (!['read', 'edit', 'full'].includes(permission)) throw new Error('permission is read, edit or full');
         const runId = store.newRunId();
@@ -163,8 +314,10 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
                         final = ev.result({ ok: false, text: `${agent} is not available here: ${a.reason || 'unknown agent'}` });
                         yield final; break;
                     }
+                    const unfit = unfitFor(adapters[agent], { permission, sandboxed });
+                    if (unfit) { final = ev.result({ ok: false, text: unfit }); yield final; break; }
                 } else {
-                    const decision = route({ task, requirements, exclude: tried });
+                    const decision = route({ task, requirements, exclude: tried, permission, sandboxed });
                     if (!decision.selected) {
                         const reason = attempt === 1 ? 'no available agent can take this task' : 'no other agent is available to take over';
                         const text = `${reason}: ${(decision.candidates || []).map((c) => `${c.id} (${c.reason || 'excluded'})`).join('; ')}`;
@@ -185,7 +338,12 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
                 const tally = ev.createTally();
                 const controller = new AbortController();
                 if (signal) signal.addEventListener('abort', () => controller.abort(), { once: true });
-                current = adapter.start({ prompt: nextPrompt, cwd, model: modelFor, resume: attempt === 1 ? resume : null, permission, maxTurns, timeoutMs, signal: controller.signal }, { env, fetch: fetchImpl, sessions: store });
+                current = adapter.start({
+                    prompt: nextPrompt, cwd, model: modelFor, effort, advisor, resume: attempt === 1 ? resume : null, permission, sandboxed: sandboxed === true, maxTurns, timeoutMs, signal: controller.signal,
+                    // Extra flags a caller needs (the conductor's MCP config and permission rules); the adapter decides
+                    // which of them its CLI understands. Nothing here can replace the fields above.
+                    ...(adapterOptions && typeof adapterOptions === 'object' ? { options: adapterOptions } : {}),
+                }, { env, fetch: fetchImpl, sessions: store });
                 let settled = false;
                 try {
                     let stalled = false;
@@ -243,4 +401,4 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
     return { agents, route, run, store, adapters };
 }
 
-module.exports = { createHarness, adaptersFor, availability, handoffNote, onPath };
+module.exports = { createHarness, adaptersFor, availability, handoffNote, onPath, exchangeKeyOf, deepseekAdapter, exchangeModelOf, platformHost, networkToken };

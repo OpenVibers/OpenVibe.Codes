@@ -13,7 +13,7 @@ process.env.CODES_RATE_LIMIT_PER_MIN = process.env.CODES_RATE_LIMIT_PER_MIN || '
  *   t.logs(), t.dbDump()
  */
 const http = require('http');
-const { startNetwork } = require('./mocks');
+const { startNetwork, startBot } = require('./mocks');
 
 const captured = [];
 for (const m of ['log', 'info', 'warn', 'error']) {
@@ -23,11 +23,15 @@ for (const m of ['log', 'info', 'warn', 'error']) {
 
 async function boot(opts = {}) {
     const network = await startNetwork(opts.network || {});
+    // OpenVibe.Bot's machines (Codes C9c): a conductor's chosen machine is pinned on Run by the device id Bot names, and
+    // the fleet is read from the same answer. A test adds machines with t.bot.addMachine({ id: 'dev_…', node_id, … }).
+    const bot = await startBot();
     const env = {
         NODE_ENV: 'test', PORT: '0', BASE_URL: 'https://openvibe.codes', TRUST_PROXY: '1',
         OV_NETWORK_URL: network.url, OV_NETWORK_INTERNAL_URL: network.url,
         OV_OAUTH_CLIENT_ID: 'codes', OV_OAUTH_CLIENT_SECRET: 'codes-secret', COOKIE_SECURE: 'false',
-        ...(opts.env || {}),
+        CODES_BOT_INTERNAL_URL: bot.url,
+        ...(typeof opts.env === 'function' ? opts.env(network) : (opts.env || {})),
     };
     const configLib = require('../../server/config');
     const { createApp } = require('../../server/app');
@@ -37,7 +41,7 @@ async function boot(opts = {}) {
     const { createStore } = require('../../server/db');
     // One database per boot (PGlite, or CODES_TEST_STORE=pg: the containers), dropped when the boot closes.
     const testdb = await require('./db').testDb();
-    const built = await createApp({ config, store: createStore(testdb.db), log, limitsNow: opts.limitsNow, actorLimits: opts.actorLimits === true, ...(opts.run ? { run: opts.run } : {}), ...(opts.accountSend ? { accountSend: opts.accountSend } : {}) });
+    const built = await createApp({ config, env, store: createStore(testdb.db), log, limitsNow: opts.limitsNow, actorLimits: opts.actorLimits === true, ...(opts.run ? { run: opts.run } : {}), ...(opts.benchAttemptEnded ? { benchAttemptEnded: opts.benchAttemptEnded } : {}), ...(opts.accountSend ? { accountSend: opts.accountSend } : {}), ...(opts.connections ? { connections: opts.connections } : {}), ...(opts.notify ? { notify: opts.notify } : {}), ...(opts.balance ? { balance: opts.balance } : {}), ...(opts.goalVerifier ? { goalVerifier: opts.goalVerifier } : {}), ...(opts.forge ? { forge: opts.forge } : {}), ...(opts.github ? { github: opts.github } : {}), ...(opts.fetchCustom ? { fetchCustom: opts.fetchCustom } : {}), ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}), ...(opts.matchRecorder ? { matchRecorder: opts.matchRecorder } : {}), ...(opts.races ? { races: opts.races } : {}), ...(opts.random ? { random: opts.random } : {}) });
     await built.ctx.keys.ensure();
     const server = await new Promise((resolve) => { const s = http.createServer(built.app); s.listen(0, '127.0.0.1', () => resolve(s)); });
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -48,10 +52,16 @@ async function boot(opts = {}) {
         const headers = { ...(o.headers || {}) };
         if (o.as) headers.cookie = [signIn(o.as), headers.cookie].filter(Boolean).join('; ');
         if (o.cookie) headers.cookie = o.cookie;
+        if (o.bearer) headers.authorization = `Bearer ${o.bearer}`;
         let body = o.body;
         if (o.json !== undefined) { body = JSON.stringify(o.json); headers['content-type'] = 'application/json'; }
         if (o.form) {
-            body = new URLSearchParams({ ...o.form }).toString();
+            // A repeated field (the import's per-note ticks) is an array in the test, and repeated keys on the wire.
+            const params = new URLSearchParams();
+            for (const [key, value] of Object.entries(o.form)) {
+                for (const one of Array.isArray(value) ? value : [value]) params.append(key, String(one));
+            }
+            body = params.toString();
             headers['content-type'] = 'application/x-www-form-urlencoded';
         }
         const res = await fetch(base + p, { method: o.method || (body ? 'POST' : 'GET'), headers, body, redirect: 'manual' });
@@ -70,11 +80,12 @@ async function boot(opts = {}) {
     const t = {
         base, network, config, ctx: built.ctx, get, signIn, dbDump,
         logs: () => captured.join('\n'),
+        bot,
         async close() {
             await new Promise((r) => server.close(r));
             built.ctx.keys.client.stop();
             await testdb.close();
-            await network.close();
+            await Promise.all([network.close(), bot.close()]);
         },
     };
     return t;

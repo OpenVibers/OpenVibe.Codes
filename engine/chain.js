@@ -55,6 +55,9 @@ const REASON_TEXT = {
     incomplete: 'it stopped before the work was done',
     context: 'the context grew too big',
     hung: 'it went quiet for too long',
+    turns: 'stopped at its turn cap, mid-work',
+    allowance: 'needs your Vibes: the free AI allowance does not cover it',
+    cap: 'reached the Vibes cap you set for one task',
 };
 
 // A job that stopped for a reason the engine can fix by itself: the context is too big, the clock ran out, the agent
@@ -66,17 +69,25 @@ const INCOMPLETE_RE = /i'?ll continue|ran out of|max(?:imum)? turns?|not finishe
  * Why a run failed, from what it said.
  *
  * @param {string} text the error
- * @returns {string} limit | auth | capacity | refused | error | unknown
+ * @returns {string} limit | auth | capacity | refused | allowance | cap | turns | error | unknown
  */
 function reason(text) {
     // Remove only the wrapper's speculative causes; retain any real diagnostic appended to it.
     const s = String(text || '').replace(NO_RESULT, 'Command Code ended without a result');
     if (!s) return 'unknown';
     if (/turned off in the agent portal|portal limit/i.test(s)) return 'refused';
+    // OpenVibe.AI's own answers for a person's task (12-11, AI #836/#838): the free allowance is spent, or the cap the person
+    // set for one task is reached. Another runner on AI would get the same answer, so these never go to the switch: the
+    // task stops and its page links to the person's spending switch (openvibe.exchange/privacy/spending).
+    if (/ai\.task_cap_reached|cap you set for one task/i.test(s)) return 'cap';
+    if (/ai\.allowance_spent|ai\.free_unavailable|No free model can take this run|free AI allowance (?:for \S+ |for today )?is (?:spent|switched off)|ask again with pay: 'person'/i.test(s)) return 'allowance';
     if (/usage limit|reached your [\w -]*limit|limit (exceeded|reached)|rate.?limit|quota|insufficient[ _]balance|insufficient_quota|plan_allowance_exhausted|out of credits|\b402\b|(?:HTTP(?: status)?|status(?: code)?|Request rejected)\s*[:=(]?\s*429\b/i.test(s)) return 'limit';
     if (/authenticat|log ?in again|run .?cmd login|\b401\b|api key (has )?expired|invalid api key|unauthori[sz]ed|not signed in/i.test(s)) return 'auth';
     if (/at capacity|overloaded|\b529\b|\b503\b|temporarily unavailable|server is busy/i.test(s)) return 'capacity';
     if (/mcode exec failed:.*Internal server error.*\(50[024]\)/i.test(s) || /(?:HTTP(?: status)?|status(?: code)?)\s*[:=]?\s*50[024]\b/i.test(s)) return 'capacity';
+    // A harness's own turn cap ("✔ max_turns in 2483s", error_max_turns): the work isn't done and isn't broken. It is
+    // continued in its own session, on the same harness, never restarted on another (10-30, cc:codes-c4b-screens).
+    if (/\bmax[_ ]turns\b|error_max_turns|turn limit|maximum (?:number of )?turns/i.test(s)) return 'turns';
     return 'error';
 }
 
@@ -394,7 +405,7 @@ function detect(attempt = {}) {
  *
  * @param {object[]} attempts the attempts (annotated or not)
  * @param {object} [opts] what the caller knows: { cfg, health, counts, models, runners, tier }
- * @returns {object} { action, why, … } — action is one of wait, done, switch, continue, restart, wrap-up, stop, failed
+ * @returns {object} { action, why, … } — action is one of wait, done, switch, continue, restart, wrap-up, stop, attention, failed
  */
 function nextStep(attempts, opts = {}) {
     const runs = annotate(attempts);
@@ -411,10 +422,48 @@ function chainEnd(runs) {
     return settleChain(runs, byKey, carriedMap(runs, byKey), latest).end;
 }
 
+/** Whether the owner settled an attempt (Fine / Mark handled): its continuation is settled too and is never switched. */
+function ownerSettled(run) {
+    if (!run) return false;
+    if (run.resolvedNote) return true;
+    return !!(run.resolved && (run.resolved.how === 'note' || run.resolved.how === 'stopped'));
+}
+
+/** The attempt this one continues, when the owner already settled it. */
+function settledParent(runs, end) {
+    if (!end || !end.parent) return null;
+    const parent = runs.find((r) => r.key === end.parent);
+    return ownerSettled(parent) ? parent : null;
+}
+
 /** The next step, given the chain's end. */
 function step(runs, end, opts = {}) {
     if (!end) return { action: 'none', why: 'there are no attempts' };
+    // An open question waits for the person, never fails the task: the answer resumes the same session, and
+    // authorised independent work may continue meanwhile. It comes first: a worker blocked on a person is waiting.
+    if (end.attention && end.attention.state === 'open') {
+        const session = (end.attention.session && String(end.attention.session)) || facts(end).session || null;
+        return {
+            action: 'attention',
+            ...(end.attention.id ? { attention: end.attention.id } : {}),
+            ...(end.attention.question ? { question: String(end.attention.question).slice(0, 500) } : {}),
+            ...(session ? { session } : {}),
+            why: 'the worker asked a question and waits for the answer; the answer resumes the same session',
+        };
+    }
     if (end.status === 'running' || end.status === 'queued') return { action: 'wait', why: 'the task is still running' };
+    // AL1: a worker's "done" is a proposal, not an outcome. Nothing is done until an independent verifier accepted the
+    // goal's evidence; a rejection (or a verdict that could not be made) goes back to the same session.
+    if (end.status === 'done' && end.goal) {
+        const verdict = end.goal.verdict || null;
+        if (!verdict || verdict.status !== 'accepted') {
+            return {
+                action: 'continue',
+                session: facts(end).session,
+                why: (verdict && verdict.reason) || 'the goal has no independent acceptance yet',
+            };
+        }
+    }
     if (end.status === 'done') return { action: 'done', why: 'the task finished' };
     const why = end.reason || reason(end.error);
     if (why === 'stopped') return { action: 'stop', why: 'the task was stopped on purpose' };
@@ -422,6 +471,17 @@ function step(runs, end, opts = {}) {
         const hit = (end.budget && end.budget.hit) || 'steps';
         const wrap = budget.wrapUp(hit, { done: !!end.wrapUp });
         return { action: wrap.action, hit, prompt: wrap.prompt, why: wrap.why };
+    }
+    // A harness that stopped at its own turn cap is carried on in its own session, on the same harness, with its
+    // context. This comes before every switch: the work is not broken, and another runner would redo it from scratch.
+    if (why === 'turns') {
+        const session = facts(end).session;
+        if (session) return { action: 'continue', session, why: 'the harness stopped at its turn cap, mid-work: continue it in the same session' };
+        const settled = settledParent(runs, end);
+        if (settled) return { action: 'failed', why: `its earlier attempt was marked handled by the owner (${settled.key}): not switched to another runner` };
+        const choice = nextRunner(end, opts);
+        if (!choice) return { action: 'failed', why: 'the harness stopped at its turn cap, there is no session to continue, and no other runner can take it now' };
+        return { action: 'switch', runner: choice.runner, model: choice.model, why: choice.why };
     }
     // The same session continues the task when it stopped early (crash, timeout, incomplete, hung); a context that
     // grew too big starts fresh with a compacted brief instead. This comes before the runner switch: a context that
@@ -439,6 +499,10 @@ function step(runs, end, opts = {}) {
         const tries = end.attempt || 1;
         const max = why === 'error' ? 2 : 4;
         if (tries >= max) return { action: 'failed', why: `the task was already retried ${tries} times; the owner must decide` };
+        // A continuation of an attempt the owner marked Fine is never switched to another runner: it would redo work
+        // the owner already landed (10-30, blog-patchnotes-v2).
+        const settled = settledParent(runs, end);
+        if (settled) return { action: 'failed', why: `its earlier attempt was marked handled by the owner (${settled.key}): not switched to another runner` };
         const choice = nextRunner(end, opts);
         if (!choice) return { action: 'failed', why: `no other runner can take it now (${why})` };
         const out = { action: 'switch', runner: choice.runner, model: choice.model, why: choice.why };
@@ -462,7 +526,10 @@ function step(runs, end, opts = {}) {
 function outcome(attempts, opts = {}) {
     const runs = annotate(attempts);
     const end = chainEnd(runs);
-    const state = !end ? 'none' : end.status === 'done' ? 'done' : end.status === 'budget-stopped' ? 'budget-stopped'
+    const goal = end && end.goal ? end.goal : null;
+    const verdict = goal && goal.verdict ? goal.verdict : null;
+    const goalDone = !goal || (verdict && verdict.status === 'accepted');
+    const state = !end ? 'none' : end.status === 'done' && goalDone ? 'done' : end.status === 'done' && verdict && verdict.status === 'rejected' ? 'running' : end.status === 'budget-stopped' ? 'budget-stopped'
         : end.status === 'failed' || end.status === 'interrupted' ? 'failed' : end.status;
     return {
         state,
@@ -471,6 +538,9 @@ function outcome(attempts, opts = {}) {
         attempt: end ? (end.attempt || 1) : 0,
         path: (end && end.resolved && end.resolved.path) || [],
         end: end ? { key: end.key, runner: end.runner, name: end.name, status: end.status } : null,
+        goal: goal ? { goal: goal.goal, check: goal.check, budget: goal.budget || null, no_progress_limit: goal.no_progress_limit || null,
+            proposal: goal.proposal || null, evidence: goal.evidence || null,
+            verdict: verdict ? { status: verdict.status, reason: verdict.reason, check_output: verdict.check_output || null } : null } : null,
         step: step(runs, end, opts),
         attempts: runs,
     };

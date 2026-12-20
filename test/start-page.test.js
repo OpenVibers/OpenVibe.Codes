@@ -24,11 +24,12 @@ const { version } = require('../package.json');
         assert.match(r.text, /<link rel="canonical" href="https:\/\/openvibe\.codes\/start">/);
     });
 
-    await check('the home page leads to /start and says the harness is live', async () => {
+    await check('the home leads to task creation: the composer and Run for a visitor, the chat for a signed-in person', async () => {
         const r = await t.get('/');
-        assert.ok(r.text.includes('href="/start"'));
-        assert.ok(r.text.includes(`Live, ${version}`));
-        assert.ok(!/Hand-offs between agents, resumable sessions<\/td><td>Next/.test(r.text), 'the old "next" row is gone');
+        assert.ok(r.text.includes('href="/run"'));
+        assert.ok(r.text.includes('What should an agent do?'));
+        const me = await t.get('/', { as: t.network.addUser('ada') });
+        assert.match(me.text, /What should we make/);
     });
 
     await check('the command line prints this version and points at the guide', () => {

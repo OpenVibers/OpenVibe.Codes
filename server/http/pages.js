@@ -23,6 +23,7 @@ const { asyncRouter } = require('./router');
 const { createDiscoveryRoutes, homeJsonLd, SERVICES_ORIGIN } = require('./discovery');
 const { html, raw, table, notice } = require('../render/html');
 const kit = require('openvibe-shared/kit');
+const ACP_AGENTS = require('../../harness/acp-agents.json').agents;
 const { send } = require('../render/layout');
 const { markdown } = require('../render/markdown');
 const placement = require('../domain/harness-placement');
@@ -81,6 +82,13 @@ function createPageRoutes(ctx) {
     const PUBLIC_CACHE = cache.htmlHeaders({ maxAge: 300 });
     const governance = loadGovernance();
     const page = (req, res, o, status = 200) => send(res, status, { viewer: req.viewer, config, path: req.originalUrl, ...o });
+    const modelPlansPage = () => ({
+        agent: true, index: true, cache: PUBLIC_CACHE, title: 'Model plans',
+        // The page's own title once: the doc's leading "# Model plans" is the same words (12-16, UI note #1256); its
+        // sections move up a level so the page still goes h1, h2 (the renderer puts a doc's "#" at h2).
+        body: html`<h1>Model plans</h1><article class="prose">${raw(markdown(fs.readFileSync(path.join(ROOT, 'docs/model-plans.md'), 'utf8').replace(/^#\s+[^\n]*\n+/, '').replace(/^#(#+)(?=\s)/gm, '$1')))}</article>`,
+    });
+    r.get('/model-plans', (req, res) => page(req, res, modelPlansPage()));
     // OpenVibe Git's public repositories for the home (read in the background, never awaited here); tests set ctx.git.
     const gitReader = home.createGitReader({ internalUrl: config.git.internalUrl, publicUrl: config.git.publicUrl, enabled: config.nodeEnv !== 'test' });
 
@@ -94,17 +102,17 @@ $ openvibe-codes run "add a test for the date parser"
 run run_20261008… · ~/my-project
 ▶ codex · session 0199…
 ! You have hit your usage limit.
-⇢ handing over from codex: You have hit your usage limit.
+handing over from codex: You have hit your usage limit.
 ▶ claude-code · session 4f2e…
-  → Read src/date.js
-  → Edit test/date.test.js
+  calls Read src/date.js
+  calls Edit test/date.test.js
 Added test/date.test.js: three cases, all pass.
 ✔ done (48 s · $0.0400 · 31k in / 1.2k out)`;
         // What works today: the state of each piece, read with how it works.
         const statusTable = table(['Piece', 'State'], [
-            [html`<a href="/start">The harness on your machine</a> (<code>openvibe-codes</code>)`, `Live, ${VERSION}: runs a task on any of the eight agents with your CLIs and keys, streams one event format, keeps every run to show or resume.`],
+            [html`<a href="/start">The harness on your machine</a> (<code>openvibe-codes</code>)`, `Live, ${VERSION}: runs a task on any catalog agent with your CLIs and keys, streams one event format, keeps every run to show or resume.`],
             ['Hand-offs between agents', 'Live: a failed, rate-limited or silent agent hands the task to the next one with a note on what was done.'],
-            [html`<a href="/run">Run on your machine</a>: start a task in any browser, your phone included; your own computer runs it`, 'Live: add your machine on openvibe.bot/machines (one command), then watch the task live here and get the patch, a branch or a pull request. It runs only on your own machines, in the Node\'s job sandbox.'],
+            [html`<a href="/run">Run locally</a>: start a task in any browser, your phone included; your own computer runs it`, 'Live: pair your machine at openvibe.my/#machines (one command), then watch the task live here and get the patch, a branch or a pull request. It runs only on your own machines, in Link\'s job sandbox.'],
             [html`<a href="/harnesses">The agent catalog</a>`, 'Live: every harness and model with its capabilities, prices and limits.'],
             [html`<code>GET /api/v1/harnesses</code>, <code>POST /api/v1/harnesses/route</code>`, 'Live: public, no key needed; per-address and per-caller limits.'],
             [html`<a href="/improve">Improve OpenVibe</a>: a repository, a change on a branch with its test, a pull request that CI checks and a maintainer reviews`, 'Live: pick a repository, describe the change, and start a guided run on your machine.'],
@@ -116,10 +124,10 @@ Added test/date.test.js: three cases, all pass.
             styles: [showcase.STYLESHEET],
             body: html`${raw(showcase.hero({
                 eyebrow: 'OpenVibe.Codes · the open coding-agent harness · alpha',
-                title: 'Code with', accent: 'any agent',
-                lede: 'One open harness for Claude Code, Codex, OpenCode, Command Code, Aider, the DeepSeek API and models you host yourself: send a coding task to the agent that fits it, hand it over when one gets stuck, and keep the whole run in one place. Then point it at OpenVibe itself.',
+                title: 'Run coding agents such as Claude Code and Codex', accent: 'in one conversation, using your existing account or API key.',
+                lede: 'One open harness for Claude Code, Codex, OpenCode, Command Code, Aider, Muse Code, the DeepSeek API and models you host yourself: send a coding task to the agent that fits it, hand it over when one gets stuck, and keep the whole run in one place. Then point it at OpenVibe itself.',
                 // Two, so they sit side by side on a phone; the agents are the next section.
-                actions: [{ label: 'Install the harness', href: '/start', primary: true }, { label: 'Run on your machine from the web', href: '/run' }],
+                actions: [{ label: 'Install the harness', href: '/start', primary: true }, { label: 'Run locally from the web', href: '/run' }],
                 note: `Open source (AGPL-3.0). Version ${VERSION} runs on your machine with the agents and keys you already have, from your terminal or started from this site in any browser; the list below says exactly what works.`,
                 aside: { html: `<pre tabindex="0" class="codes-hero-code"><code>${showcase.esc(snippet)}</code></pre>` },
             }))}
@@ -175,19 +183,24 @@ for await (const event of harness.run({ prompt: 'fix the failing test', cwd: '.'
 {"type":"result","subtype":"success","is_error":false,"result":"…","total_cost_usd":0.04,"usage":{…}}`;
         return {
             agent: true, index: true, cache: PUBLIC_CACHE,
+            scripts: ['js/copy.js'],
             title: 'Get started with the coding-agent harness',
-            description: 'Install openvibe-codes and run coding tasks on Claude Code, Codex, OpenCode, Command Code, Aider, the DeepSeek API or your own model, with hand-offs between them, from your terminal or your own code.',
+            description: 'Install openvibe-codes and run coding tasks on Claude Code, Codex, OpenCode, Command Code, Aider, Muse Code, the DeepSeek API or your own model, with hand-offs between them, from your terminal or your own code.',
             crumbs: [{ label: 'Get started' }],
-            body: html`<h1>Get started</h1>
+            body: html`<h1>Get started with coding agents</h1>
 <p><code>openvibe-codes</code> runs a coding task on whichever agent fits it, hands it to the next one when an agent fails, hits its limit or goes quiet, and keeps the whole run. It runs on your machine with the agents and keys you already have: nothing goes through OpenVibe, and it needs no account.</p>
 <h2 id="install">Install</h2>
 <p>Node.js 22 or newer, then:</p>
-<pre tabindex="0"><code>${INSTALL}</code></pre>
+<div class="cmd"><pre tabindex="0" id="install-cmd"><code>${INSTALL}</code></pre><button type="button" class="copy" data-copy="#install-cmd" hidden>Copy</button></div>
 <p>Or from a clone: <code>git clone ${GITHUB}/OpenVibe.Codes</code>, <code>npm ci</code>, then <code>node bin/openvibe-codes.js</code>. Check what it found with <code>openvibe-codes agents</code>.</p>
 <h2 id="agents">The agents it can use</h2>
 <p>Install any of them; the harness uses what is there and says why the rest are not.</p>
 ${table(['Agent', 'What it needs'], [
                 [html`<a href="/harnesses#claude-code">Claude Code</a>`, html`<code>claude</code> on PATH, signed in`],
+                [html`<a href="/harnesses#claude-other">Claude Code (another provider)</a>`, html`<code>claude</code> on PATH, plus your own Anthropic-compatible endpoint in <code>ANTHROPIC_BASE_URL</code>, its token in <code>ANTHROPIC_AUTH_TOKEN</code> and the model id in <code>ANTHROPIC_MODEL</code>`],
+                [html`<a href="/harnesses#minimax-code">MiniMax Code</a>`, html`<code>mcode</code> on PATH, signed in to your own MiniMax account`],
+                [html`<a href="/harnesses#muse">Muse Code</a>`, html`<code>muse</code> on PATH, signed in with <code>muse login</code>; uses your Muse plan with contributor mode off`],
+                [html`<a href="/harnesses#antigravity">Antigravity CLI</a>`, html`<code>agy</code> on PATH, signed in with Google by one <code>agy</code> run; your free tier or Google AI Pro or Ultra`],
                 [html`<a href="/harnesses#codex">Codex</a>`, html`<code>codex</code> on PATH, signed in`],
                 [html`<a href="/harnesses#opencode">OpenCode</a>`, html`<code>opencode</code> on PATH`],
                 [html`<a href="/harnesses#command-code">Command Code</a>`, html`<code>cmd</code> on PATH`],
@@ -195,12 +208,21 @@ ${table(['Agent', 'What it needs'], [
                 [html`<a href="/harnesses#deepseek">DeepSeek</a>`, html`<code>DEEPSEEK_API_KEY</code>; the harness runs its own agent loop against the API`],
                 [html`<a href="/harnesses#openvibe-ai">OpenVibe.AI</a>`, html`<code>OPENVIBE_APP_ID</code> and <code>OPENVIBE_APP_SECRET</code> (an app of your project on openvibe.services with <code>ai.app.run</code>), or a Network token in <code>OPENVIBE_AI_TOKEN</code>. For tool-capable models, keep your provider's key as a project secret granted to <code>ai</code> and name it in <code>OPENVIBE_AI_SECRET</code>, with <code>OPENVIBE_AI_PROVIDER_URL</code> and <code>OPENVIBE_AI_PROVIDER_MODEL</code>: the key never sits on this machine`],
                 [html`<a href="/harnesses#openai-compatible">Your own model</a>`, html`<code>OPENVIBE_CODES_BASE_URL</code> (an OpenAI-compatible server: llama.cpp, vLLM, Ollama, LM Studio…), <code>OPENVIBE_CODES_MODEL</code>, and <code>OPENVIBE_CODES_API_KEY</code> if it wants one`],
+                // The Agent Client Protocol's agents (harness/acp-agents.json): one client, each agent at its pinned version.
+                ...ACP_AGENTS.map((a) => {
+                    if (a.distribution.installed) {
+                        return [html`<a href="/harnesses#${a.id}">${a.name}</a>`, html`<code>${a.distribution.installed.cmd}</code> on PATH (installed by you; Codes never downloads it), signed in to ${a.name} on this machine; runs over the Agent Client Protocol`];
+                    }
+                    const d = a.distribution.npx || a.distribution.uvx;
+                    return [html`<a href="/harnesses#${a.id}">${a.name}</a>`, html`<code>${a.distribution.npx ? 'npx' : 'uvx'}</code> on PATH (it fetches <code>${d.package}</code>), signed in to ${a.name} on this machine; runs over the Agent Client Protocol`];
+                }),
             ])}
 <h2 id="use">Use it</h2>
 <pre tabindex="0"><code>${example}</code></pre>
 ${table(['Command', 'What it does'], [
                 [html`<code>agents</code>`, 'Which agents this machine can run, and why not the others.'],
                 [html`<code>route [--task edit] [--need harness:resume]</code>`, 'Which agent a task would go to, with the reason for every candidate.'],
+                [html`<code>swarm [--tickets 4] [--concurrency 3] [--agents a,b] "goal"</code>`, 'Split a goal into tickets that run at once, each on its own agent in its own git worktree, and merge them into one branch: yours is never touched.'],
                 [html`<code>run [options] "task"</code>`, html`Run a task. <code>--agent</code> skips routing, <code>--model</code> picks the first agent's model, <code>--cwd</code> sets where it works, <code>--attempts</code> caps the hand-offs (default 3), <code>--no-handoff</code> stops at the first result, <code>--json</code> prints the events. A task of <code>-</code> is read from stdin.`],
                 [html`<code>runs</code>`, 'The latest runs on this machine.'],
                 [html`<code>show &lt;run id&gt; [--json]</code>`, 'One run: each attempt, its session and the result; every event with --json.'],
@@ -225,7 +247,7 @@ ${table(['Level', 'What the agent may do'], [
 <pre tabindex="0"><code>${fromCode}</code></pre>
 <p><code>harness.agents()</code>, <code>harness.route({ task })</code> and <code>harness.run({ prompt, cwd, agent, permission, handoff })</code> are what the command line uses. The router is the same one behind <a href="/api/v1/harnesses"><code>/api/v1/harnesses/route</code></a>.</p>
 <h2 id="next">What comes next</h2>
-<p>Tasks from the web already run on your own machine (<a href="/run">Run on your machine</a>). Next: a hosted runner on OpenVibe.Run workers for people who would rather not run agents themselves, with budgets; OpenVibe.Actor using Codes for its coding work; and <a href="/improve">Improve OpenVibe</a> as a guided run: pick a repository, describe the change, get a pull request.</p>`,
+<p>Tasks from the web already run on your own machine (<a href="/run">Run locally</a>). Next: a hosted runner on OpenVibe.Run workers for people who would rather not run agents themselves, with budgets; OpenVibe.Actor using Codes for its coding work; and <a href="/improve">Improve OpenVibe</a> as a guided run: pick a repository, describe the change, get a pull request.</p>`,
         };
     }
     r.get('/start', (req, res) => page(req, res, startPage()));
@@ -246,10 +268,10 @@ ${table(['Level', 'What the agent may do'], [
         return {
             agent: true, index: true, cache: PUBLIC_CACHE,
             title: 'The coding agents',
-            description: 'Claude Code, Codex, OpenCode, Command Code, Aider and the DeepSeek API: every coding harness OpenVibe.Codes routes a task to, with its models, capabilities, prices and limits.',
+            description: 'Claude Code, Codex, OpenCode, Command Code, Aider, Muse Code and the DeepSeek API: every coding harness OpenVibe.Codes routes a task to, with its models, capabilities, prices and limits.',
             crumbs: [{ label: 'Agents' }],
             body: html`<h1>The coding agents</h1>
-<p>A task is routed with <code>POST /api/v1/harnesses/route</code> over <code>openvibe-sdk/placement</code>, which picks an offer from this catalog: hard requirements first (a capability the task needs), then cost. The catalog is read and validated when Codes starts; every price and limit is as the offer states it. Machine-readable: <a href="/api/v1/harnesses"><code>GET /api/v1/harnesses</code></a>.</p>
+<p>Pick an agent by what it can do and what it costs. Claude Code, Codex, OpenCode, Command Code, Aider, Muse Code and your own models share one catalog; open a harness to see its models, prices and limits.</p><details class="codes-fold"><summary>Developer details</summary><p>A task is routed with <code>POST /api/v1/harnesses/route</code> over <code>openvibe-sdk/placement</code>, which picks an offer from this catalog: hard requirements first (a capability the task needs), then cost. The catalog is read and validated when Codes starts; every price and limit is as the offer states it. Muse Code runs with your own Muse sign-in. Its choices include Spark 1.3, Wonder Full and Ember, with reasoning effort. Machine-readable: <a href="/api/v1/harnesses"><code>GET /api/v1/harnesses</code></a>.</p></details>
 ${table(['Harness', 'Provider', 'Address', 'Can', 'Price', 'Limits'], offers.map((o) => [
                 html`<strong id="${o.id}">${o.name}</strong><br><code>${o.id}</code>`,
                 o.provider,
@@ -315,7 +337,7 @@ ${offers.map((o) => html`<h3>${o.name} <code>${o.id}</code></h3>${o.agents.lengt
         });
         return created.id;
     };
-    const repoForgejoUrl = (owner, name) => `${config.git.publicUrl}/${owner}/${name}`;
+    const repoGitUrl = (owner, name) => `${config.git.publicUrl}/${owner}/${name}`;
     const repoCloneUrl = (owner, name) => `${config.git.publicUrl}/${owner}/${name}.git`;
 
     // The four steps of every change; the index is step 1, a repository's page is step 2.
@@ -357,18 +379,18 @@ ${raw(lists)}
     async function improveRepoPage(owner, name, { signed = false } = {}) {
         const meta = repoMeta().find((m) => m.repository === `${owner}/${name}`);
         if (!meta) return null;
-        let forgejoInfo = null;
-        let forgejoError = null;
-        if (signed) {
-            try { forgejoInfo = await ctx.forgejo.getRepo(owner, name); } catch (e) { forgejoError = e.code === 'forgejo.unconfigured' ? null : e.message; }
+        let gitInfo = null;
+        let gitError = null;
+        if (signed && ctx.forge && ctx.forge.enabled) {
+            try { gitInfo = await ctx.forge.repo(owner, name); } catch (e) { gitError = e.message; }
         }
         const agents = harnesses.list();
         const opt = (v, label, sel) => html`<option value="${v}"${sel ? raw(' selected') : ''}>${label}</option>`;
         const form = signed ? html`<form class="run-card run-form" method="post" action="/improve/start">
-<input type="hidden" name="repo" value="${repoForgejoUrl(owner, name)}">
-<input type="hidden" name="ref" value="${(forgejoInfo && forgejoInfo.default_branch) || 'main'}">
+<input type="hidden" name="repo" value="${repoGitUrl(owner, name)}">
+<input type="hidden" name="ref" value="${(gitInfo && gitInfo.default_branch) || 'main'}">
 <h2>Start a guided run</h2>
-${forgejoError ? html`<p class="run-notice run-notice-error" role="alert">OpenVibe Git is not reachable right now (${forgejoError}); you can still start a run on your machine.</p>` : ''}
+${gitError ? html`<p class="run-notice run-notice-error" role="alert">OpenVibe Git is not reachable right now (${gitError}); you can still start a run on your machine.</p>` : ''}
 <label class="run-field"><span>What should the agent change?</span><textarea name="prompt" rows="5" required maxlength="16000" placeholder="Add a test for the date parser and fix what it finds"></textarea></label>
 <div class="run-field-row">
 <label class="run-field"><span>Agent</span><select name="agent">${opt('', 'Any: the best fit, with hand-offs', true)}${agents.map((a) => opt(a.id, a.name))}</select></label>
@@ -383,12 +405,15 @@ ${forgejoError ? html`<p class="run-notice run-notice-error" role="alert">OpenVi
             title: `Improve ${name}`,
             description: `Contribute to ${meta.name}: describe a change and run it on your machine through OpenVibe.Codes.`,
             crumbs: [{ label: 'Improve OpenVibe', href: '/improve' }, { label: meta.name }],
-            styles: ['kit.css', 'kit-data.css'], sharedScripts: ['kit-web.js'],
+            // The form is /run's (run-card, run-field, run-check): its stylesheet too (12-16, UI note #1341: without it
+            // the labels ran into the selects, the two choices ran together and Start sat beside their last word).
+            styles: ['kit.css', 'kit-data.css'], css: ['css/run.css'], sharedScripts: ['kit-web.js'],
             body: html`${raw(kit.head({ title: meta.name, sub: tagline(meta), sticky: false }))}
+<p>${raw(kit.share({ title: `Improve ${meta.name}`, url: `${config.baseUrl}/improve/${owner}/${name}`, text: `Contribute to ${meta.name}: describe a change and run it on your machine through OpenVibe.Codes.` }))}</p>
 ${raw(improveSteps(1))}
 ${form}
 ${raw(kit.fold({ title: 'How the run works', body: '<ol class="steps"><li>The harness clones the repository onto <strong>your machine</strong> and checks out the default branch.</li><li>The agent makes the change you described and runs the tests.</li><li>If you asked it to push, it commits to a new branch and opens a pull request on OpenVibe Git.</li><li>You review the result, then the maintainers review the pull request.</li></ol>' }))}
-${raw(kit.fold({ title: 'Clone it yourself', meta: 'git clone', body: `${kit.snippet({ code: `git clone ${repoCloneUrl(owner, name)}`, id: 'clone-cmd' })}<p class="ovk-muted">Browse it at <a href="${kit.esc(repoForgejoUrl(owner, name))}">${kit.esc(repoForgejoUrl(owner, name))}</a> or on <a href="${kit.esc(`${GITHUB}/${name}`)}">GitHub</a>.</p>` }))}`,
+${raw(kit.fold({ title: 'Clone it yourself', meta: 'git clone', body: `${kit.snippet({ code: `git clone ${repoCloneUrl(owner, name)}`, id: 'clone-cmd' })}<p class="ovk-muted">Browse it at <a href="${kit.esc(repoGitUrl(owner, name))}">${kit.esc(repoGitUrl(owner, name))}</a> or on <a href="${kit.esc(`${GITHUB}/${name}`)}">GitHub</a>.</p>` }))}`,
         };
     }
     r.get('/improve/:owner/:name', async (req, res) => {
@@ -442,8 +467,14 @@ ${raw(kit.fold({ title: 'Clone it yourself', meta: 'git clone', body: `${kit.sni
 
     // ── Community documents and the update log ───────────────
     // What shipped on OpenVibe.Codes: the shared update log every OpenVibe site has.
-    const updatesPage = () => ({ agent: true, index: true, cache: PUBLIC_CACHE, title: 'What shipped on OpenVibe.Codes', body: raw(frame.updatesBody({ service: 'codes', siteName: 'OpenVibe.Codes' }) + `<script src="${ovServe.url('shipped.js')}" defer></script>`) });
-    r.get('/updates', (req, res) => page(req, res, updatesPage()));
+    const readUpdates = require('../data/public-updates').createPublicUpdates({ base: config.networkUrl, fetchImpl: ctx.publicFetch });
+    const updatesPage = async () => {
+        const entries = await readUpdates();
+        return { agent: true, index: true, cache: PUBLIC_CACHE, title: 'What shipped on OpenVibe.Codes',
+            body: html`${raw(frame.updatesBody({ service: 'codes', siteName: 'OpenVibe.Codes' }).replace(/<div data-ov-shipped=[\s\S]*?<\/div>/, ''))}
+${entries.length ? html`<ol>${entries.map(e => html`<li><a href="${e.url}">${e.subject}</a> <time datetime="${e.deployed_at}">${String(e.deployed_at || '').slice(0, 10)}</time></li>`)}</ol>` : html`<p>The update feed is temporarily unavailable. <a href="https://github.com/OpenVibers/OpenVibe.Codes/commits/main">Read the Codes commit history</a>.</p>`}` };
+    };
+    r.get('/updates', async (req, res) => page(req, res, await updatesPage()));
     const policyIndexPage = () => ({
         agent: true, index: true, cache: PUBLIC_CACHE, title: 'Community', crumbs: [{ label: 'Community' }],
         body: html`<h1>Community</h1>
@@ -465,13 +496,17 @@ ${g.draft ? notice(html`<strong>Draft — pending owner review.</strong> This is
 
     // The public pages the agent layer's Markdown twins (server/agent-pages.js) render with the same builders.
     r.publicViews = {
-        home: homePage, start: startPage, harnesses: harnessesPage, improve: improvePage,
+        home: homePage, start: startPage, harnesses: harnessesPage, modelPlans: modelPlansPage, improve: improvePage,
         improveRepo: improveRepoPage, updates: updatesPage, policy: policyIndexPage,
         policyDoc: (slug) => { const g = governance.find((x) => x.slug === String(slug || '')); return g ? policyDocPage(g) : null; },
     };
 
     // ── Discovery: robots.txt, sitemap.xml, llms.txt, llms-full.txt (http/discovery.js, openvibe-shared/seo) ──
-    r.use(createDiscoveryRoutes({ ...ctx, governance }));
+    const discovery = createDiscoveryRoutes({ ...ctx, governance, renderPublicPage: (path) => ctx.renderPublicPage(path),
+        updateDate: async () => (await readUpdates()).map(e => String(e.deployed_at || '').slice(0, 10)).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort().at(-1),
+    });
+    r.publicPages = discovery.publicPages;
+    r.use(discovery);
 
     return r;
 }
