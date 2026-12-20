@@ -78,19 +78,32 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         return list.filter((p) => DELEGABLE.has(p.role) && !p.archived_at).map((p) => ({ id: p.id, name: p.name }));
     }
 
+    // Overlapping starts for one person coalesce onto one in-flight ensure, so they cannot each mint a
+    // default project; a create that races another process converges on the first listed project instead.
+    const inflightProjects = new Map();
     async function ensureProject(req, res) {
-        const projects = await projectsOf(req, res);
-        if (projects.length) return projects[0].id;
-        const created = await sso.asViewer(req, res, async (token) => {
-            const out = await fetch(`${config.networkInternalUrl}/api/v1/projects`, {
-                method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-                body: JSON.stringify({ name: 'My code' }), signal: AbortSignal.timeout(8000),
+        const key = req.viewer && req.viewer.subject;
+        const run = async () => {
+            const projects = await projectsOf(req, res);
+            if (projects.length) return projects[0].id;
+            const created = await sso.asViewer(req, res, async (token) => {
+                const out = await fetch(`${config.networkInternalUrl}/api/v1/projects`, {
+                    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+                    body: JSON.stringify({ name: 'My code' }), signal: AbortSignal.timeout(8000),
+                });
+                if (out.status === 401) { const e = new Error('expired'); e.status = 401; throw e; }
+                if (!out.ok) throw new Error(`Network answered ${out.status}`);
+                return out.json();
             });
-            if (out.status === 401) { const e = new Error('expired'); e.status = 401; throw e; }
-            if (!out.ok) throw new Error(`Network answered ${out.status}`);
-            return out.json();
-        });
-        return created.id;
+            const now = await projectsOf(req, res).catch(() => []);
+            return now.length ? now[0].id : created.id;
+        };
+        if (!key) return run();
+        const pending = inflightProjects.get(key);
+        if (pending) return pending;
+        const p = run().finally(() => { if (inflightProjects.get(key) === p) inflightProjects.delete(key); });
+        inflightProjects.set(key, p);
+        return p;
     }
 
     const own = async (req, id) => {
