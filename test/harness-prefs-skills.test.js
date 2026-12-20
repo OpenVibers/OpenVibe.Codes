@@ -37,7 +37,7 @@ function check(name, fn) {
         const on = applyPrefs({ agent: 'claude-code', prompt: 'fix it' }, { harness_prefs: { 'claude-code': { skills: true } } });
         assert.strictEqual(on.skills, true);
         const off = applyPrefs({ agent: 'claude-code', prompt: 'fix it' }, { harness_prefs: { 'claude-code': { skills: false } } });
-        assert.ok(!('skills' in off), 'an off/absent preference adds nothing: the prompt does not grow silently');
+        assert.strictEqual(off.skills, false, 'a saved Off carries an explicit false so it beats the runner default');
         const unset = applyPrefs({ agent: 'claude-code', prompt: 'fix it' }, {});
         assert.ok(!('skills' in unset));
         const otherAgent = applyPrefs({ agent: 'codex', prompt: 'fix it' }, { harness_prefs: { 'claude-code': { skills: true } } });
@@ -76,6 +76,36 @@ function check(name, fn) {
         assert.strictEqual(parseArgs(JSON.stringify(base), { CODES_SKILLS_LOADER: '1' }).skills, true);
     });
 
+    await check('saved Off and an explicit job false beat the runner default, in both parseArgs branches; only unset inherits', async () => {
+        const off = applyPrefs({ agent: 'codex', prompt: 'x' }, { harness_prefs: { codex: { skills: false } } });
+        assert.strictEqual(off.skills, false, 'applyPrefs carries the saved Off onto the job');
+        const code = { agent: 'codex', repo: 'https://github.com/OpenVibers/OpenVibe.Codes', prompt: 'fix it', permission: 'edit' };
+        const conductor = { kind: 'conductor', folder: '/home/ada/work', prompt: 'go', agent: 'codex', safety: 'ask' };
+        for (const base of [code, conductor]) {
+            assert.ok(parseArgs(JSON.stringify({ ...base, skills: false }), { CODES_SKILLS_LOADER: '1' }).skills !== true, 'explicit false beats CODES_SKILLS_LOADER=1');
+            assert.ok(parseArgs(JSON.stringify({ ...base, skills: off.skills }), { CODES_SKILLS_LOADER: '1' }).skills !== true, 'saved Off beats the runner default');
+            assert.strictEqual(parseArgs(JSON.stringify({ ...base, skills: true }), { CODES_SKILLS_LOADER: '0' }).skills, true, 'explicit true stands over a 0 default');
+            assert.strictEqual(parseArgs(JSON.stringify(base), { CODES_SKILLS_LOADER: '1' }).skills, true, 'unset inherits the runner default');
+        }
+    });
+
+    await check("conductor skills are selected from the owner's current message, not the generated catch-up", async () => {
+        const fs = require('fs');
+        const os = require('os');
+        const path = require('path');
+        const { agentPrompt } = require('../harness/job');
+        const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-skills-conductor-'));
+        fs.mkdirSync(path.join(checkout, '.openvibe', 'skills', 'polish'), { recursive: true });
+        fs.writeFileSync(path.join(checkout, '.openvibe', 'skills', 'polish', 'SKILL.md'),
+            '---\nname: polish\ndescription: polish work\ninvocation: model\nwhen_to_use: polish\n---\n\n# Polish\nPOLISH BODY\n');
+        const catchUp = '## You are taking over\n\n**The owner:** please polish the landing page\n\n**The answer:** done';
+        const job = { kind: 'conductor', prompt: `${catchUp}\nfix the typo in the footer`, message_prompt: 'fix the typo in the footer', skills: true };
+        assert.ok(!agentPrompt(job, checkout).includes('POLISH BODY'), 'catch-up words alone do not load the skill');
+        const current = { ...job, message_prompt: 'please polish the landing page' };
+        assert.ok(agentPrompt(current, checkout).includes('POLISH BODY'), "the owner's current message does load it");
+        fs.rmSync(checkout, { recursive: true, force: true });
+    });
+
     await check('skill files resolving outside the checkout never reach a prompt', async () => {
         const fs = require('fs');
         const os = require('os');
@@ -108,6 +138,12 @@ function check(name, fn) {
         fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(checkout, '.openvibe', 'skills', 'inside', 'references-out.txt'));
         const withRef = { ...inside, valid: true, files: [...(inside.files || []), { kind: 'references', name: 'references-out.txt', path: path.join(checkout, '.openvibe', 'skills', 'inside', 'references-out.txt'), exists: true }] };
         assert.strictEqual(skills.readReference(withRef, 'references-out.txt'), null, 'a reference escaping the skill folder is not read');
+        // A SKILL.md that is itself a symlink out of its folder is refused before it is opened.
+        fs.mkdirSync(path.join(checkout, '.openvibe', 'skills', 'linked'), { recursive: true });
+        fs.symlinkSync(path.join(outside, 'escape', 'SKILL.md'), path.join(checkout, '.openvibe', 'skills', 'linked', 'SKILL.md'));
+        const linked = skills.read(path.join(checkout, '.openvibe', 'skills', 'linked'));
+        assert.ok(!linked.skill || !linked.skill.valid, 'a SKILL.md resolving outside its folder is not a valid skill');
+        assert.ok(!JSON.stringify(linked).includes('SECRET OUTSIDE BODY'), 'and its body is never read into a record');
         fs.rmSync(base, { recursive: true, force: true });
     });
 

@@ -289,6 +289,9 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             message_id: message.id,
             folder: task.folder,
             prompt: (over && over.prompt) || message.prompt,
+            // The owner's words for this turn, untouched by any generated catch-up intro in `prompt` above:
+            // repository skills are selected from this alone (harness/job.js agentPrompt).
+            message_prompt: message.prompt,
             agent,
             ...(model ? { model } : {}),
             safety: task.safety || 'ask',

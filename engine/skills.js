@@ -149,6 +149,14 @@ function filesOf(dir, meta, body) {
 function read(file) {
     const p = path.resolve(String(file || ''));
     const skillFile = fs.existsSync(p) && fs.statSync(p).isDirectory() ? path.join(p, 'SKILL.md') : p;
+    // Before opening it: the resolved SKILL.md must sit inside its own folder's real path. A SKILL.md that is
+    // a symlink out of the folder is refused unread (index() and brief() bound the folder to the checkout).
+    const folder = path.dirname(skillFile);
+    try {
+        if (fs.existsSync(skillFile) && !realInside(folder, skillFile)) {
+            return { skill: null, error: `the skill file resolves outside its folder: ${skillFile}` };
+        }
+    } catch { /* the read below reports what is wrong */ }
     let text;
     try { text = fs.readFileSync(skillFile, 'utf8'); } catch (err) { return { skill: null, error: `cannot read ${skillFile}: ${err.message}` }; }
     const dir = path.dirname(skillFile);

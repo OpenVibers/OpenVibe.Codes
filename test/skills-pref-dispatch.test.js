@@ -63,10 +63,16 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
     try {
         await check('saving the agents form without naming skills preserves the saved switch; the checkbox can turn it off', async () => {
             await t.ctx.userSettings.save(ada.subject, { harness_prefs: { codex: { model: 'gpt-5', skills: true } } });
-            // A form save that never names skills (an older page, or another field's edit) must not erase it.
-            const saved = await formPost({ p_codex_model: 'gpt-5.5', p_codex_code_mode: '', p_codex_effort: '', p_codex_instructions: '' });
+            // A real browser sends every agent's fields, markers included. Saving codex must not write Off to
+            // the untouched agents or expand entries for them: claude-code's unchecked box (stored: nothing)
+            // leaves no entry at all, and codex's switch survives a model-only edit.
+            const saved = await formPost({
+                p_codex_model: 'gpt-5.5', p_codex_code_mode: '', p_codex_effort: '', p_codex_instructions: '', p_codex_skills: 'on',
+                'p_claude-code_skills_form': '1', 'p_claude-code_model': '', 'p_claude-code_code_mode': '', 'p_claude-code_effort': '', 'p_claude-code_instructions': '',
+            });
             assert.strictEqual(saved.status, 303, saved.text.slice(0, 200));
-            assert.deepStrictEqual(await prefsOf(), { codex: { model: 'gpt-5.5', skills: true } });
+            assert.deepStrictEqual(await prefsOf(), { codex: { model: 'gpt-5.5', skills: true } },
+                'one saved agent, one entry: no Off written to untouched agents');
             // The rendered checkbox, present but unchecked, is an explicit off.
             const off = await formPost({ p_codex_skills_form: '1', p_codex_model: 'gpt-5.5' });
             assert.strictEqual(off.status, 303, off.text.slice(0, 200));
@@ -123,6 +129,8 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
             const submit = calls.at(-1);
             assert.strictEqual(submit.args.agent, 'codex');
             assert.ok(submit.args.skills !== true, `codex is off again, got ${submit.args.skills}`);
+            assert.ok(parseArgs(JSON.stringify(submit.args), { CODES_SKILLS_LOADER: '1' }).skills !== true,
+                'saved Off beats a runner default of CODES_SKILLS_LOADER=1 on the fallback turn too');
         });
     } finally {
         await t.close();

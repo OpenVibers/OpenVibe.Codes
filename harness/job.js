@@ -243,9 +243,11 @@ function parseArgs(raw, env = process.env) {
             taskId: typeof a.task_id === 'string' && /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/.test(a.task_id) ? a.task_id : null,
             model: typeof a.model === 'string' && a.model.length <= 100 ? a.model : null,
             ...(effort ? { effort } : {}),
-            // The same skills switch as a code job (the server's applyPrefs puts the person's per-agent
-            // preference here): without it a conductor turn dropped the preference the dispatch had applied.
-            ...(a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {}),
+            // The same skills tri-state as a code job (the server's applyPrefs puts the person's per-agent
+            // preference here): explicit true/false stands; only unset inherits CODES_SKILLS_LOADER. Without
+            // carrying it, a conductor turn dropped the preference the dispatch had applied.
+            ...(a.skills === false ? { skills: false } : a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {}),
+            ...(typeof a.message_prompt === 'string' && a.message_prompt.trim() ? { message_prompt: a.message_prompt.trim().slice(0, 16000) } : {}),
             agent,
             ...(files.length ? { attachments: files } : {}),
             ...(resume ? { resume } : {}),
@@ -321,8 +323,9 @@ function parseArgs(raw, env = process.env) {
         // It is prepended to the prompt in runJob, so every harness (CLI or API) gets it the same way.
         ...(typeof a.knowledge === 'string' && a.knowledge.trim() ? { knowledge: a.knowledge.trim().slice(0, 4000) } : {}),
         // The repository's own skills (Release 2, feat 9): metadata in the prompt, a body only when the task matches.
-        // Off unless the job asks (or CODES_SKILLS_LOADER=1): an existing prompt must not grow silently.
-        ...(a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {}),
+        // Tri-state: an explicit true/false (the job's own ask, or the person's saved switch carried by
+        // applyPrefs) stands over the runner default; only unset inherits CODES_SKILLS_LOADER=1.
+        ...(a.skills === false ? { skills: false } : a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {}),
         // The conversation's work so far (Codes L31 CH4): applied to the clone before the agent starts.
         ...(typeof a.base_patch === 'string' && a.base_patch.trim() && a.base_patch.length <= MAX_PATCH ? { base_patch: a.base_patch } : {}),
         ...(goal ? { goal } : {}),
@@ -817,7 +820,10 @@ function agentPrompt(job, cwd = null) {
     // the skill or matches its when-to-use words, and references stay files the agent opens itself.
     if (job.skills && cwd) {
         try {
-            const loaded = skills.brief(skills.index(cwd).skills, { prompt: job.prompt, root: cwd });
+            // A conductor turn's prompt opens with generated catch-up (earlier turns, their answers): skills
+            // are selected from the owner's current message alone, never from that generated text.
+            const matchPrompt = job.kind === 'conductor' && typeof job.message_prompt === 'string' && job.message_prompt ? job.message_prompt : job.prompt;
+            const loaded = skills.brief(skills.index(cwd).skills, { prompt: matchPrompt, root: cwd });
             if (loaded.block) parts.push(loaded.block);
         } catch { /* an unreadable skills folder never fails the task */ }
     }

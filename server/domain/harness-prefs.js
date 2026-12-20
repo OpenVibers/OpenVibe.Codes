@@ -83,9 +83,11 @@ function applyPrefs(args, settings = {}, { name = null } = {}) {
     else out.code_mode = mode === 'strict' || mode === 'beside' ? mode : true;
     if (p && p.model && !out.model) out.model = p.model;
     if (p && p.effort && !out.effort) out.effort = p.effort;
-    // The person's skills switch asks for the loader on this agent's jobs; off or absent adds nothing, and a
-    // job that already asked keeps its own ask (harness/job.js reads skills:true the same for every harness).
+    // The person's skills switch, both ways: on asks for the loader; a saved Off carries an explicit false so
+    // it beats the runner's CODES_SKILLS_LOADER default (only an unset preference inherits it). A job's own
+    // ask, either way, stands (harness/job.js reads the tri-state the same for every harness).
     if (p && p.skills === true && out.skills !== false) out.skills = true;
+    if (p && p.skills === false && out.skills === undefined) out.skills = false;
     if (p && p.instructions && typeof out.prompt === 'string' && !out.prompt.includes(p.instructions)) {
         out.prompt = `${out.prompt}\n\n---\nStanding instructions for ${name || out.agent} (set by the person on openvibe.codes):\n${p.instructions}`;
     }

@@ -89,13 +89,23 @@ ${section('API models', 'Codes\' own agent loop over an API: the free AI, DeepSe
         if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.\n');
         const b = req.body || {};
         const patch = {};
+        // The stored prefs, so the skills checkbox below is only sent when it actually changed: this form
+        // names every agent on every save, and an unchanged box (checked or not) must write nothing — an
+        // explicit Off for all 35 agents on every save expands every entry and buries the switches that are on.
+        let stored = {};
+        try { stored = (await userSettings.get(req.viewer.subject)).harness_prefs || {}; } catch { stored = {}; }
         for (const a of (harnesses && harnesses.list ? harnesses.list() : [])) {
             const k = (f) => `p_${a.id}_${f}`;
             if (![k('code_mode'), k('model'), k('effort'), k('instructions'), k('skills_form')].some((f) => b[f] !== undefined)) continue;
             patch[a.id] = { code_mode: b[k('code_mode')] || null, model: b[k('model')] || null, effort: b[k('effort')] || null, instructions: b[k('instructions')] || null };
-            // The checkbox rides with its hidden marker: marker present + box unchecked is an explicit off;
-            // no marker (an older form, another field's edit) omits skills and merge() keeps the stored switch.
-            if (b[k('skills_form')] !== undefined) patch[a.id].skills = b[k('skills')] === 'on';
+            // The checkbox rides with its hidden marker: marker present + box unchecked is an explicit off,
+            // but only when that differs from what is stored; no marker (an older form) omits skills entirely
+            // and merge() keeps the stored switch.
+            if (b[k('skills_form')] !== undefined) {
+                const want = b[k('skills')] === 'on';
+                const storedOn = Boolean(stored[a.id] && stored[a.id].skills === true);
+                if (want !== storedOn) patch[a.id].skills = want;
+            }
         }
         try {
             await userSettings.save(req.viewer.subject, { harness_prefs: patch });
