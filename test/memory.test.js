@@ -359,9 +359,14 @@ await check('an export preview shows every candidate with its own tick, and the 
         const cookie = h.signIn(user);
         const token = cookie.split('=')[1];
         const { boundary, body } = multipartBody({ provider: 'chatgpt' }, { name: 'export.zip', data: Buffer.from('PK-synthetic') });
-        const res = await h.get('/memory/import/preview', {
+        const posted = await h.get('/memory/import/preview', {
             cookie, method: 'POST', body, headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
         });
+        // Post/redirect/get: the page's script navigates to xhr.responseURL, so the POST must land on a GET-able URL.
+        assert.equal(posted.status, 303, 'the preview POST redirects instead of rendering at a POST-only URL');
+        const previewUrl = posted.headers.get('location') || '';
+        assert.match(previewUrl, /^\/memory\/import\/preview\/[A-Za-z0-9_-]+$/, 'the redirect target is the one-time preview page');
+        const res = await h.get(previewUrl, { cookie });
         assert.equal(res.status, 200);
         assert.ok(res.text.includes('I prefer short answers.'), 'the first candidate');
         assert.ok(res.text.includes('I deploy on Thursdays.'), 'the second candidate');
@@ -377,6 +382,9 @@ await check('an export preview shows every candidate with its own tick, and the 
         assert.equal(call.auth, 'Bearer ' + token);
         assert.ok(call.headers['content-type'].startsWith('multipart/form-data; boundary='), 'the form is forwarded untouched');
         assert.ok(Buffer.from(call.raw, 'latin1').includes(Buffer.from('PK-synthetic')), 'the bytes reached the store');
+        const reuse = await h.get(previewUrl, { cookie });
+        assert.equal(reuse.status, 303, 'the one-time preview page is spent after one showing');
+        assert.ok((reuse.headers.get('location') || '').includes('tab=import'), 'a spent preview goes back to the import tab');
     } finally { await h.close(); await store.close(); }
 });
 

@@ -9,7 +9,10 @@
  * candidates. The token is never written into the page, and no note text is ever logged.
  *
  *   GET  /memory             the page: the sources, then one tab (notes, disagree, suggested, profile, reads, import)
- *   POST /memory/import/preview  an export zip or pasted memory list, parsed by the store into a preview
+ *   POST /memory/import/preview  an export zip or pasted memory list, parsed by the store into a preview;
+ *                                answers 303 to a one-time GET page (post/redirect/get, so the uploading
+ *                                page's script can navigate to the preview and a refresh is safe)
+ *   GET  /memory/import/preview/:token  that preview, shown once, to the person who uploaded it
  *   POST /memory/import/:id/commit  the candidates the person ticked, and the draft is gone
  *   GET  /memory/remove      what one source's removal would take away, and the one form that does it
  *   POST /memory/remove      everything from one source, gone (the store's own delete)
@@ -26,6 +29,7 @@
  * only script on the site is the one the other workspace pages already load.
  */
 
+const crypto = require('crypto');
 const express = require('express');
 const { asyncRouter } = require('./router');
 const { esc } = require('../render/html');
@@ -131,6 +135,25 @@ function createMemoryRoutes(ctx, kit) {
         type: ['multipart/form-data', 'application/zip', 'application/x-zip-compressed', 'application/octet-stream'],
         limit: '25mb',
     });
+    // The preview answer, held for one GET: the POST answers 303 here so the uploading page's script can
+    // navigate to xhr.responseURL (a GET-able URL) instead of landing back on the POST-only preview route.
+    // One-time and short-lived; the draft itself stays sealed in the store, this only carries its showing.
+    const previewStash = new Map();
+    const PREVIEW_STASH_TTL = 10 * 60 * 1000;
+    function stashPreview(owner, out) {
+        const now = Date.now();
+        for (const [key, hit] of previewStash) if (now - hit.at > PREVIEW_STASH_TTL) previewStash.delete(key);
+        const token = crypto.randomBytes(18).toString('base64url');
+        previewStash.set(token, { out, owner: String(owner || ''), at: now });
+        return token;
+    }
+    function takePreview(token) {
+        const hit = previewStash.get(token);
+        if (!hit) return null;
+        previewStash.delete(token);
+        return Date.now() - hit.at > PREVIEW_STASH_TTL ? null : hit;
+    }
+
     const importUpload = (req, res, next) => importBody(req, res, (err) => {
         if (!err) return next();
         return back(req, res, 'import', '', err.type === 'entity.too.large'
@@ -707,10 +730,19 @@ function createMemoryRoutes(ctx, kit) {
         if (!Buffer.isBuffer(req.body) || !req.body.length) return back(req, res, 'import', '', 'Choose an export file or paste an answer first.');
         try {
             const out = await withToken(req, res, (token) => memory.preview(token, { body: req.body, contentType: req.get('content-type') || '' }));
-            return previewPage(req, res, out);
+            return res.redirect(303, '/memory/import/preview/' + stashPreview(viewer(req), out));
         } catch (e) {
             return back(req, res, 'import', '', problemWord(e));
         }
+    });
+
+    // The one-time showing: only the person who uploaded gets it, and only once.
+    router.get('/memory/import/preview/:token', async (req, res) => {
+        const hit = takePreview(String(req.params.token || ''));
+        if (!hit || (hit.owner && String(viewer(req) || '') !== hit.owner)) {
+            return back(req, res, 'import', '', 'That preview is no longer here. Drop the export again.');
+        }
+        return previewPage(req, res, hit.out);
     });
 
     router.post('/memory/import/:id/commit', form, async (req, res) => {
