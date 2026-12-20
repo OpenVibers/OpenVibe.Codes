@@ -382,9 +382,27 @@ await check('an export preview shows every candidate with its own tick, and the 
         assert.equal(call.auth, 'Bearer ' + token);
         assert.ok(call.headers['content-type'].startsWith('multipart/form-data; boundary='), 'the form is forwarded untouched');
         assert.ok(Buffer.from(call.raw, 'latin1').includes(Buffer.from('PK-synthetic')), 'the bytes reached the store');
-        const reuse = await h.get(previewUrl, { cookie });
-        assert.equal(reuse.status, 303, 'the one-time preview page is spent after one showing');
-        assert.ok((reuse.headers.get('location') || '').includes('tab=import'), 'a spent preview goes back to the import tab');
+        // The picker's XHR follows the 303 itself (consuming nothing): navigation, refresh and back must
+        // all land on the same preview without another upload, until it expires.
+        const again = await h.get(previewUrl, { cookie });
+        assert.equal(again.status, 200, 'a refresh shows the same preview again');
+        assert.ok(again.text.includes('I prefer short answers.'), 'the refreshed preview still carries the candidates');
+        // Another person holding the link gets nothing, and their visit does not spend the owner's preview.
+        const stranger = h.network.addUser('mallory');
+        const foreign = await h.get(previewUrl, { cookie: h.signIn(stranger) });
+        assert.equal(foreign.status, 303, 'only the uploader sees the preview');
+        assert.ok((foreign.headers.get('location') || '').includes('tab=import'), 'a foreign visit goes back to the import tab');
+        const stillThere = await h.get(previewUrl, { cookie });
+        assert.equal(stillThere.status, 200, 'the foreign visit did not spend the preview');
+        // The pasted-answer path previews through the same redirect.
+        const paste = multipartBody({ provider: 'claude-ai', text: '- I prefer British spelling. [preference]' });
+        const pastePosted = await h.get('/memory/import/preview', {
+            cookie, method: 'POST', body: paste.body, headers: { 'content-type': `multipart/form-data; boundary=${paste.boundary}` },
+        });
+        assert.equal(pastePosted.status, 303, 'a pasted preview redirects the same way');
+        const pastePage = await h.get(pastePosted.headers.get('location') || '', { cookie });
+        assert.equal(pastePage.status, 200, 'the pasted preview page shows');
+        assert.ok(pastePage.text.includes('Keep selected'), 'with its Keep selected form');
     } finally { await h.close(); await store.close(); }
 });
 

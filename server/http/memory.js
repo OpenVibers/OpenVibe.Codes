@@ -10,9 +10,9 @@
  *
  *   GET  /memory             the page: the sources, then one tab (notes, disagree, suggested, profile, reads, import)
  *   POST /memory/import/preview  an export zip or pasted memory list, parsed by the store into a preview;
- *                                answers 303 to a one-time GET page (post/redirect/get, so the uploading
- *                                page's script can navigate to the preview and a refresh is safe)
- *   GET  /memory/import/preview/:token  that preview, shown once, to the person who uploaded it
+ *                                answers 303 to a GET page held for ten minutes (post/redirect/get, so the
+ *                                uploading page's script can navigate to the preview; refresh and back work)
+ *   GET  /memory/import/preview/:token  that preview, to the person who uploaded it, until it expires
  *   POST /memory/import/:id/commit  the candidates the person ticked, and the draft is gone
  *   GET  /memory/remove      what one source's removal would take away, and the one form that does it
  *   POST /memory/remove      everything from one source, gone (the store's own delete)
@@ -135,9 +135,11 @@ function createMemoryRoutes(ctx, kit) {
         type: ['multipart/form-data', 'application/zip', 'application/x-zip-compressed', 'application/octet-stream'],
         limit: '25mb',
     });
-    // The preview answer, held for one GET: the POST answers 303 here so the uploading page's script can
+    // The preview answer, held until it expires: the POST answers 303 here so the uploading page's script can
     // navigate to xhr.responseURL (a GET-able URL) instead of landing back on the POST-only preview route.
-    // One-time and short-lived; the draft itself stays sealed in the store, this only carries its showing.
+    // The XHR itself follows that redirect first, so showing must not spend the preview — navigation,
+    // refresh and back all read it until the TTL; each entry expires on its own timer, upload or not.
+    // The draft itself stays sealed in the store; this only carries its showing, to its uploader only.
     const previewStash = new Map();
     const PREVIEW_STASH_TTL = 10 * 60 * 1000;
     function stashPreview(owner, out) {
@@ -145,13 +147,15 @@ function createMemoryRoutes(ctx, kit) {
         for (const [key, hit] of previewStash) if (now - hit.at > PREVIEW_STASH_TTL) previewStash.delete(key);
         const token = crypto.randomBytes(18).toString('base64url');
         previewStash.set(token, { out, owner: String(owner || ''), at: now });
+        const timer = setTimeout(() => previewStash.delete(token), PREVIEW_STASH_TTL);
+        if (timer.unref) timer.unref();
         return token;
     }
-    function takePreview(token) {
+    function peekPreview(token) {
         const hit = previewStash.get(token);
         if (!hit) return null;
-        previewStash.delete(token);
-        return Date.now() - hit.at > PREVIEW_STASH_TTL ? null : hit;
+        if (Date.now() - hit.at > PREVIEW_STASH_TTL) { previewStash.delete(token); return null; }
+        return hit;
     }
 
     const importUpload = (req, res, next) => importBody(req, res, (err) => {
@@ -301,6 +305,7 @@ function createMemoryRoutes(ctx, kit) {
         const from = sourceName(draft.provider || '');
         const summary = draft.summary || {};
         const items = Array.isArray(draft.items) ? draft.items : [];
+        res.set('Cache-Control', 'no-store');
         if (!items.length) {
             return page(req, res, title, wrap(head + flash(req)
                 + '<section class="c4-card"><h2>No notes found</h2>'
@@ -736,9 +741,10 @@ function createMemoryRoutes(ctx, kit) {
         }
     });
 
-    // The one-time showing: only the person who uploaded gets it, and only once.
+    // The showing: only the person who uploaded gets it, until it expires. Ownership is checked before
+    // anything is shown, and a foreign visit spends nothing.
     router.get('/memory/import/preview/:token', async (req, res) => {
-        const hit = takePreview(String(req.params.token || ''));
+        const hit = peekPreview(String(req.params.token || ''));
         if (!hit || (hit.owner && String(viewer(req) || '') !== hit.owner)) {
             return back(req, res, 'import', '', 'That preview is no longer here. Drop the export again.');
         }
