@@ -7,7 +7,7 @@
  *
  * load(env) is pure so tests can build a config without touching process.env.
  */
-require('dotenv').config();
+if (process.env.NODE_ENV !== 'test') require('dotenv').config();
 const trim = (s) => String(s || '').replace(/\/+$/, '');
 const int = (v, def) => (Number.isFinite(parseInt(v, 10)) ? parseInt(v, 10) : def);
 const bool = (v) => ['1', 'true', 'yes', 'on'].includes(String(v == null ? '' : v).trim().toLowerCase());
@@ -15,9 +15,11 @@ const bool = (v) => ['1', 'true', 'yes', 'on'].includes(String(v == null ? '' : 
 function load(env = process.env) {
     const nodeEnv = env.NODE_ENV || 'development';
     const isProduction = nodeEnv === 'production';
+    // No unconfigured test neighbour is a real site or a workstation's running dev service.
+    const neighbour = (url) => nodeEnv === 'test' ? 'http://127.0.0.1:9' : url;
     const port = int(env.PORT, 4900);
-    const baseUrl = trim(env.BASE_URL || (isProduction ? 'https://openvibe.codes' : `http://localhost:${port}`));
-    const networkUrl = trim(env.OV_NETWORK_URL || 'https://openvibe.network');
+    const baseUrl = trim(env.BASE_URL || neighbour(isProduction ? 'https://openvibe.codes' : `http://localhost:${port}`));
+    const networkUrl = trim(env.OV_NETWORK_URL || neighbour('https://openvibe.network'));
 
     return {
         service: 'codes',
@@ -45,23 +47,23 @@ function load(env = process.env) {
 
         // OpenVibe.Network: SSO (OAuth2 authorization server with PKCE) and its JWKS.
         networkUrl,
-        networkInternalUrl: trim(env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000'),
+        networkInternalUrl: trim(env.OV_NETWORK_INTERNAL_URL || neighbour('http://127.0.0.1:4000')),
         // OpenVibe.Report (the session report of a finished task, Agent Streams S3).
-        reportInternalUrl: trim(env.OV_REPORT_INTERNAL_URL || 'http://127.0.0.1:5080'),
+        reportInternalUrl: trim(env.OV_REPORT_INTERNAL_URL || neighbour('http://127.0.0.1:5080')),
         networkIssuer: trim(env.OV_NETWORK_ISSUER || networkUrl),
         // OpenVibe Git (git.openvibe.codes): its loopback address for the home page's repository list and the API
         // calls, and the public address people use. Codes acts for a person with its own Network service token
         // (audience openvibe.git), so there is no app secret of its own here.
         git: {
-            internalUrl: trim(env.CODES_GIT_INTERNAL_URL || 'http://127.0.0.1:5270'),
-            publicUrl: trim(env.CODES_GIT_URL || 'https://git.openvibe.codes'),
+            internalUrl: trim(env.CODES_GIT_INTERNAL_URL || neighbour('http://127.0.0.1:5270')),
+            publicUrl: trim(env.CODES_GIT_URL || neighbour('https://git.openvibe.codes')),
             // G3: the directory OpenVibe Git keeps its bare repositories in, when Codes runs on the same host. A
             // session then clones from the disk instead of the network; empty anywhere else.
             dataDir: trim(env.CODES_GIT_DATA_DIR || ''),
         },
         // OpenVibe.Live (Agent Streams S1, Dock K-D3): the person's own agent streams, read and steered with their own
         // token for the Dock's agent view (server/http/agent-view.js). Codes holds no token of its own here.
-        live: { url: trim(env.CODES_LIVE_URL || 'https://openvibe.live') },
+        live: { url: trim(env.CODES_LIVE_URL || neighbour('https://openvibe.live')) },
         // The audience of the Network service tokens a first-party service calls /api/v1/tasks with (codes.task.*).
         serviceAudience: env.CODES_AUDIENCE || 'openvibe.codes',
         oauth: {
@@ -78,10 +80,10 @@ function load(env = process.env) {
         // harnesses run. Codes talks to it with its own Network token (audience openvibe.ai).
         ai: {
             // The public address: what a harness on the person's own machine is given.
-            url: trim(env.CODES_AI_URL || (nodeEnv === 'test' ? 'http://127.0.0.1:9' : 'https://ai.openvibe.services')),   // tests never reach production (11-28)
+            url: trim(env.CODES_AI_URL || neighbour('https://ai.openvibe.services')),   // tests never reach production (11-28)
             // Codes' own address for AI: the vault (a person's keys) is a host-local API, so Codes reaches it over
             // the loopback. The public address answers 403 there (nginx: /api/ is host-local only).
-            internalUrl: trim(env.CODES_AI_INTERNAL_URL || 'http://127.0.0.1:4700'),
+            internalUrl: trim(env.CODES_AI_INTERNAL_URL || neighbour('http://127.0.0.1:4700')),
             audience: 'openvibe.ai',
             // The scopes Codes asks Network for: it stores a person's key with the first and runs a test request
             // (and the harnesses' requests) with the second.
@@ -89,7 +91,7 @@ function load(env = process.env) {
         },
         // OpenVibe.Exchange's compatible API: the deepseek harness's default path (openvibe-sdk/exchange). The run
         // token names the person; the Exchange speaks the same chat-completions API and the same model ids.
-        exchange: { url: trim(env.CODES_EXCHANGE_URL || (nodeEnv === 'test' ? 'http://127.0.0.1:9' : 'https://api.openvibe.exchange')) },
+        exchange: { url: trim(env.CODES_EXCHANGE_URL || neighbour('https://api.openvibe.exchange')) },
         // AI Exchange P9: OpenVibe.AI's real model catalog (GET /v1/models) in the pickers. Off by default; with the
         // flag on, AI's own AI_MODEL_CATALOG still decides whether it answers more than the legacy `openvibe` model,
         // and Codes keeps today's picker until it does. The answer is cached for about five minutes.
@@ -113,8 +115,8 @@ function load(env = process.env) {
                 'OPENVIBE_CODES_BASE_URL', 'OPENVIBE_CODES_API_KEY', 'OPENVIBE_CODES_MODEL', 'OPENVIBE_CODES_HEADERS'],
         },
         bench: {
-            url: trim(env.CODES_BENCH_URL || 'https://openvibe.compare'),
-            renderOrigin: trim(env.CODES_BENCH_RENDER_ORIGIN || 'https://bench-render.openvibe.services'),
+            url: trim(env.CODES_BENCH_URL || neighbour('https://openvibe.compare')),
+            renderOrigin: trim(env.CODES_BENCH_RENDER_ORIGIN || neighbour('https://bench-render.openvibe.services')),
             dailyTasks: Math.max(1, int(env.CODES_BENCH_DAILY_TASKS, 50)),
             maxMatrixSize: Math.max(1, int(env.CODES_BENCH_MAX_MATRIX, 100)),
             // Placement A1: Bench's quality priors, cached an hour. On in production; off in tests unless asked for, so a
@@ -149,9 +151,9 @@ function load(env = process.env) {
         },
         // OpenVibe.Bot (Codes C9c): a person's machines, the fleet each one reports with its heartbeat, and the device
         // id Run places a job on. Codes reads it with the person's own token, on the loopback.
-        bot: { internalUrl: trim(env.CODES_BOT_INTERNAL_URL || 'http://127.0.0.1:4630') },
+        bot: { internalUrl: trim(env.CODES_BOT_INTERNAL_URL || neighbour('http://127.0.0.1:4630')) },
         // OpenVibe.Actor (plan §AD.22): desktop and browser work a conductor hands over, as the person, on the loopback.
-        actor: { internalUrl: trim(env.CODES_ACTOR_INTERNAL_URL || 'http://127.0.0.1:4950') },
+        actor: { internalUrl: trim(env.CODES_ACTOR_INTERNAL_URL || neighbour('http://127.0.0.1:4950')) },
         // How long a machine's fleet reading is kept before Bot is asked again (the fleet's own cache).
         fleet: { ttlMs: Math.max(0, int(env.CODES_FLEET_TTL_MS, 60_000)) },
         // OpenVibe.Media: the private objects a task's pictures live in. A proof screenshot can show anything on the
@@ -159,13 +161,13 @@ function load(env = process.env) {
         // session shows a short-lived signed URL that only that person can use. Media takes no app keys (C-71): Codes
         // uses its Network service token (server/media.js), so without a client secret there are no pictures.
         media: {
-            url: trim(env.CODES_MEDIA_URL || 'https://openvibe.media'),
+            url: trim(env.CODES_MEDIA_URL || neighbour('https://openvibe.media')),
             app: trim(env.CODES_MEDIA_APP || 'codes'),
             ttl: int(env.CODES_MEDIA_URL_TTL, 600),
         },
 
         // OpenVibe.Run (plan T16): a coding task on the person's own machine is a Run job Codes starts for them.
-        run: { url: trim(env.CODES_RUN_URL || 'http://127.0.0.1:4920') },
+        run: { url: trim(env.CODES_RUN_URL || neighbour('http://127.0.0.1:4920')) },
 
         // GitHub (Codes C4b): the repository search behind the Home picker, and the CI and merge state beside a task's
         // pull request. Read-only, public answers; the token only raises GitHub's limits and is never shown or logged.

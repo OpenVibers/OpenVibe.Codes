@@ -34,16 +34,22 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-budget-'));
     const pgliteDir = path.join(dir, 'pglite');
     const port = await freePort();
-    const child = spawn(process.execPath, [path.join(__dirname, '..', 'server', 'index.js')], {
+    const child = spawn(process.execPath, ['--require', require.resolve('./helpers/hermetic-server'), path.join(__dirname, '..', 'server', 'index.js')], {
         cwd: path.join(__dirname, '..'),
+        // Do not inherit developer URL, key, database, or IndexNow settings.
         env: {
-            ...process.env, PORT: String(port), HOST: '127.0.0.1', NODE_ENV: 'test',
-            DATABASE_URL: '', DATABASE_DIRECT_URL: '', VALKEY_URL: '', CODES_PGLITE_DIR: pgliteDir,
+            PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+            TMPDIR: dir, TEMP: dir, TMP: dir,
+            PORT: String(port), HOST: '127.0.0.1', NODE_ENV: 'test', CODES_PGLITE_DIR: pgliteDir,
         },
         stdio: ['ignore', 'ignore', 'pipe'],
     });
-    let stderr = '';
-    child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-2000); });
+    let stderr = '', outside = false;
+    const closed = new Promise((resolve) => child.once('close', resolve));
+    child.stderr.on('data', (d) => {
+        stderr = (stderr + d).slice(-2000);
+        outside ||= stderr.includes('Non-loopback Codes test connection refused before dial:');
+    });
     const base = `http://127.0.0.1:${port}`;
     try {
         let up = false;
@@ -60,6 +66,13 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         console.log('perf budget: all checks passed');
     } finally {
         child.kill();
-        fs.rmSync(dir, { recursive: true, force: true });
+        const kill = setTimeout(() => child.kill('SIGKILL'), 6000);
+        try {
+            await closed;
+            assert.ok(!outside, 'the budget server attempted an outside connection:\n' + stderr);
+        } finally {
+            clearTimeout(kill);
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
     }
 })().catch((err) => { console.error(err); process.exitCode = 1; });
