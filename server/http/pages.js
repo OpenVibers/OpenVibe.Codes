@@ -403,14 +403,14 @@ ${gitError ? html`<p class="run-notice run-notice-error" role="alert">OpenVibe G
 </form>` : html`<p class="ovk-muted">Say what should change, in plain words. The harness makes the change on your machine, runs the tests, and can open the pull request.</p><p>${raw(kit.button({ href: `/auth/login?next=${encodeURIComponent(`/improve/${owner}/${name}`)}`, label: 'Sign in to describe a change', icon: 'user' }))}</p>`;
         return {
             agent: true, index: true, cache: PUBLIC_CACHE,
-            title: `Contribute to ${name}: Ship a Pull Request`,
-            description: `Contribute to ${meta.name}: describe a change and run it on your machine through OpenVibe.Codes.`,
+            title: `Contribute to ${name}`,
+            description: `Contribute to ${meta.name}: describe a change, run it on your machine through OpenVibe.Codes, and open a reviewed pull request.`,
             crumbs: [{ label: 'Improve OpenVibe', href: '/improve' }, { label: meta.name }],
             // The form is /run's (run-card, run-field, run-check): its stylesheet too (12-16, UI note #1341: without it
             // the labels ran into the selects, the two choices ran together and Start sat beside their last word).
             styles: ['kit.css', 'kit-data.css'], css: ['css/run.css'], sharedScripts: ['kit-web.js'],
             body: html`${raw(kit.head({ title: meta.name, sub: tagline(meta), sticky: false }))}
-<p>${raw(kit.share({ title: `Improve ${meta.name}`, url: `${config.baseUrl}/improve/${owner}/${name}`, text: `Contribute to ${meta.name}: describe a change and run it on your machine through OpenVibe.Codes.` }))}</p>
+<p>${raw(kit.share({ title: `Contribute to ${meta.name}`, url: `${config.baseUrl}/improve/${owner}/${name}`, text: `Contribute to ${meta.name}: describe a change and run it on your machine through OpenVibe.Codes.` }))}</p>
 ${raw(improveSteps(1))}
 ${form}
 ${raw(kit.fold({ title: 'How the run works', body: '<ol class="steps"><li>The harness clones the repository onto <strong>your machine</strong> and checks out the default branch.</li><li>The agent makes the change you described and runs the tests.</li><li>If you asked it to push, it commits to a new branch and opens a pull request on OpenVibe Git.</li><li>You review the result, then the maintainers review the pull request.</li></ol>' }))}

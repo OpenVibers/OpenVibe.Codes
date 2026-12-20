@@ -45,6 +45,22 @@ const ldOf = (html) => [...html.matchAll(/<script type="application\/ld\+json">(
             }
         });
 
+        await check('the advertised /improve?q= search filters every representation, not just HTML', async () => {
+            const needle = 'openvibe.shared';
+            const reps = [
+                ['HTML', `/improve?q=${needle}`, {}],
+                ['named .md', `/improve.md?q=${needle}`, {}],
+                ['Accept markdown', `/improve?q=${needle}`, { headers: { Accept: 'text/markdown' } }],
+                ['query markdown', `/improve?format=markdown&q=${needle}`, {}],
+            ];
+            for (const [label, path, opts] of reps) {
+                const r = await t.get(path, opts);
+                assert.strictEqual(r.status, 200, `${label}: ${r.status}`);
+                assert.ok(r.text.includes('/improve/OpenVibers/OpenVibe.Shared'), `${label}: the match is listed`);
+                assert.ok(!r.text.includes('/improve/OpenVibers/OpenVibe.Blog'), `${label}: non-matches stay filtered out`);
+            }
+        });
+
         await check('signed out, a task page is still refused (not a public 200)', async () => {
             const r = await t.get('/run/tasks/nope');
             assert.strictEqual(r.status, 404, `expected the task refusal, got ${r.status}`);
