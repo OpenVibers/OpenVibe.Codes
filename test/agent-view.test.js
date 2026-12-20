@@ -38,6 +38,7 @@ const STREAM = (o = {}) => ({
                 calls.push({ method: req.method, path: url.pathname, body: body ? JSON.parse(body) : null });
                 if (live.fail) return json(500, { error: 'Live is unwell', code: 'boom' });
                 if (url.pathname === '/api/streams/agent/mine' && req.method === 'GET') {
+                    if (live.failRereadAfterWipe && live.wipeDispatched) return json(500, { error: 'reread exploded' });
                     const onlyLive = url.searchParams.get('live') === '1';
                     return json(200, { streams: live.streams.filter((s) => !onlyLive || s.state === 'live') });
                 }
@@ -46,7 +47,7 @@ const STREAM = (o = {}) => ({
                     if (m[2] === 'view-ticket') return json(200, { ticket: live.ticket, expires_at: new Date(Date.now() + 600_000).toISOString() });
                     if (m[2] === 'curtain') { live.streams = live.streams.map((s) => ({ ...s, curtain: { up: true } })); return json(200, { stream: STREAM({ curtain: { up: true } }) }); }
                     if (m[2] === 'end') { live.streams = live.streams.map((s) => ({ ...s, state: 'ended', last_frame_url: 'https://openvibe.live/api/streams/agent/' + LIVE_ID + '/frame' })); return json(200, { stream: STREAM({ state: 'ended' }) }); }
-                    if (m[2] === 'control') { const b = body ? JSON.parse(body) : {}; if (b.control === 'wipe' && globalThis.__refuseWipe) return json(409, { code: 'wipe_not_chatplays', detail: 'Wipe needs a live chatplays stream' }); return json(200, { control: { control: b.control || null }, stream: STREAM() }); }
+                    if (m[2] === 'control') { const b = body ? JSON.parse(body) : {}; if (b.control === 'wipe') { if (globalThis.__refuseWipe) return json(409, { error: 'Wipe needs a live chatplays stream', code: 'wipe_not_chatplays' }); live.wipeDispatched = true; } return json(200, { control: { control: b.control || null }, stream: STREAM() }); }
                 }
                 if (url.pathname === `/api/streams/agent/${LIVE_ID}/frame`) {
                     res.writeHead(200, { 'content-type': 'image/jpeg' });
@@ -204,7 +205,35 @@ const STREAM = (o = {}) => ({
             const r = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: LIVE_ID } });
             assert.strictEqual(r.status, 409, r.text);
             assert.strictEqual(r.json().code, 'wipe_not_chatplays', 'Live\'s own refusal code survives the relay');
+            assert.ok(JSON.stringify(r.json()).includes('Wipe needs a live chatplays stream'), 'Live\'s refusal detail is preserved, not dropped');
             live.refuseWipe = false; globalThis.__refuseWipe = false;
+            live.streams = [STREAM()];
+        });
+
+        await check('wipe validates the displayed ID before lookup and refuses a vanished stream', async () => {
+            live.streams = [STREAM({ mode: 'chatplays' })];
+            const before = calls.filter((c) => c.path.endsWith('/control')).length;
+            const malformed = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: 'bogus' } });
+            assert.strictEqual(malformed.status, 400, malformed.text);
+            assert.strictEqual(malformed.json().code, 'agent_view.stream_invalid');
+            assert.strictEqual(calls.filter((c) => c.path.endsWith('/control')).length, before, 'a malformed ID dispatches nothing');
+            live.streams = [];
+            const gone = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: LIVE_ID } });
+            assert.strictEqual(gone.status, 404, gone.text);
+            assert.strictEqual(gone.json().code, 'agent_view.stream_gone', 'a vanished stream is refused, not answered 200');
+            assert.strictEqual(calls.filter((c) => c.path.endsWith('/control')).length, before, 'a vanished stream dispatches nothing');
+            live.streams = [STREAM()];
+        });
+
+        await check('a failed reread after Live accepts the wipe still answers the agent, never a 502', async () => {
+            live.streams = [STREAM({ mode: 'chatplays' })];
+            live.wipeDispatched = false;
+            live.failRereadAfterWipe = true;
+            const r = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: { stream_id: LIVE_ID } });
+            assert.strictEqual(r.status, 200, r.text);
+            assert.strictEqual(r.json().agent.id, LIVE_ID, 'the accepted wipe answers from the row in hand');
+            live.failRereadAfterWipe = false;
+            live.wipeDispatched = false;
             live.streams = [STREAM()];
         });
 

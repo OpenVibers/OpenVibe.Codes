@@ -283,12 +283,18 @@ function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch
     // without dispatch — reselecting whatever stream is current could wipe another run.
     r.post('/me/agent-view/wipe', dockWrite, actorLimits.budget('codes.agent_view.control'), json, controlWithBody('wipe', async (req) => {
         const token = req.ov && req.ov.token;
-        const row = await streamOf(token);
-        if (!row) return null;
-        // The displayed stream id is required: a wipe that does not name its target targets nothing.
+        // The displayed stream id is validated BEFORE any lookup: a wipe that does not name a
+        // well-formed target targets nothing, and a vanished stream is refused, never answered 200.
         const want = req.body && typeof req.body.stream_id === 'string' ? req.body.stream_id.trim() : '';
         if (!want) {
             throw Object.assign(new Error('wipe names the stream on screen (stream_id is required)'), { status: 400, code: 'agent_view.stream_required' });
+        }
+        if (!/^ags_[0-9A-Z]{20,32}$/.test(want)) {
+            throw Object.assign(new Error(`stream_id ${JSON.stringify(want)} is not a stream id`), { status: 400, code: 'agent_view.stream_invalid' });
+        }
+        const row = await streamOf(token);
+        if (!row) {
+            throw Object.assign(new Error(`the stream on screen (${want}) no longer exists`), { status: 404, code: 'agent_view.stream_gone' });
         }
         if (want !== row.id) {
             throw Object.assign(new Error(`the stream on screen (${want}) is no longer your current stream (${row.id})`), { status: 409, code: 'agent_view.stream_changed' });
@@ -305,11 +311,15 @@ function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch
             try {
                 const b = await res.json();
                 if (b && typeof b.code === 'string' && b.code) code = b.code;
-                if (b && typeof b.detail === 'string' && b.detail) detail = b.detail;
+                // Live's problem shape carries the human detail in `error` ({error, code}).
+                const said = b && (typeof b.detail === 'string' && b.detail ? b.detail : typeof b.error === 'string' ? b.error : null);
+                if (said) detail = said;
             } catch { /* keep the status-line detail */ }
             throw Object.assign(new Error(detail), { status: res.status >= 400 && res.status < 500 ? res.status : 502, code });
         }
-        return viewOf(token);
+        // Live accepted the wipe: a failed reread must not turn that acceptance into a 502. Answer
+        // from the row already in hand (with its ticket minted best-effort) instead.
+        return viewOf(token).catch(async () => present(row, await ticketOf(token, row).catch(() => null)));
     }));
 
     return r;
