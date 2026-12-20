@@ -10,7 +10,7 @@
  *
  *   GET  /memory             the page: the sources, then one tab (notes, disagree, suggested, profile, reads, import)
  *   POST /memory/import/preview  an export zip or pasted memory list, parsed by the store into a preview;
- *                                answers 303 to a GET page held for ten minutes (post/redirect/get, so the
+ *                                answers 303 to a GET page held for two hours (post/redirect/get, so the
  *                                uploading page's script can navigate to the preview; refresh and back work)
  *   GET  /memory/import/preview/:token  that preview, to the person who uploaded it, until it expires
  *   POST /memory/import/:id/commit  the candidates the person ticked, and the draft is gone
@@ -141,7 +141,8 @@ function createMemoryRoutes(ctx, kit) {
     // refresh and back all read it until the TTL; each entry expires on its own timer, upload or not.
     // The draft itself stays sealed in the store; this only carries its showing, to its uploader only.
     const previewStash = new Map();
-    const PREVIEW_STASH_TTL = 10 * 60 * 1000;
+    // The showing lasts as long as the sealed draft itself (two hours, as the import tab promises).
+    const PREVIEW_STASH_TTL = 2 * 60 * 60 * 1000;
     function stashPreview(owner, out) {
         const now = Date.now();
         for (const [key, hit] of previewStash) if (now - hit.at > PREVIEW_STASH_TTL) previewStash.delete(key);
@@ -150,6 +151,12 @@ function createMemoryRoutes(ctx, kit) {
         const timer = setTimeout(() => previewStash.delete(token), PREVIEW_STASH_TTL);
         if (timer.unref) timer.unref();
         return token;
+    }
+    /** Once the draft is kept or discarded it is gone in the store; its showing ends with it. */
+    function invalidatePreview(importId) {
+        for (const [token, hit] of previewStash) {
+            if (hit.out && hit.out.import && hit.out.import.id === importId) previewStash.delete(token);
+        }
     }
     function peekPreview(token) {
         const hit = previewStash.get(token);
@@ -759,10 +766,12 @@ function createMemoryRoutes(ctx, kit) {
         try {
             if (String(body.action || '') === 'discard') {
                 await withToken(req, res, (token) => memory.discard(token, id));
+                invalidatePreview(id);
                 return back(req, res, 'import', 'Nothing was kept.');
             }
             const keep = body.keep == null ? [] : Array.isArray(body.keep) ? body.keep : [body.keep];
             const out = await withToken(req, res, (token) => memory.commit(token, id, keep));
+            invalidatePreview(id);
             return back(req, res, 'import', 'Kept ' + out.kept + (out.kept === 1 ? ' note' : ' notes')
                 + (out.left_out ? '; ' + out.left_out + ' left out.' : '.'));
         } catch (e) {

@@ -391,9 +391,16 @@ await check('an export preview shows every candidate with its own tick, and the 
         const stranger = h.network.addUser('mallory');
         const foreign = await h.get(previewUrl, { cookie: h.signIn(stranger) });
         assert.equal(foreign.status, 303, 'only the uploader sees the preview');
-        assert.ok((foreign.headers.get('location') || '').includes('tab=import'), 'a foreign visit goes back to the import tab');
+        assert.ok((foreign.headers.get('location') || '').includes('tab=import'));
         const stillThere = await h.get(previewUrl, { cookie });
         assert.equal(stillThere.status, 200, 'the foreign visit did not spend the preview');
+        // Keeping the selection ends the preview: the old link then shows no notes and no stale controls.
+        const kept = await h.get('/memory/import/' + IMPORT_ID + '/commit', { cookie, method: 'POST', form: { keep: ['k1'], tab: 'import' } });
+        assert.equal(kept.status, 303);
+        const afterKeep = await h.get(previewUrl, { cookie });
+        assert.equal(afterKeep.status, 303, 'the preview is gone once kept');
+        assert.ok((afterKeep.headers.get('location') || '').includes('tab=import'));
+        assert.ok(!afterKeep.text.includes('I prefer short answers.'), 'no candidate text after keeping');
         // The pasted-answer path previews through the same redirect.
         const paste = multipartBody({ provider: 'claude-ai', text: '- I prefer British spelling. [preference]' });
         const pastePosted = await h.get('/memory/import/preview', {
@@ -416,7 +423,7 @@ await check('the commit keeps the ticked notes and the flash says what happened'
             cookie, method: 'POST', form: { keep: ['k1', 'k2'], action: 'keep', tab: 'import' },
         });
         assert.equal(res.status, 303);
-        assert.ok(res.headers.get('location').includes('tab=import'), 'back to the import tab');
+        assert.ok(res.headers.get('location').includes('tab=import'));
         assert.ok(decodeURIComponent(res.headers.get('location')).includes('Kept 2 notes'), 'the count');
         const call = store.last('POST', '/api/v1/memory/import/' + IMPORT_ID + '/commit');
         assert.deepStrictEqual(call.body.keep, ['k1', 'k2'], 'only the ticked keys');
