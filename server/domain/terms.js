@@ -9,10 +9,13 @@
  * ten minutes. A registry that cannot be read leaves the text exactly as it was: a post is never lost to a link.
  */
 const OVTerms = require('openvibe-shared/ov-terms');
+const { catalog } = require('openvibe-shared/crawlable');
 
 const DEFAULT_NETWORK = 'https://openvibe.network';
 const TTL_MS = 10 * 60_000;        // a compiled matcher is good for ten minutes
 const RETRY_MS = 30_000;           // a registry that failed is not asked again straight away
+const DENSITY = 60;                // one link per ~60 words: the spacing the shared linker keeps
+const MAX_LINKS = 40;              // and never more than forty links in one text
 const compiled = new Map();        // registry url -> { matcher, version, at, failedAt }
 
 /** Where the registry lives. OPENVIBE_NETWORK_URL points the tool at another network (a test, a staging one). */
@@ -22,7 +25,38 @@ function registryUrl(env) {
     return base + '/api/v1/terms';
 }
 
-/** The matcher for the registry's current version, or null when the registry cannot be read at all. */
+/**
+ * Our own pages: the hosts of the shared site list, and the network the registry came from when that network is
+ * itself https. A term that points anywhere else is not ours, and an outside link stays what the author wrote
+ * (plan-link-graph-1218: "only our pages as targets").
+ */
+function ourHosts(registry) {
+    const hosts = new Set();
+    for (const site of (catalog && catalog.sites) || []) {
+        try { hosts.add(new URL(site.url).host.toLowerCase()); } catch { /* not a url */ }
+    }
+    try {
+        const u = new URL(registry);
+        if (u.protocol === 'https:') hosts.add(u.host.toLowerCase());
+    } catch { /* no registry host */ }
+    return hosts;
+}
+
+/** Whether a term's page is one of ours. */
+function isOurs(url, hosts) {
+    let u;
+    try { u = new URL(String(url || '')); } catch { return false; }
+    if (u.protocol !== 'https:') return false;
+    const host = u.host.toLowerCase();
+    for (const h of hosts) if (host === h || host.endsWith('.' + h)) return true;
+    return false;
+}
+
+/**
+ * The matcher for the registry's current version, or null when the registry cannot be read at all. A registry that
+ * has expired and cannot be refreshed is not used: its terms may have changed, and a link to a page that is gone
+ * is worse than no link.
+ */
 async function matcher(url, options) {
     const opts = options || {};
     const fetchFn = opts.fetchImpl || globalThis.fetch;
@@ -30,20 +64,22 @@ async function matcher(url, options) {
     const at = now();
     const hit = compiled.get(url);
     if (hit && hit.matcher && at - hit.at < TTL_MS) return hit.matcher;
-    if (hit && hit.failedAt && at - hit.failedAt < RETRY_MS) return hit.matcher || null;
+    if (hit && hit.failedAt && at - hit.failedAt < RETRY_MS) return null;
     try {
         const res = await fetchFn(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(5000) });
         if (!res || !res.ok) throw new Error('the term registry answered ' + (res ? res.status : 'nothing'));
         const doc = await res.json();
         if (!doc || !Array.isArray(doc.terms)) throw new Error('the term registry answered no terms');
         const version = doc.version == null ? '' : String(doc.version);
-        const m = OVTerms.compile(doc.terms, { version });
+        const hosts = ourHosts(url);
+        const terms = doc.terms.filter((t) => isOurs(t && t.url, hosts));
+        const m = OVTerms.compile(terms, { version });
         compiled.set(url, { matcher: m, version, at: now(), failedAt: 0 });
         return m;
     } catch (err) {
-        // The last good matcher stays in use; the next read waits a moment before it tries again.
-        compiled.set(url, { matcher: hit ? hit.matcher : null, version: hit ? hit.version : '', at: hit ? hit.at : 0, failedAt: now() });
-        return hit ? hit.matcher : null;
+        // The registry could not be read: no links at all, and the next read waits a moment before it tries again.
+        compiled.set(url, { matcher: null, version: '', at: 0, failedAt: now() });
+        return null;
     }
 }
 
@@ -52,7 +88,8 @@ async function linkTerms(args, options) {
     const opts = options || {};
     const a = args || {};
     const src = String(a.text == null ? '' : a.text);
-    const format = a.format === 'html' ? 'html' : 'markdown';
+    const format = a.format == null ? 'markdown' : (a.format === 'html' ? 'html' : (a.format === 'markdown' ? 'markdown' : null));
+    if (!format) return { ok: false, format: String(a.format), text: src, mentions: [], note: 'the format must be "markdown" or "html"' };
     const m = await matcher(opts.url || registryUrl(), opts);
     if (!m) return { ok: false, format, text: src, mentions: [], note: 'the term registry could not be read; the text is unchanged' };
     try {
@@ -71,31 +108,128 @@ function mentionList(terms) {
     return (terms || []).map((t) => ({ id: t.id, label: t.label, url: t.url }));
 }
 
-/** The parts of a markdown line that are never linked: inline code, an existing link, a bare URL. */
-const PROTECTED = /(`[^`]*`|\[[^\]]*\]\([^)]*\)|<https?:\/\/[^>]*>|https?:\/\/[^\s)]+)/g;
+/** The parts of a markdown line that are never linked: inline code, a link, an image, a reference, a bare URL. */
+const PROTECTED = /(`[^`]*`|\[[^\]]*\]\([^)]*\)|\[[^\]]*\](?:\[[^\]]*\])?|<https?:\/\/[^>]*>|https?:\/\/[^\s)]+)/g;
+
+/** Whether a term is the page's own subject: a page never links to itself. */
+function isSelfTerm(term, self) {
+    if (!self) return false;
+    const list = Array.isArray(self) ? self : [self];
+    return list.some((x) => x && (x === term.id || x === term.url || String(term.url).replace(/\/$/, '') === String(x).replace(/\/$/, '')));
+}
 
 /**
- * Markdown: each term is linked once in the text. A quote (a line that starts with ">"), a fenced code block,
- * inline code, an existing link and a bare URL stay as they were, the way the shared linker leaves a blockquote,
- * a code element and an existing anchor alone.
+ * What every markdown line is: text, a heading, a quote or code. The shared linker leaves a heading, a quote and a
+ * code block alone, and so does this one (plan-link-graph-1218: "never inside headings, code, existing links,
+ * buttons, or quotes"). A quote that continues on the next line is still a quote, and an indented code block is
+ * code as well as a fenced one.
+ */
+function blockKinds(lines) {
+    const kinds = new Array(lines.length).fill('text');
+    let i = 0;
+    while (i < lines.length) {
+        const line = lines[i];
+        if (/^\s{0,3}(```|~~~)/.test(line)) {
+            const fence = line.trim()[0];
+            kinds[i] = 'code';
+            i++;
+            while (i < lines.length) {
+                kinds[i] = 'code';
+                const closes = /^\s{0,3}(```|~~~)/.test(lines[i]);
+                i++;
+                if (closes && lines[i - 1].trim()[0] === fence) break;
+            }
+            continue;
+        }
+        if (/^\s{0,3}#{1,6}(\s|$)/.test(line)) { kinds[i] = 'heading'; i++; continue; }
+        if (/^\s{0,3}>/.test(line)) {
+            kinds[i] = 'quote';
+            i++;
+            // The quote goes on: every line that starts with ">", and the lines that continue it without one.
+            while (i < lines.length) {
+                const l = lines[i];
+                if (/^\s*$/.test(l)) break;
+                if (/^\s{0,3}>/.test(l)) { kinds[i] = 'quote'; i++; continue; }
+                if (/^\s{0,3}(#{1,6}(\s|$)|```|~~~)/.test(l)) break;
+                if (/^( {4}|\t)/.test(l)) break;
+                kinds[i] = 'quote';
+                i++;
+            }
+            continue;
+        }
+        if (/^( {4}|\t)/.test(line)) {
+            kinds[i] = 'code';
+            i++;
+            while (i < lines.length && (/^( {4}|\t)/.test(lines[i]) || /^\s*$/.test(lines[i]))) {
+                if (/^\s*$/.test(lines[i])) {
+                    // A blank line does not end the block when the next line is indented again.
+                    let j = i;
+                    while (j < lines.length && /^\s*$/.test(lines[j])) j++;
+                    if (j < lines.length && /^( {4}|\t)/.test(lines[j])) {
+                        for (; i < j; i++) kinds[i] = 'code';
+                        continue;
+                    }
+                    break;
+                }
+                kinds[i] = 'code';
+                i++;
+            }
+            continue;
+        }
+        // A setext heading: a line under "===" or "---".
+        if (i + 1 < lines.length && /^\s{0,3}(=+|-+)\s*$/.test(lines[i + 1]) && !/^\s*$/.test(line)) {
+            kinds[i] = 'heading';
+            kinds[i + 1] = 'heading';
+            i += 2;
+            continue;
+        }
+        i++;
+    }
+    return kinds;
+}
+
+/**
+ * Markdown with the shared linker's rules: a heading, a quote, a code block and an existing link stay as they
+ * were; a term is linked once in a section; two links keep ~60 words between them; the page never links to
+ * itself; and a term in a later section is linked again.
  */
 function linkMarkdown(src, m, self) {
-    const linked = new Set();
+    const lines = src.split('\n');
+    const kinds = blockKinds(lines);
     const mentions = [];
-    let inCode = false;
-    const out = src.split('\n').map((line) => {
-        if (/^\s*```/.test(line)) { inCode = !inCode; return line; }
-        if (inCode || /^\s*>/.test(line)) return line;
+    const named = new Set();
+    let linked = new Set();         // the terms linked in this section
+    let words = 0;                  // the words before this line
+    let lastLinkAt = -Infinity;     // where the last link was
+    let count = 0;                  // the links so far
+    const out = lines.map((line, i) => {
+        if (kinds[i] === 'heading') {
+            if (/^\s{0,3}##(\s|$)/.test(line)) linked = new Set();   // a new section
+            return line;
+        }
+        if (kinds[i] !== 'text') return line;
+        const wordStarts = Array.from(line.matchAll(/\S+/g), (w) => w.index);
+        let word = 0;
         let buf = '';
         for (const part of segments(line)) {
             if (!part.free) { buf += part.text; continue; }
-            for (const hit of OVTerms.linkText(part.text, { matcher: m, self })) {
-                if (!hit.term || linked.has(hit.term.id)) { buf += hit.text; continue; }
-                linked.add(hit.term.id);
-                mentions.push(hit.term);
-                buf += '[' + hit.text + '](' + hit.term.url + ')';
+            let cursor = 0;
+            for (const h of OVTerms.find(part.text, m)) {
+                if (linked.has(h.term.id) || isSelfTerm(h.term, self)) continue;
+                const at = part.at + h.start;
+                while (word < wordStarts.length && wordStarts[word] < at) word++;
+                if (words + word - lastLinkAt < DENSITY) continue;
+                if (count >= MAX_LINKS) break;
+                buf += part.text.slice(cursor, h.start) + '[' + part.text.slice(h.start, h.end) + '](' + h.term.url + ')';
+                cursor = h.end;
+                linked.add(h.term.id);
+                if (!named.has(h.term.id)) { named.add(h.term.id); mentions.push(h.term); }
+                lastLinkAt = words + word;
+                count++;
             }
+            buf += part.text.slice(cursor);
         }
+        words += wordStarts.length;
         return buf;
     });
     return { text: out.join('\n'), mentions };
@@ -108,13 +242,13 @@ function segments(line) {
     PROTECTED.lastIndex = 0;
     let hit = PROTECTED.exec(line);
     while (hit) {
-        if (hit.index > last) parts.push({ text: line.slice(last, hit.index), free: true });
-        parts.push({ text: hit[0], free: false });
+        if (hit.index > last) parts.push({ text: line.slice(last, hit.index), at: last, free: true });
+        parts.push({ text: hit[0], at: hit.index, free: false });
         last = hit.index + hit[0].length;
         hit = PROTECTED.exec(line);
     }
-    if (last < line.length) parts.push({ text: line.slice(last), free: true });
+    if (last < line.length) parts.push({ text: line.slice(last), at: last, free: true });
     return parts;
 }
 
-module.exports = { linkTerms, matcher, registryUrl, linkMarkdown };
+module.exports = { linkTerms, matcher, registryUrl, linkMarkdown, isOurs, ourHosts };

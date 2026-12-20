@@ -393,9 +393,14 @@ async function approve(args) {
 
 /** The linker (plan-link-graph-1218, piece 6): an agent writes a post and asks which of our terms it names. */
 async function linkTermsTool(args) {
-    const src = String((args && args.text) == null ? '' : args.text);
-    if (!src.trim()) return failed('say what the text is');
-    return text(await linkTerms({ text: src, format: args.format, self: args.self }));
+    const a = args || {};
+    // The tool's own schema says what it takes: a string of text, a format of "markdown" or "html", and the
+    // term id or url of the page itself. Anything else is refused here, the way the schema says it is.
+    if (typeof a.text !== 'string') return failed('the text must be a string');
+    if (!a.text.trim()) return failed('say what the text is');
+    if (a.format != null && a.format !== 'markdown' && a.format !== 'html') return failed('the format must be "markdown" or "html"');
+    if (a.self != null && typeof a.self !== 'string') return failed('self must be the term id or the url of the page');
+    return text(await linkTerms({ text: a.text, format: a.format, self: a.self }));
 }
 
 const RUNNERS = {
