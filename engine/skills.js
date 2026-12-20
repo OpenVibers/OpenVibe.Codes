@@ -45,6 +45,7 @@ const MAX_DESCRIPTION = 500;
 const MAX_LOADED = 3;
 const MAX_LOADED_CHARS = 24_000;
 const MAX_SKILL_BYTES = 256 * 1024;   // a SKILL.md larger than this is never read (index() enforces it before read())
+const MAX_REFERENCE_BYTES = 256 * 1024; // a reference/script file larger than this is never read either
 const MAX_SKILLS = 128;               // one index() loads at most this many skills; the rest are reported, not read
 const NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const INVOCATIONS = ['model', 'user'];
@@ -212,6 +213,7 @@ function index(root, { roots = [] } = {}) {
     let baseReal = base;
     try { baseReal = fs.realpathSync(base); } catch { /* unresolved base: the per-file checks below still run */ }
     let capped = false;
+    const seenFolders = new Set();
     for (const rel of dirs) {
         if (capped) break;
         const dir = path.join(base, rel);
@@ -241,11 +243,15 @@ function index(root, { roots = [] } = {}) {
                 else if (fs.statSync(skillMd).size > MAX_SKILL_BYTES) refused = `SKILL.md is over ${MAX_SKILL_BYTES} bytes — skipped, not read`;
             } catch { refused = 'no readable SKILL.md'; }
             if (refused) { errors.push({ file: path.join(dir, name), name, errors: [refused] }); continue; }
+            // A duplicate folder name (the same skill in two roots) is refused before its file is opened;
+            // the first valid copy wins, exactly as the post-read dedupe below decided.
+            if (seenFolders.has(name)) { errors.push({ file: path.join(dir, name), name, errors: [`duplicate skill folder ${name} — skipped, not read`] }); continue; }
             const got = read(path.join(dir, name));
             if (!got.skill) { errors.push({ file: path.join(dir, name), errors: [got.error] }); continue; }
             if (!got.skill.valid) { errors.push({ file: got.skill.file, name: got.skill.name, errors: got.skill.errors }); continue; }
             if (found.includes(got.skill.name)) { errors.push({ file: got.skill.file, name: got.skill.name, errors: [`name ${got.skill.name} is used by two skills`] }); continue; }
             found.push(got.skill.name);
+            seenFolders.add(name);
             skills.push(got.skill);
         }
     }
@@ -258,12 +264,21 @@ function load(skill) {
     return String(skill.body || '');
 }
 
-/** One reference or script, on demand; null when the skill did not declare it or the file is gone. */
+/** One reference or script, on demand; null when the skill did not declare it or the file is gone.
+ *  Bounded like SKILL.md reads: only a regular file within the size cap whose real path stays inside the
+ *  skill's own folder is opened — a symlinked-out or oversized reference is never read. */
 function readReference(skill, name) {
     if (!skill || !skill.valid) return null;
     const f = (skill.files || []).find((x) => x.name === name && x.exists && x.path);
     if (!f) return null;
-    try { return fs.readFileSync(f.path, 'utf8'); } catch { return null; }
+    try {
+        const st = fs.statSync(f.path);
+        if (!st.isFile() || st.size > MAX_REFERENCE_BYTES) return null;
+        const folderReal = fs.realpathSync(path.dirname(skill.file || skill.path));
+        const real = fs.realpathSync(f.path);
+        if (real !== folderReal && !real.startsWith(folderReal + path.sep)) return null;
+        return fs.readFileSync(f.path, 'utf8');
+    } catch { return null; }
 }
 
 /** The words that trigger a skill: its own name, and each when-to-use phrase of three letters or more. */
@@ -354,6 +369,6 @@ function brief(skills = [], { prompt = '', root = '' } = {}) {
 }
 
 module.exports = {
-    ROOT_DIRS, MAX_LINES, MAX_DESCRIPTION, MAX_LOADED, MAX_LOADED_CHARS, MAX_SKILL_BYTES, MAX_SKILLS, INVOCATIONS,
+    ROOT_DIRS, MAX_LINES, MAX_DESCRIPTION, MAX_LOADED, MAX_LOADED_CHARS, MAX_SKILL_BYTES, MAX_SKILLS, MAX_REFERENCE_BYTES, INVOCATIONS,
     parse, read, index, validate, load, readReference, triggersOf, triggered, brief,
 };

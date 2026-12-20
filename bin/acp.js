@@ -106,7 +106,7 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, env = 
             ? `The conversation so far (you are taking it over):\n${s.history.slice(-12).map((h) => `${h.role === 'user' ? 'Person' : 'Agent'}: ${h.text.slice(0, 2000)}`).join('\n')}\n\nNow: `
             : '';
         const run = harness.run({
-            prompt: `${earlier}${text}`, task: same ? 'resume' : 'edit', agent: same ? prev.agent : s.agent, model: s.model,
+            prompt: `${earlier}${text}`, briefText: text, task: same ? 'resume' : 'edit', agent: same ? prev.agent : s.agent, model: s.model,
             cwd: s.cwd, resume: same ? prev.session_id : null, permission: s.permission, handoff: !same && !s.agent, signal: controller.signal,
         });
         let answer = '';

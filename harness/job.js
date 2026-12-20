@@ -319,7 +319,7 @@ function parseArgs(raw, env = process.env) {
         ...(typeof a.knowledge === 'string' && a.knowledge.trim() ? { knowledge: a.knowledge.trim().slice(0, 4000) } : {}),
         // The repository's own skills (Release 2, feat 9): metadata in the prompt, a body only when the task matches.
         // Off unless the job asks (or CODES_SKILLS_LOADER=1): an existing prompt must not grow silently.
-        ...(a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {}),
+        ...(a.skills === false ? { skills: false } : (a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {})),
         // The conversation's work so far (Codes L31 CH4): applied to the clone before the agent starts.
         ...(typeof a.base_patch === 'string' && a.base_patch.trim() && a.base_patch.length <= MAX_PATCH ? { base_patch: a.base_patch } : {}),
         ...(goal ? { goal } : {}),
@@ -814,7 +814,7 @@ function agentPrompt(job, cwd = null, { skipSkills = false } = {}) {
     // the skill or matches its when-to-use words, and references stay files the agent opens itself. This is the one
     // place a server job's prompt gets the brief (matched against the person's original text, job.prompt);
     // plan jobs defer it to their build/repair steps (skipSkills + runModelPlan's briefBlock).
-    if (job.skills && cwd && !skipSkills) {
+    if (job.skills && cwd && !skipSkills && job.kind !== 'conductor') {
         try {
             const loaded = skills.brief(skills.index(cwd).skills, { prompt: job.prompt, root: cwd });
             if (loaded.block) parts.push(loaded.block);
@@ -1025,7 +1025,7 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                 // runner, which adds it to build/repair steps only — verifier and review steps never receive it,
                 // and no step re-matches it against text that already contains the block.
                 let briefBlock = '';
-                if (job.skills) {
+                if (job.skills && job.kind !== 'conductor') {
                     try { briefBlock = skills.brief(skills.index(work).skills, { prompt: job.prompt, root: work }).block || ''; } catch { briefBlock = ''; }
                 }
                 yield await runModelPlan({

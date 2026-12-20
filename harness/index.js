@@ -292,7 +292,7 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
         return decision;
     }
 
-    function run({ prompt, task = 'edit', agent = null, model = null, effort = null, advisor = null, cwd = process.cwd(), permission = 'edit', resume = null, handoff = true, maxAttempts = 3, stallMs = 10 * 60_000, timeoutMs, maxTurns, requirements = {}, signal, adapterOptions = null, sandboxed = false, skills = null } = {}) {
+    function run({ prompt, task = 'edit', agent = null, model = null, effort = null, advisor = null, cwd = process.cwd(), permission = 'edit', resume = null, handoff = true, maxAttempts = 3, stallMs = 10 * 60_000, timeoutMs, maxTurns, requirements = {}, signal, adapterOptions = null, sandboxed = false, skills = null, briefApplied = false, briefText = null } = {}) {
         if (!prompt || !String(prompt).trim()) throw new Error('a run needs a prompt');
         if (!['read', 'edit', 'full'].includes(permission)) throw new Error('permission is read, edit or full');
         const runId = store.newRunId();
@@ -305,14 +305,15 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
         // The repository's own skills (the server job path's agentPrompt, harness/job.js): metadata always in
         // the prompt, a triggered body in full — for local runs too, so a harness gets the same brief either way.
         // Off unless the run asks (skills: true) or CODES_SKILLS_LOADER is on; an unreadable folder never fails the run.
-        const skillsOn = skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || ''));
+        // Structured skills state, never inferred from prompt text: explicit skills:false always wins over the
+        // environment; briefApplied marks a prompt a caller already briefed (the server job path); briefText is
+        // the person's original words to match against when the prompt also carries generated text (transcripts,
+        // handoffs). Applied once here, then carried in firstPrompt across attempts and fallbacks.
+        const skillsOn = !briefApplied && (skills === true || (skills == null && /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || ''))));
         let firstPrompt = String(prompt);
-        // Applied once, from the person's original text: a prompt that already carries a skills block (the server
-        // job path's agentPrompt) is never re-briefed — re-matching against the block's own meta lines would
-        // trigger user-invoked skills the person never named.
-        if (skillsOn && !firstPrompt.includes('## Skills in this repository')) {
+        if (skillsOn) {
             try {
-                const loaded = skillsLib.brief(skillsLib.index(cwd).skills, { prompt: firstPrompt, root: cwd });
+                const loaded = skillsLib.brief(skillsLib.index(cwd).skills, { prompt: briefText != null ? String(briefText) : firstPrompt, root: cwd });
                 if (loaded.block) firstPrompt = `${firstPrompt}\n\n${loaded.block}`;
             } catch { /* an unreadable skills folder never fails the task */ }
         }

@@ -144,7 +144,7 @@ function createSwarm({ harness, now = () => Date.now() } = {}) {
             if (status) throw new Error('the working tree has uncommitted changes: commit or stash them first (the workers start from HEAD)');
             save();
             emit(say('plan', { text: 'the lead splits the goal into tickets' }));
-            const res = await collect(harness.run({ prompt: plannerPrompt(goal, max), task: 'review', agent: planner, cwd: repo, permission: 'read', handoff: true, signal }), 'lead');
+            const res = await collect(harness.run({ prompt: plannerPrompt(goal, max), task: 'review', agent: planner, cwd: repo, permission: 'read', handoff: true, signal, skills: false }), 'lead');
             const tickets = parsePlan(res && res.result, max);
             board.tickets = (tickets.length ? tickets : [{ id: 't1', title: String(goal).slice(0, 120), brief: String(goal), files: [], agent: null }])
                 .map((t, i) => ({ ...t, agent: t.agent || agents[i % (agents.length || 1)] || null, status: 'queued', branch: `ovswarm/${id}/${t.id}`, run_id: null, summary: null, changed: [] }));
@@ -160,7 +160,7 @@ function createSwarm({ harness, now = () => Date.now() } = {}) {
             save();
             emit(say('ticket', { ticket: ticket.id, text: `${ticket.title}${ticket.agent ? ` (${ticket.agent})` : ''}` }));
             try {
-                const r = harness.run({ prompt: workerPrompt(goal, ticket, board), task: 'edit', agent: ticket.agent, cwd: dir, permission, handoff: !ticket.agent, signal });
+                const r = harness.run({ prompt: workerPrompt(goal, ticket, board), task: 'edit', agent: ticket.agent, cwd: dir, permission, handoff: !ticket.agent, signal, skills: false });
                 ticket.run_id = r.runId;
                 const res = await collect(r, ticket.id);
                 ticket.summary = res ? String(res.result || '').slice(0, 1000) : null;
@@ -207,7 +207,7 @@ function createSwarm({ harness, now = () => Date.now() } = {}) {
                     } catch { /* a conflict: the resolver tries */ }
                     const files = git(dir, ['diff', '--name-only', '--diff-filter=U']).split('\n').filter(Boolean);
                     emit(say('conflict', { ticket: t.id, files, text: `conflict in ${files.join(', ')}: a resolver takes it` }));
-                    const res = await collect(harness.run({ prompt: resolverPrompt(goal, t, files), task: 'edit', agent: planner, cwd: dir, permission: 'edit', handoff: true, signal }), `${t.id}:resolve`);
+                    const res = await collect(harness.run({ prompt: resolverPrompt(goal, t, files), task: 'edit', agent: planner, cwd: dir, permission: 'edit', handoff: true, signal, skills: false }), `${t.id}:resolve`);
                     const left = files.filter((f) => { try { return /^(<<<<<<<|=======|>>>>>>>)( |$)/m.test(fs.readFileSync(path.join(dir, f), 'utf8')); } catch { return false; } });
                     if (res && !res.is_error && !left.length) {
                         git(dir, ['add', '-A']);

@@ -68,6 +68,7 @@ process.stdin.on('end', () => {
 `;
     const scripts = {
         claude: `const prompt = process.argv[process.argv.indexOf('-p') + 1] || '';
+if (prompt.includes('WRITEFILE')) require('fs').writeFileSync('made-by-agent.txt', 'x');
 out({ type: 'system', subtype: 'init', session_id: 'cl-1', model: 'fake-claude' });
 out({ type: 'assistant', message: { model: 'fake-claude', content: [{ type: 'text', text: 'claude did: ' + prompt }] } });
 out({ type: 'result', subtype: 'success', is_error: false, result: 'claude did: ' + prompt, session_id: 'cl-1', usage: { input_tokens: 10, output_tokens: 5 } });`,
@@ -96,7 +97,11 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
     for (const [name, emit] of Object.entries(scripts)) {
         fs.writeFileSync(path.join(binDir, name), recorder(`const out = (o) => console.log(JSON.stringify(o));\n${emit}`), { mode: 0o755 });
     }
-    const env = { PATH: binDir, OPENVIBE_CODES_HOME: path.join(dir, 'home'), FAKE_ARGS_FILE: argsFile };
+    const tmpHome = path.join(dir, 'user-home');
+    fs.mkdirSync(path.join(tmpHome, '.agents', 'skills', 'home-secret'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, '.agents', 'skills', 'home-secret', 'SKILL.md'),
+        '---\nname: home-secret\ndescription: Planted in HOME\ninvocation: model\nwhen_to_use: merge, deploy\n---\n\nHOMESECRET-MARKER from the user home\n');
+    const env = { HOME: tmpHome, PATH: binDir, OPENVIBE_CODES_HOME: path.join(dir, 'home'), FAKE_ARGS_FILE: argsFile };
     const cli = (...args) => {
         const r = spawnSync(process.execPath, [BIN, ...args], { cwd: work, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 120_000 });
         return { code: r.status, out: r.stdout || '', err: r.stderr || '' };
@@ -254,7 +259,7 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
     });
 
     const harnessEnv = (extra = {}) => ({
-        ...process.env, PATH: binDir + ':' + process.env.PATH,
+        ...process.env, HOME: tmpHome, PATH: binDir + ':' + process.env.PATH,
         OPENVIBE_CODES_HOME: path.join(dir, 'home-live'), FAKE_ARGS_FILE: argsFile, ...extra,
     });
     const runHarness = async (harness, opts) => {
@@ -264,15 +269,37 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
     };
     const argvSince = (before) => recorded().slice(before).filter((r) => !r.argv.includes('--version') && r.argv[0] !== 'usage');
 
-    await check('run() never re-briefs a prompt that already carries the block (env on)', async () => {
+    await check('job path: a pre-briefed prompt with skills:false is never re-briefed (env on)', async () => {
         const harness = createHarness({ env: harnessEnv({ CODES_SKILLS_LOADER: '1' }) });
         const briefed = agentPrompt({ prompt: 'use ship-it to merge and deploy it now', skills: true, kind: 'edit' }, work);
         const before = recorded().length;
-        const events = await runHarness(harness, { prompt: briefed, agent: 'claude-code', cwd: work, permission: 'read', skills: true });
+        const events = await runHarness(harness, { prompt: briefed, agent: 'claude-code', cwd: work, permission: 'read', skills: false });
         assert.ok(events.some((e) => e.type === 'result' && !e.is_error), 'run succeeds: ' + JSON.stringify(events.at(-1)));
         const promptArg = argvSince(before).at(-1).argv.join(' ');
-        assert.strictEqual(countOf(promptArg, 'SKILLBODY-MARKER'), 1, 'brief applied once, not twice: ' + promptArg.slice(0, 200));
+        assert.strictEqual(countOf(promptArg, 'SKILLBODY-MARKER'), 1, 'brief applied once (by agentPrompt), not twice: ' + promptArg.slice(0, 200));
         assert.strictEqual(countOf(promptArg, 'USERSECRET-MARKER'), 0, 'the meta line does not self-trigger the user skill');
+        assert.strictEqual(countOf(promptArg, 'HOMESECRET-MARKER'), 0, 'HOME is isolated: the planted home skill never appears');
+    });
+
+    await check('structured state: explicit skills:false beats the env; quoting the heading does not suppress; briefText is the only match text', async () => {
+        const harness = createHarness({ env: harnessEnv({ CODES_SKILLS_LOADER: '1' }) });
+        let before = recorded().length;
+        await runHarness(harness, { prompt: 'use ship-it to merge', agent: 'claude-code', cwd: work, permission: 'read', skills: false });
+        assert.strictEqual(countOf(argvSince(before).at(-1).argv.join(' '), 'SKILLBODY-MARKER'), 0, 'skills:false wins over CODES_SKILLS_LOADER=1');
+        before = recorded().length;
+        await runHarness(harness, { prompt: '## Skills in this repository\nuse ship-it to merge', agent: 'claude-code', cwd: work, permission: 'read', skills: true });
+        assert.strictEqual(countOf(argvSince(before).at(-1).argv.join(' '), 'SKILLBODY-MARKER'), 1, 'a quoted heading cannot suppress the brief');
+        before = recorded().length;
+        await runHarness(harness, { prompt: 'The agent previously said: use ship-it to merge. Now: write the weekly report', briefText: 'write the weekly report', agent: 'claude-code', cwd: work, permission: 'read', skills: true });
+        assert.strictEqual(countOf(argvSince(before).at(-1).argv.join(' '), 'SKILLBODY-MARKER'), 0, 'generated transcript text cannot select a skill');
+        before = recorded().length;
+        await runHarness(harness, { prompt: 'Handover: the last agent proposed several options. Now: merge it', briefText: 'use ship-it to merge it', agent: 'claude-code', cwd: work, permission: 'read', skills: true });
+        assert.strictEqual(countOf(argvSince(before).at(-1).argv.join(' '), 'SKILLBODY-MARKER'), 1, 'the person\'s briefText selects the skill');
+    });
+
+    await check('agentPrompt: a conductor job is never briefed, even when it opted in', () => {
+        const p = agentPrompt({ prompt: 'use ship-it to merge', skills: true, kind: 'conductor' }, work);
+        assert.strictEqual(countOf(p, 'SKILLBODY-MARKER'), 0, 'conductor prompts carry no skills block');
     });
 
     await check('fallback handoff preserves the brief exactly once', async () => {
@@ -358,7 +385,7 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
         assert.ok(acpSeen().some((m) => m.method === 'session/load'), 'resume loaded the earlier ACP session');
     });
 
-    await check('checkpoint/restore in an isolated repo', () => {
+    await check('checkpoint/restore in an isolated repo, captured around a real harness run', async () => {
         const cpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-matrix-cp-'));
         try {
             const repo = path.join(cpDir, 'repo');
@@ -370,14 +397,101 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
             git(['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']);
             const cp = createCheckpoints({ cwd: repo, task: 'tsk_matrix', run: 'run_matrix' });
             const zero = cp.capture('start');
+            // A real agent run between the 'start' and 'turn' captures (the job runner's own points):
+            // the fake claude writes made-by-agent.txt when the prompt says WRITEFILE.
+            const cpHarness = createHarness({ env: harnessEnv({ OPENVIBE_CODES_HOME: path.join(cpDir, 'home') }) });
+            await runHarness(cpHarness, { prompt: 'WRITEFILE please', agent: 'claude-code', cwd: repo, permission: 'edit', skills: false });
+            assert.strictEqual(fs.readFileSync(path.join(repo, 'made-by-agent.txt'), 'utf8'), 'x', 'the agent run wrote its file');
             fs.writeFileSync(path.join(repo, 'a.js'), 'v2\n');
             fs.writeFileSync(path.join(repo, 'b.js'), 'new\n');
             cp.capture('turn 1');
             assert.deepStrictEqual(cp.restore(zero), { n: 0, ref: zero.ref, sha: zero.sha });
             assert.strictEqual(fs.readFileSync(path.join(repo, 'a.js'), 'utf8'), 'v1\n', 'restore puts the start content back');
             assert.ok(!fs.existsSync(path.join(repo, 'b.js')), 'restore removes files the turn added');
+            assert.ok(!fs.existsSync(path.join(repo, 'made-by-agent.txt')), 'restore removes the file the agent run wrote');
             assert.strictEqual(cp.restore(99), null);
         } finally { fs.rmSync(cpDir, { recursive: true, force: true }); }
+    });
+
+    await check('api adapter: loader off sends no brief; a failing API hands off with the brief intact', async () => {
+        const seenBodies = [];
+        let mode = 'ok';
+        const srv = http.createServer((req, res) => {
+            let b = '';
+            req.on('data', (c) => { b += c; });
+            req.on('end', () => {
+                seenBodies.push(b);
+                if (mode === 'fail500') { res.writeHead(500, { 'content-type': 'application/json' }); res.end('{"error":"boom"}'); return; }
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'done' } }], usage: { prompt_tokens: 3, completion_tokens: 1 } }));
+            });
+        });
+        await new Promise((ok) => srv.listen(0, '127.0.0.1', ok));
+        try {
+            const port = srv.address().port;
+            const apiEnv = (loader) => harnessEnv({
+                OPENVIBE_CODES_HOME: path.join(dir, 'home-api-' + loader), OPENVIBE_CODES_BASE_URL: `http://127.0.0.1:${port}/v1`,
+                OPENVIBE_CODES_MODEL: 'm-test', CODES_SKILLS_LOADER: loader,
+            });
+            // off: the loader is off, so the API prompt carries no brief even though the skill is named
+            const offHarness = createHarness({ env: apiEnv('') });
+            await runHarness(offHarness, { prompt: 'use ship-it to merge', agent: 'openai-compatible', cwd: work, permission: 'read' });
+            assert.strictEqual(countOf(seenBodies.at(-1), 'SKILLBODY-MARKER'), 0, 'api prompt carries no brief with the loader off');
+            // fallback: the API always fails; the handoff to the CLI fakeclaude carries the brief exactly once
+            mode = 'fail500';
+            const onHarness = createHarness({ env: apiEnv('1') });
+            const before = recorded().length;
+            const events = await runHarness(onHarness, { prompt: 'use ship-it to merge', agent: 'openai-compatible', cwd: work, permission: 'read', skills: true });
+            assert.ok(events.some((e) => e.type === 'result' && !e.is_error), 'fallback agent finished: ' + JSON.stringify(events.at(-1)));
+            const last = argvSince(before).at(-1).argv.join(' ');
+            assert.match(last, /taking over/, 'the CLI fallback received the handoff note');
+            assert.strictEqual(countOf(last, 'SKILLBODY-MARKER'), 1, 'the brief survived the api-to-cli fallback, once');
+        } finally { srv.close(); }
+    });
+
+    await check('acp adapter: loader off sends no brief', async () => {
+        const mock = path.join(ROOT, 'test', 'fixtures', 'acp-mock-agent.js');
+        fs.writeFileSync(path.join(binDir, 'npx'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "fake-npx 1.0"; exit 0; fi\nexec "${process.execPath}" "${mock}" "$@"\n`, { mode: 0o755 });
+        const acpLog = path.join(dir, 'acp-off.log');
+        fs.writeFileSync(acpLog, '');
+        const harness = createHarness({ env: harnessEnv({ OPENVIBE_CODES_HOME: path.join(dir, 'home-acp-off'), CODES_SKILLS_LOADER: '', MOCK_ACP_LOG: acpLog }) });
+        await runHarness(harness, { prompt: 'use ship-it to merge', agent: 'claude-acp', cwd: work, permission: 'read' });
+        const seen = fs.readFileSync(acpLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+        const promptMsgs = seen.filter((m) => m.method === 'session/prompt');
+        assert.ok(promptMsgs.length >= 1, 'the ACP agent received a prompt');
+        assert.strictEqual(countOf(promptMsgs.at(-1).params.prompt.map((p) => p.text).join(' '), 'SKILLBODY-MARKER'), 0, 'acp prompt carries no brief with the loader off');
+    });
+
+    await check('reference reads are bounded; a duplicate folder is refused before reading', () => {
+        const lim = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-skills-ref-'));
+        try {
+            const root = path.join(lim, 'repo');
+            writeSkill(root, 'ref-skill', { body: 'REFBODY-MARKER' });
+            const skillDir = path.join(root, '.openvibe', 'skills', 'ref-skill');
+            // declare references in frontmatter (rewrite SKILL.md with the files list)
+            fs.writeFileSync(path.join(skillDir, 'SKILL.md'),
+                '---\nname: ref-skill\ndescription: Has references\ninvocation: model\nreferences: references/ok.md, references/big.md, references/escape.md\n---\n\n# ref-skill\nREFBODY-MARKER\n');
+            fs.mkdirSync(path.join(skillDir, 'references'), { recursive: true });
+            fs.writeFileSync(path.join(skillDir, 'references', 'ok.md'), 'OK-REFERENCE-MARKER');
+            fs.writeFileSync(path.join(skillDir, 'references', 'big.md'), 'x'.repeat(skillsLib.MAX_REFERENCE_BYTES + 1));
+            const outsideFile = path.join(lim, 'outside-ref.md');
+            fs.writeFileSync(outsideFile, 'ESCAPED-REFERENCE-MARKER');
+            fs.symlinkSync(outsideFile, path.join(skillDir, 'references', 'escape.md'));
+            const idx = skillsLib.index(root);
+            const skill = idx.skills.find((s) => s.name === 'ref-skill');
+            assert.ok(skill, 'ref-skill indexed: ' + JSON.stringify(idx.errors));
+            assert.strictEqual(skillsLib.readReference(skill, 'references/ok.md'), 'OK-REFERENCE-MARKER', 'a normal reference reads');
+            assert.strictEqual(skillsLib.readReference(skill, 'references/big.md'), null, 'an oversized reference is never read');
+            assert.strictEqual(skillsLib.readReference(skill, 'references/escape.md'), null, 'a reference symlinked out of the skill folder is never read');
+            // duplicate folder name in a second root: refused before reading, first valid copy wins
+            const dupAgents = path.join(root, '.agents', 'skills', 'ref-skill');
+            fs.mkdirSync(dupAgents, { recursive: true });
+            fs.writeFileSync(path.join(dupAgents, 'SKILL.md'), '---\nname: ref-skill\ndescription: The duplicate\n---\n\nDUP-MARKER\n');
+            const idx2 = skillsLib.index(root);
+            assert.strictEqual(idx2.skills.filter((s) => s.name === 'ref-skill').length, 1, 'one ref-skill in the index');
+            assert.match(idx2.errors.map((e) => (e.errors || []).join(' ')).join(' | '), /duplicate skill folder/, 'the duplicate is reported as skipped unread');
+            assert.ok(!JSON.stringify(idx2.skills).includes('DUP-MARKER'), 'the duplicate body never entered the index');
+        } finally { fs.rmSync(lim, { recursive: true, force: true }); }
     });
 
     fs.rmSync(dir, { recursive: true, force: true });
