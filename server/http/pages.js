@@ -460,7 +460,7 @@ ${raw(kit.fold({ title: 'Clone it yourself', meta: 'git clone', body: `${kit.sni
             }, e.status === 401 ? 401 : 502);
         }
         const { createRunTasks } = require('../domain/run-tasks');
-        const taskStore = createRunTasks({ store, run, config, log });
+        const taskStore = createRunTasks({ store, run, config, log, userSettings: ctx.userSettings, harnesses });
         const row = await taskStore.start({ subject: req.viewer.subject, project, args });
         return res.redirect(303, `/run/tasks/${row.id}`);
     });
