@@ -41,11 +41,12 @@ const STREAM = (o = {}) => ({
                     const onlyLive = url.searchParams.get('live') === '1';
                     return json(200, { streams: live.streams.filter((s) => !onlyLive || s.state === 'live') });
                 }
-                const m = /^\/api\/streams\/agent\/(ags_[0-9A-Z]+)\/(view-ticket|curtain|end)$/.exec(url.pathname);
+                const m = /^\/api\/streams\/agent\/(ags_[0-9A-Z]+)\/(view-ticket|curtain|end|control)$/.exec(url.pathname);
                 if (m) {
                     if (m[2] === 'view-ticket') return json(200, { ticket: live.ticket, expires_at: new Date(Date.now() + 600_000).toISOString() });
                     if (m[2] === 'curtain') { live.streams = live.streams.map((s) => ({ ...s, curtain: { up: true } })); return json(200, { stream: STREAM({ curtain: { up: true } }) }); }
                     if (m[2] === 'end') { live.streams = live.streams.map((s) => ({ ...s, state: 'ended', last_frame_url: 'https://openvibe.live/api/streams/agent/' + LIVE_ID + '/frame' })); return json(200, { stream: STREAM({ state: 'ended' }) }); }
+                    if (m[2] === 'control') { const b = body ? JSON.parse(body) : {}; return json(200, { control: { control: b.control || null }, stream: STREAM() }); }
                 }
                 if (url.pathname === `/api/streams/agent/${LIVE_ID}/frame`) {
                     res.writeHead(200, { 'content-type': 'image/jpeg' });
@@ -147,6 +148,19 @@ const STREAM = (o = {}) => ({
 
             const anon = await t.get('/api/v1/me/agent-view/end', { method: 'POST', json: {} });
             assert.strictEqual(anon.status, 401);
+        });
+
+        await check('Wipe is relayed to Live\'s control route as the person\'s own token, and signed out it is refused', async () => {
+            live.streams = [STREAM({ mode: 'chatplays' })];
+            const wipe = await t.get('/api/v1/me/agent-view/wipe', { bearer: t.network.userToken(ada), method: 'POST', json: {} });
+            assert.strictEqual(wipe.status, 200, wipe.text);
+            const sent = calls.filter((c) => c.path === `/api/streams/agent/${LIVE_ID}/control`).pop();
+            assert.ok(sent, 'Wipe reached Live\'s control route');
+            assert.deepStrictEqual(sent.body, { control: 'wipe' });
+            assert.strictEqual(wipe.json().agent.mode, 'chatplays', 'the answer is the view read again');
+            const anon = await t.get('/api/v1/me/agent-view/wipe', { method: 'POST', json: {} });
+            assert.strictEqual(anon.status, 401);
+            live.streams = [STREAM()];
         });
 
         await check('a Live that does not answer is a 502 problem the Dock can ignore', async () => {

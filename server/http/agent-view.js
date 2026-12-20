@@ -10,6 +10,7 @@
  *   POST /api/v1/me/agent-view/curtain  → { agent }   { up } → Live's curtain, raised as the owner's own button
  *   POST /api/v1/me/agent-view/mute     → { agent }   { muted } → Live's voice mute (S5)
  *   POST /api/v1/me/agent-view/end      → { agent }   Live's end
+ *   POST /api/v1/me/agent-view/wipe     → { agent }   Live's control {control:'wipe'} (S6, item 31 parity)
  *
  * The person's own token does all of it, passed through to OpenVibe.Live: Codes mints the view ticket server-side
  * (Agent Streams S1: an iframe on another site has no Live cookie), and Live decides — the stream is theirs, so the
@@ -272,6 +273,9 @@ function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch
     r.post('/me/agent-view/curtain', dockWrite, actorLimits.budget('codes.agent_view.control'), json, control('curtain', act('/curtain', { up: true, reason: 'manual' })));
     r.post('/me/agent-view/mute', dockWrite, actorLimits.budget('codes.agent_view.control'), json, controlWithBody('mute', actControl('mute', (req) => ({ control: 'mute', muted: !!(req.body && req.body.muted) }))));
     r.post('/me/agent-view/end', dockWrite, actorLimits.budget('codes.agent_view.control'), json, control('end', act('/end', {})));
+    // Wipe (S6): stops the chat-plays run and resets its sandbox. Live's control route owns the rules
+    // (owner/moderator, logged); the Dock only shows it for a chatplays stream.
+    r.post('/me/agent-view/wipe', dockWrite, actorLimits.budget('codes.agent_view.control'), json, control('wipe', act('/control', { control: 'wipe' })));
 
     return r;
 }
