@@ -590,7 +590,6 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
         const out = await tasks.stopTask(task);
         if (out.error) return out;
         await db.exec("UPDATE codes_conductor_messages SET state = 'stopped', finished_at = COALESCE(finished_at, $2::timestamptz) WHERE task_id = $1 AND state IN ('queued', 'running')", [task.id, store.iso()]);
-        if (approvals) await approvals.stop(task.id);
         return out;
     }
 

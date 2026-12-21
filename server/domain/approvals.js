@@ -95,18 +95,32 @@ function createApprovals({ store, config = {}, log = console, notify = null, use
         // One waiting approval per (task, tool, summary): Claude Code asks again for the same call only when the first
         // answer was lost, and a person should not be asked the same thing twice.
         const line = (summary == null ? summarize(name, input) : String(summary).replace(/\s+/g, ' ').trim()).slice(0, SUMMARY_MAX);
-        const seen = await db.maybe(
-            'SELECT * FROM codes_approvals WHERE task_id = $1 AND tool = $2 AND summary = $3 AND decision IS NULL ORDER BY created_at DESC LIMIT 1',
-            [task.id, name, line],
-        );
-        if (seen) return seen;
-        const row = await db.one(
-            `INSERT INTO codes_approvals (id, task_id, tool, input, summary, created_at)
-             VALUES ($1, $2, $3, $4::jsonb, $5, $6::timestamptz) RETURNING *`,
-            [store.newId('apr'), task.id, name, keptInput(input) ? JSON.stringify(keptInput(input)) : null, line, store.iso()],
-        );
-        await tell(task, row);
-        log.info(`[Codes] approval ${row.id}: ${name} waits for ${task.subject}`);
+        const made = await store.tx(async () => {
+            // Stop takes the same task lock before settling approvals. A request that arrived earlier
+            // but reaches this lock after Stop must not insert a new waiting row.
+            const current = await db.maybe('SELECT state, outcome FROM run_tasks WHERE id = $1 FOR UPDATE', [task.id]);
+            if (!current) throw Object.assign(new Error('no such task'), { status: 404, code: 'approval.task_not_found' });
+            if (current.state === 'cancelled' || current.outcome === 'stopped') {
+                throw Object.assign(new Error('the task was stopped'), { status: 409, code: 'approval.task_stopped' });
+            }
+            const seen = await db.maybe(
+                'SELECT * FROM codes_approvals WHERE task_id = $1 AND tool = $2 AND summary = $3 AND decision IS NULL ORDER BY created_at DESC LIMIT 1',
+                [task.id, name, line],
+            );
+            if (seen) return { row: seen, created: false };
+            const inputKept = keptInput(input);
+            const row = await db.one(
+                `INSERT INTO codes_approvals (id, task_id, tool, input, summary, created_at)
+                 VALUES ($1, $2, $3, $4::jsonb, $5, $6::timestamptz) RETURNING *`,
+                [store.newId('apr'), task.id, name, inputKept ? JSON.stringify(inputKept) : null, line, store.iso()],
+            );
+            return { row, created: true };
+        });
+        const { row } = made;
+        if (made.created) {
+            await tell(task, row);
+            log.info(`[Codes] approval ${row.id}: ${name} waits for ${task.subject}`);
+        }
         return row;
     }
 

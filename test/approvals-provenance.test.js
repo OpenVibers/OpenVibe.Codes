@@ -9,27 +9,40 @@
  */
 const assert = require('assert');
 const { parseArgs } = require('../harness/job');
+const { signDeliveryHeaders } = require('openvibe-sdk/events');
 const { boot, check, done } = require('./helpers/boot');
 
 const NODE = 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N2';
 const REPO = 'https://github.com/OpenVibers/OpenVibe.Codes';
 const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
+const EVENT_FIXTURE = `fixture_${'approval'.repeat(6)}`;
 
 (async () => {
     const cancelledJobs = new Set();
+    const cancelResults = new Map();
+    const readResults = new Map();
+    let jobSequence = 0;
     const run = {
         enabled: true,
-        async submit() { return { id: 'job_01J8Z3Q4R5S6T7V8W9X0Y1Z2M99', state: 'queued' }; },
-        async read(jobId) { return cancelledJobs.has(jobId) ? { id: jobId, state: 'cancelled' } : { id: jobId, state: 'running' }; },
-        async cancel(jobId) { if (jobId) cancelledJobs.add(jobId); return { state: 'cancelled' }; },
+        async submit() { return { id: 'job_01J8Z3Q4R5S6T7V8W9X0Y1' + String(++jobSequence).padStart(4, '0'), state: 'queued' }; },
+        async read(jobId) {
+            if (readResults.has(jobId)) return readResults.get(jobId)();
+            return { id: jobId, state: cancelledJobs.has(jobId) ? 'cancelled' : 'running' };
+        },
+        async cancel(jobId) {
+            if (cancelResults.has(jobId)) return cancelResults.get(jobId)();
+            if (jobId) cancelledJobs.add(jobId);
+            return { id: jobId, state: 'cancelled' };
+        },
     };
-    const t = await boot({ run, notify: { enabled: true, async push() { return { sent: true }; } } });
+    const t = await boot({ run, env: { CODES_EVENTS_SECRET: EVENT_FIXTURE }, notify: { enabled: true, async push() { return { sent: true }; } } });
     const db = t.ctx.store.db;
     const approvals = t.ctx.approvals;
     const ada = t.network.addUser('ada');
     const bob = t.network.addUser('bob');
     t.network.addNode(ada.subject, { principal: NODE, node_id: 'node_ada', name: 'ada-laptop', status: 'active', last_seen_at: new Date().toISOString() });
     t.bot.addMachine({ id: 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2N2', node_id: NODE, name: 'ada-laptop', online: true });
+    const taskRow = (id) => db.one('SELECT * FROM run_tasks WHERE id = $1', [id]);
     const stored = (id) => db.maybe('SELECT * FROM codes_approvals WHERE id = $1', [id]);
     const formPost = (path, who, form) => t.get(path, { as: who, method: 'POST', headers: { 'sec-fetch-site': 'same-origin' }, form });
     const makeConductor = async () => {
@@ -38,7 +51,7 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
         return created.json().task.id;
     };
     const waiting = async (taskId) => {
-        const row = await approvals.create({ task: { id: taskId, subject: ada.subject }, tool: 'Bash', input: { command: 'rm -rf build' } });
+        const row = await approvals.create({ task: { id: taskId, subject: ada.subject }, tool: 'Bash', input: { command: 'show the fixture plan' } });
         assert.ok(!('decided_by' in approvals.present(row)), 'a waiting approval has no provenance yet');
         return row;
     };
@@ -185,6 +198,283 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
         assert.strictEqual(s.decision, 'deny');
         assert.strictEqual(s.decided_by, 'conductor');
         assert.strictEqual(s.decided_via, 'stop');
+    });
+
+    const actorToken = t.network.mintService('svc:actor', 'openvibe.codes', ['codes.task.start', 'codes.task.read', 'codes.task.cancel']);
+    const requestAsActor = (path, options = {}) => t.get('/api/v1' + path, {
+        method: 'POST', bearer: actorToken, headers: { 'X-OV-Subject': ada.subject }, ...options,
+    });
+    let actorKey = 0;
+    const actorTask = async () => {
+        const res = await requestAsActor('/tasks', { json: {
+            repo: REPO, prompt: 'inspect the fixture', agent: 'deepseek', permission: 'edit',
+            idempotency_key: 'approval_actor:' + (++actorKey),
+        } });
+        assert.strictEqual(res.status, 201, res.text);
+        return await taskRow(res.json().task.id);
+    };
+    const assertUnsettled = async (a) => {
+        const row = await stored(a.id);
+        assert.strictEqual(row.decision, null);
+        assert.strictEqual(row.decided_by, null);
+        assert.strictEqual(row.decided_via, null);
+    };
+    const assertStop = async (a) => {
+        const row = await stored(a.id);
+        assert.strictEqual(row.decision, 'deny');
+        assert.strictEqual(row.decided_by, 'conductor');
+        assert.strictEqual(row.decided_via, 'stop');
+    };
+    const latch = () => {
+        let open;
+        const promise = new Promise((resolve) => { open = resolve; });
+        return { promise, open };
+    };
+
+    for (const state of ['succeeded', 'failed', 'expired']) {
+        await check('Actor does not attribute an already ' + state + ' job to Stop', async () => {
+            const task = await actorTask();
+            const approval = await waiting(task.id);
+            await db.exec('UPDATE run_tasks SET state = $2 WHERE id = $1', [task.id, state]);
+            const res = await requestAsActor('/tasks/' + task.id + '/cancel');
+            assert.strictEqual(res.status, 200, res.text);
+            assert.strictEqual(res.json().state, state);
+            await assertUnsettled(approval);
+        });
+        await check('Actor cancellation that loses to ' + state + ' records no Stop', async () => {
+            const task = await actorTask();
+            const approval = await waiting(task.id);
+            const result = { id: task.job_id, state, ...(state === 'succeeded' ? { result: { ok: true, summary: 'work completed' } } : {}) };
+            cancelResults.set(task.job_id, () => result);
+            readResults.set(task.job_id, () => result);
+            const res = await requestAsActor('/tasks/' + task.id + '/cancel');
+            assert.strictEqual(res.status, 200, res.text);
+            assert.strictEqual(res.json().state, state);
+            await assertUnsettled(approval);
+        });
+    }
+
+    for (const disposition of ['still running', 'already cancelled without a confirmed reply', 'different job']) {
+        await check('Actor preserves approval when cancellation is unconfirmed: ' + disposition, async () => {
+            const task = await actorTask();
+            const approval = await waiting(task.id);
+            cancelResults.set(task.job_id, () => {
+                if (disposition === 'different job') return { id: 'job_01J8Z3Q4R5S6T7V8W9X0Y19990', state: 'cancelled' };
+                throw new Error('Run could not confirm this cancellation');
+            });
+            if (disposition !== 'still running') readResults.set(task.job_id, () => ({ id: task.job_id, state: 'cancelled' }));
+            const res = await requestAsActor('/tasks/' + task.id + '/cancel');
+            assert.strictEqual(res.status, 200, res.text);
+            await assertUnsettled(approval);
+        });
+    }
+
+    await check('Actor uses its confirmed reply when a concurrent status read still says running', async () => {
+        const task = await actorTask();
+        const approval = await waiting(task.id);
+        readResults.set(task.job_id, () => ({ id: task.job_id, state: 'running' }));
+        const res = await requestAsActor('/tasks/' + task.id + '/cancel');
+        assert.strictEqual(res.json().state, 'cancelled', res.text);
+        await assertStop(approval);
+        const repeat = await requestAsActor('/tasks/' + task.id + '/cancel');
+        assert.strictEqual(repeat.json().state, 'cancelled');
+        await assertStop(approval);
+    });
+
+    let eventSequence = 0;
+    const jobEnded = (task, state) => {
+        const event = {
+            event_id: 'evt_01J8Z3Q4R5S6T7V8W9X0Y1' + String(++eventSequence).padStart(4, '0'),
+            event_type: 'run.job.' + state, version: 1, source: 'run',
+            subject: { type: 'job', id: task.job_id }, visibility: 'internal',
+            payload: { job_id: task.job_id, project_id: task.project_id, requester: { type: 'user', id: ada.subject }, state },
+        };
+        const body = JSON.stringify({ event, seq: eventSequence });
+        return () => t.get('/internal/events', {
+            method: 'POST', body, headers: { 'content-type': 'application/json', ...signDeliveryHeaders(body, EVENT_FIXTURE) },
+        });
+    };
+    for (const state of ['cancelled', 'succeeded', 'failed', 'expired']) {
+        await check('Only a CANCELLED event confirms an accepted request made while running: ' + state, async () => {
+            const task = await actorTask();
+            const approval = await waiting(task.id);
+            cancelResults.set(task.job_id, () => ({ id: task.job_id, state: 'running' }));
+            const asked = await requestAsActor('/tasks/' + task.id + '/cancel');
+            assert.strictEqual(asked.json().state, 'running', asked.text);
+            await assertUnsettled(approval);
+            readResults.set(task.job_id, () => ({ id: task.job_id, state }));
+            const deliver = jobEnded(task, state);
+            const landed = await deliver();
+            assert.strictEqual(landed.status, 200, landed.text);
+            assert.strictEqual((await taskRow(task.id)).state, state);
+            if (state === 'cancelled') await assertStop(approval);
+            else await assertUnsettled(approval);
+            const replay = await deliver();
+            assert.strictEqual(replay.json().duplicate, true, replay.text);
+            if (state === 'cancelled') await assertStop(approval);
+            else await assertUnsettled(approval);
+        });
+    }
+
+    await check('An event reaching Codes before the POST receipt does not lose a confirmed stop', async () => {
+        const task = await actorTask();
+        const approval = await waiting(task.id);
+        const entered = latch(), release = latch();
+        cancelResults.set(task.job_id, async () => {
+            entered.open();
+            await release.promise;
+            return { id: task.job_id, state: 'running' };
+        });
+        try {
+            const pending = requestAsActor('/tasks/' + task.id + '/cancel');
+            await entered.promise;
+            readResults.set(task.job_id, () => ({ id: task.job_id, state: 'cancelled' }));
+            const landed = await jobEnded(task, 'cancelled')();
+            assert.strictEqual(landed.status, 200, landed.text);
+            await assertUnsettled(approval);
+            release.open();
+            assert.strictEqual((await pending).json().state, 'cancelled');
+            await assertStop(approval);
+        } finally { release.open(); }
+    });
+
+    await check('An old cancellation cannot settle an approval after the task starts another job', async () => {
+        const task = await actorTask();
+        const approval = await waiting(task.id);
+        const entered = latch(), release = latch();
+        cancelResults.set(task.job_id, async () => {
+            entered.open();
+            await release.promise;
+            return { id: task.job_id, state: 'cancelled' };
+        });
+        try {
+            const pending = requestAsActor('/tasks/' + task.id + '/cancel');
+            await entered.promise;
+            const replacement = 'job_01J8Z3Q4R5S6T7V8W9X0Y19989';
+            await db.exec("UPDATE run_tasks SET job_id = $2, state = 'running' WHERE id = $1", [task.id, replacement]);
+            readResults.set(task.job_id, () => ({ id: task.job_id, state: 'cancelled' }));
+            const oldDelivery = await jobEnded(task, 'cancelled')();
+            assert.strictEqual(oldDelivery.status, 200, oldDelivery.text);
+            release.open();
+            const res = await pending;
+            assert.strictEqual(res.json().state, 'running', res.text);
+            assert.strictEqual((await taskRow(task.id)).job_id, replacement);
+            await assertUnsettled(approval);
+        } finally { release.open(); }
+    });
+
+    await check('Stop refuses successful standalone work still finalizing without an outcome', async () => {
+        const id = await plainTask();
+        const approval = await waiting(id);
+        const result = { ok: true, summary: 'kept work' };
+        await db.exec("UPDATE run_tasks SET state = 'succeeded', result = $2::jsonb WHERE id = $1", [id, JSON.stringify(result)]);
+        const res = await t.get('/api/v1/tasks/' + id + '/stop', { as: ada, json: {} });
+        assert.strictEqual(res.status, 409, res.text);
+        const saved = await taskRow(id);
+        assert.strictEqual(saved.state, 'succeeded');
+        assert.deepStrictEqual(saved.result, result);
+        assert.strictEqual(saved.outcome, null);
+        await assertUnsettled(approval);
+    });
+
+    await check('Standalone Stop preserves work when Run reports completion before Codes sees it', async () => {
+        const id = await plainTask();
+        const approval = await waiting(id);
+        const task = await taskRow(id);
+        cancelResults.set(task.job_id, () => ({ id: task.job_id, state: 'succeeded', result: { ok: true, summary: 'already done' } }));
+        const res = await t.get('/api/v1/tasks/' + id + '/stop', { as: ada, json: {} });
+        assert.strictEqual(res.status, 409, res.text);
+        assert.strictEqual((await taskRow(id)).state, 'succeeded');
+        assert.strictEqual((await taskRow(id)).result.summary, 'already done');
+        await assertUnsettled(approval);
+    });
+
+    await check('Conductor Stop still closes an idle task after its turn succeeded', async () => {
+        const id = await makeConductor();
+        const approval = await waiting(id);
+        await db.exec("UPDATE run_tasks SET state = 'succeeded' WHERE id = $1", [id]);
+        const res = await t.get('/api/v1/conductor/' + id + '/stop', { as: ada, json: {} });
+        assert.strictEqual(res.status, 200, res.text);
+        assert.strictEqual((await taskRow(id)).outcome, 'stopped');
+        await assertStop(approval);
+    });
+
+    await check('Stop wins before an in-flight mounted approval creates a row', async () => {
+        const id = await makeConductor();
+        const entered = latch(), release = latch();
+        const create = approvals.create;
+        approvals.create = async (args) => { entered.open(); await release.promise; return await create(args); };
+        try {
+            const pending = t.get('/api/v1/tasks/' + id + '/approvals', { as: ada, json: { tool: 'Read', summary: 'look at the fixture' } });
+            await entered.promise;
+            const stop = await t.get('/api/v1/conductor/' + id + '/stop', { as: ada, json: {} });
+            assert.strictEqual(stop.status, 200, stop.text);
+            release.open();
+            const ans = await pending;
+            assert.strictEqual(ans.status, 409, ans.text);
+            assert.strictEqual((await approvals.pending(id)).length, 0);
+        } finally { release.open(); approvals.create = create; }
+    });
+
+    await check('Create wins the task lock, then Stop denies only that new pending approval', async () => {
+        const id = await plainTask();
+        const previous = await waiting(id);
+        const allow = await t.get('/api/v1/approvals/' + previous.id, { as: ada, json: { decision: 'allow' } });
+        assert.strictEqual(allow.json().decided_by, ada.subject);
+        const entered = latch(), release = latch(), reachedRun = latch();
+        const task = await taskRow(id);
+        cancelResults.set(task.job_id, () => {
+            reachedRun.open();
+            return { id: task.job_id, state: 'cancelled' };
+        });
+        const one = db.one;
+        db.one = async function (sql, args) {
+            if (sql.includes('INSERT INTO codes_approvals') && args[1] === id) { entered.open(); await release.promise; }
+            return await one.call(this, sql, args);
+        };
+        try {
+            const pending = t.get('/api/v1/tasks/' + id + '/approvals', { as: ada, json: { tool: 'Read', summary: 'read a new fixture' } });
+            await entered.promise;
+            const stopped = t.ctx.tasks.stopTask(task);
+            await reachedRun.promise;
+            release.open();
+            const [made, stop] = await Promise.all([pending, stopped]);
+            assert.strictEqual(made.status, 201, made.text);
+            assert.ok(!stop.error, stop.error);
+            await assertStop(made.json());
+            const kept = await stored(previous.id);
+            assert.strictEqual(kept.decision, 'allow');
+            assert.strictEqual(kept.decided_by, ada.subject);
+            assert.strictEqual(kept.decided_via, 'api');
+        } finally { release.open(); db.one = one; }
+    });
+
+    await check('A failed approval write rolls back the local Stop and leaves a clean retry', async () => {
+        const id = await plainTask();
+        const task = await taskRow(id);
+        const approval = await waiting(id);
+        const stop = approvals.stop;
+        approvals.stop = async () => { throw new Error('fixture approval write unavailable'); };
+        try {
+            await assert.rejects(t.ctx.tasks.stopTask(task), /fixture approval write unavailable/);
+            assert.strictEqual((await taskRow(id)).state, task.state);
+            await assertUnsettled(approval);
+        } finally { approvals.stop = stop; }
+        assert.ok(!(await t.ctx.tasks.stopTask(task)).error);
+        await assertStop(approval);
+    });
+
+    await check('Repeating a pre-provenance API decision keeps both fields unknown in the audit and response', async () => {
+        const id = await makeConductor();
+        const a = await waiting(id);
+        await db.exec("UPDATE codes_approvals SET decision = 'allow', decided_at = now() WHERE id = $1", [a.id]);
+        const res = await t.get('/api/v1/approvals/' + a.id, { as: ada, json: { decision: 'deny' } });
+        assert.strictEqual(res.status, 200, res.text);
+        assert.strictEqual(res.json().decision, 'allow');
+        assert.ok(!('decided_by' in res.json()));
+        assert.ok(!('decided_via' in res.json()));
+        const entry = t.logs().split('\n').filter((line) => line.includes('approval ' + a.id)).at(-1);
+        assert.ok(entry.includes('by unknown via unknown'), entry);
     });
 
     await t.close();

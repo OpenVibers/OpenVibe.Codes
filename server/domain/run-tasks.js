@@ -200,10 +200,6 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
     // settles a task's waiting approvals through it, so every stop entry point answers them the same way.
     let approvals = null;
     const attachApprovals = (a) => { approvals = a || null; };
-    const settleApprovalsOnStop = async (taskId) => {
-        if (!approvals || typeof approvals.stop !== 'function') return;
-        try { await approvals.stop(taskId); } catch (e) { log.warn(`[Codes] settling approvals for stopped ${taskId}: ${e.message}`); }
-    };
     /** An attempt's state when it ended: a limit reached is a budget-stop, never a plain failure. */
     const ENDED = new Set(['done', 'failed', 'stopped', 'budget-stopped', 'interrupted']);
 
@@ -508,6 +504,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const saved = await store.tx(async () => {
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
             if (!current) return row;
+            if (next.expectedJobId && current.job_id !== next.expectedJobId) return current;
             if (RANK[state] < RANK[current.state]) return current;
             if (TERMINAL.has(current.state) && current.state !== state) return current;
             const changed = current.state !== state;
@@ -523,10 +520,14 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                     finished_at = COALESCE($6::timestamptz, finished_at),
                     updated_at = $7,
                     model_plan = COALESCE($8::jsonb, model_plan),
-                    role_runs = COALESCE($9::jsonb, role_runs)
+                    role_runs = COALESCE($9::jsonb, role_runs),
+                    actor_cancel_job_id = CASE WHEN $10::boolean THEN NULL ELSE actor_cancel_job_id END
                  WHERE id = $1 RETURNING *`,
-                [current.id, state, result == null ? null : JSON.stringify(result), error, startedAt, finishedAt, store.now(), result?.model_plan ? JSON.stringify(result.model_plan) : null, result?.role_runs ? JSON.stringify(result.role_runs) : null],
+                [current.id, state, result == null ? null : JSON.stringify(result), error, startedAt, finishedAt, store.now(), result?.model_plan ? JSON.stringify(result.model_plan) : null, result?.role_runs ? JSON.stringify(result.role_runs) : null, TERMINAL.has(state)],
             );
+            if (state === 'cancelled' && current.actor_cancel_job_id && current.actor_cancel_job_id === current.job_id && approvals) {
+                await approvals.stop(current.id, db);
+            }
             if (changed) await taskOutbox.emitTask(updated, current.state);
             // Every Run job is one attempt: the attempt of this job follows the job.
             const attempt = await attemptStore.byJob(current.job_id);
@@ -779,6 +780,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             error: TERMINAL.has(job.state) ? errorOf(job) : undefined,
             startedAt: job.timings && job.timings.started_at,
             finishedAt: job.timings && job.timings.finished_at,
+            expectedJobId: row.job_id,
             job,
         });
         // The attempt ended: the engine decides, and the row carries the outcome (or the next attempt).
@@ -816,6 +818,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             error: TERMINAL.has(state) ? why : undefined,
             startedAt: timings && timings.started_at,
             finishedAt: timings && timings.finished_at,
+            expectedJobId: row.job_id,
         });
     }
 
@@ -1325,44 +1328,66 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         }));
     }
 
-    /**
-     * Stop the running attempt: the outcome is stopped and nothing carries it on. The task's row is locked, so a stop
-     * and a follow-up never race.
-     */
+    async function requestRunCancel(row) {
+        try {
+            const job = await run.cancel(row.job_id, who(row));
+            return job && job.id === row.job_id && STATES.has(job.state) ? job : null;
+        } catch (e) {
+            log.warn(`[Codes] cancel ${row.id}: ${e.message}`);
+            return null;
+        }
+    }
+
+    /** Actor cancels a particular job. A running reply accepts the request but does not prove it took effect. */
+    async function cancelTask(row) {
+        if (!row.job_id || TERMINAL.has(row.state)) return row;
+        const job = await requestRunCancel(row);
+        if (job && ['placed', 'running', 'cancelled'].includes(job.state)) {
+            const current = await store.tx(async () => {
+                const locked = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
+                if (!locked || locked.job_id !== job.id) return locked;
+                if (!TERMINAL.has(locked.state)) {
+                    // Run confirms a placed/running cancel later through a job event (or a subsequent read).
+                    // Bind that future confirmation to this exact job, not a follow-up running under the same task.
+                    await db.exec('UPDATE run_tasks SET actor_cancel_job_id = $2 WHERE id = $1', [locked.id, job.id]);
+                } else if (locked.state === 'cancelled' && approvals) {
+                    // The confirmation event may have beaten the POST reply to this lock.
+                    await approvals.stop(locked.id, db);
+                }
+                return locked;
+            });
+            if (!current || current.job_id !== job.id || TERMINAL.has(current.state)) return current || row;
+            row = current;
+        }
+        return job && TERMINAL.has(job.state) ? await applyJob(row, job) : await refresh(row, { force: true });
+    }
+
+    /** Stop the task and its pending approvals in one transaction, without replacing an already-ended standalone job. */
     async function stopTask(row) {
         if (!row || !row.id) return { error: 'no such task' };
-        const attempts = await attemptStore.list(row.id);
-        const running = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
-        if (row.job_id && !TERMINAL.has(row.state)) {
-            try { await run.cancel(row.job_id, who(row)); } catch (e) { log.warn(`[Codes] stop ${row.id}: ${e.message}`); }
+        const job = row.job_id && !TERMINAL.has(row.state) ? await requestRunCancel(row) : null;
+        if (row.kind !== 'conductor' && job && TERMINAL.has(job.state) && job.state !== 'cancelled') {
+            return { error: 'the task has already ended', row: await applyJob(row, job) };
         }
-        const stopped = await store.tx(async () => {
+        return await store.tx(async () => {
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
             if (!current) return { error: 'no such task' };
-            if (TERMINAL.has(current.state) && current.outcome) return { error: 'the task has already ended', row: current };
+            if (current.job_id !== row.job_id) return { error: 'the task has started another attempt; try again', row: current };
+            const confirmedCancel = job && job.state === 'cancelled' && current.state === 'cancelled';
+            if (current.outcome === 'stopped' || (current.kind !== 'conductor' && TERMINAL.has(current.state) && !confirmedCancel)) {
+                return { error: 'the task has already ended', row: current };
+            }
             const updated = await db.one(
-                `UPDATE run_tasks SET state = 'cancelled', outcome = 'stopped', outcome_note = $2,
+                `UPDATE run_tasks SET state = 'cancelled', outcome = 'stopped', outcome_note = $2, actor_cancel_job_id = NULL,
                     end_state = CASE WHEN goal IS NOT NULL THEN 'dropped' ELSE end_state END,
                     finished_at = COALESCE(finished_at, $3::timestamptz), updated_at = $4 WHERE id = $1 RETURNING *`,
                 [row.id, 'the task was stopped on purpose', store.iso(), store.now()]);
             await taskOutbox.emitTask(updated, current.state);
-            // Settle inside this transaction, under the task row's lock: the stop and the settle commit
-            // together, so no approval created or decided in between can slip past it (a post-commit settle
-            // alone raced exactly that: a late create landed after the sweep and waited forever).
-            if (approvals && typeof approvals.stop === 'function') {
-                try { await approvals.stop(row.id, db); } catch (e) { log.warn(`[Codes] settling approvals for stopped ${row.id}: ${e.message}`); }
-            }
-            return { row: updated };
+            if (approvals) await approvals.stop(row.id, db);
+            const running = (await attemptStore.list(row.id)).slice().reverse().find((a) => !ENDED.has(a.state));
+            if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
+            return { row: updated, attempt: running || null };
         });
-        // Every stop entry point (conductor Stop, the chat Stop form, the task Stop API, the run page's cancel)
-        // funnels through here, so a waiting tool approval is settled denied-by-stop wherever it was stopped
-        // from — never left waiting on a turn that will not come back. Only a stop that actually transitioned
-        // the task settles: an already-finished task stamped 'stop' would be false provenance. The post-commit
-        // sweep catches an approval an in-flight tool created while the transaction was open.
-        if (stopped.error) return stopped;
-        await settleApprovalsOnStop(row.id);
-        if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
-        return { row: stopped.row, attempt: running || null };
     }
 
     async function latestProject(subject) {
@@ -1394,8 +1419,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     return {
-        start, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
-        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, attachApprovals, settleStoppedApprovals: settleApprovalsOnStop, fundTurn,
+        start, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, cancelTask, stopTask, proof: taskProof,
+        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, attachApprovals, fundTurn,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,
         setForge(f) { forge = f || null; },

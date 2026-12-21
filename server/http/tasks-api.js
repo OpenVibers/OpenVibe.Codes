@@ -31,7 +31,7 @@ const express = require('express');
 const { serviceAuth, capabilities, http, validate } = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
 const { parseArgs } = require('../../harness/job');
-const { createRunTasks, TERMINAL } = require('../domain/run-tasks');
+const { createRunTasks } = require('../domain/run-tasks');
 const { createTaskEvents } = require('./task-events');
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
 const { expandMatrix } = require('../domain/bench');
@@ -978,19 +978,9 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
     });
 
     r.post('/tasks/:id/cancel', guard('codes.task.cancel'), actorLimits.budget('codes.task.start'), async (req, res) => {
-        let row = await mine(req);
+        const row = await mine(req);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
-        if (row.job_id && !TERMINAL.has(row.state)) {
-            try { await run.cancel(row.job_id, taskStore.who(row)); } catch (e) { log.warn(`[Codes] cancel ${row.id}: ${e.message}`); }
-            row = await taskStore.refresh(row, { force: true });
-        }
-        // Actor's cancel is a stop in effect once the job has landed terminal: settle its waiting tool
-        // approvals denied-by-stop here too, or they wait on a turn that is never coming back. While the
-        // task still runs (the cancel did not land), they stay pending — the turn may still answer them.
-        if (TERMINAL.has(row.state) && typeof taskStore.settleStoppedApprovals === 'function') {
-            await taskStore.settleStoppedApprovals(row.id);
-        }
-        return res.json(taskStore.present(row));
+        return res.json(taskStore.present(await taskStore.cancelTask(row)));
     });
 
     return r;
