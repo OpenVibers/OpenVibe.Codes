@@ -278,14 +278,16 @@ function createPublisher({ config, store, fetchImpl = globalThis.fetch, log = co
      * three words (critical | important | low), never a word of Codes' own.
      */
     function envelope(row) {
+        // An activity count is the service's own work, not a person: nobody is named in it - not in the payload,
+        // and not in the subject either, which would otherwise carry the account the task belongs to out of Codes.
+        const service = { type: 'service', id: 'codes' };
         return {
             event_id: row.event_id,
             event_type: row.topic,
             version: 1,
             source: 'codes',
-            // An activity count is the service's own work, not a person: nobody is named in it.
-            actor: row.topic === ACTIVITY_TOPIC ? { type: 'service', id: 'codes' } : { type: 'user', id: row.subject },
-            subject: { type: 'user', id: row.subject },
+            actor: row.topic === ACTIVITY_TOPIC ? service : { type: 'user', id: row.subject },
+            subject: row.topic === ACTIVITY_TOPIC ? service : { type: 'user', id: row.subject },
             timestamp: store.iso(),
             priority: 'important',
             visibility: 'internal',

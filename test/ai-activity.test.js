@@ -5,6 +5,7 @@
  * the minutes it took and the minute it ended. A task that never ran writes nothing.
  */
 const assert = require('assert');
+const http = require('http');
 const { validate } = require('openvibe-contracts');
 const { parseArgs } = require('../harness/job');
 const { boot, check, done } = require('./helpers/boot');
@@ -23,7 +24,20 @@ const { boot, check, done } = require('./helpers/boot');
         async cancel() { return { state: 'cancelled' }; },
         async streamUrl() { throw new Error('not used'); },
     };
-    const t = await boot({ run });
+    // The envelope that leaves Codes is what the bus sees: the activity is the service's own work, and no
+    // account may travel with it.
+    const received = [];
+    const events = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+            received.push(JSON.parse(body));
+            res.writeHead(201, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ event_id: JSON.parse(body).event_id }));
+        });
+    });
+    await new Promise((ok) => events.listen(0, '127.0.0.1', ok));
+    const t = await boot({ run, env: { EVENTS_URL: `http://127.0.0.1:${events.address().port}` } });
     const db = t.ctx.store.db;
     const ada = t.network.addUser('ada');
     const project = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
@@ -68,9 +82,21 @@ const { boot, check, done } = require('./helpers/boot');
             assert.ok(typeof envelope.createOutbox === 'function', 'the outbox module is what publishes it');
             assert.strictEqual(row.subject, ada.subject, 'the row keeps the account it belongs to, in Codes');
             assert.strictEqual(row.payload.actor, null, 'but nobody is named in the payload');
+
+            // And the envelope the bus gets names nobody either: the subject is the service, and no account
+            // travels with the event.
+            await t.ctx.publisher.runOnce();
+            const sent = received.find((e) => e.event_type === 'ai.activity');
+            assert.ok(sent, 'the activity was published');
+            assert.deepStrictEqual(sent.subject, { type: 'service', id: 'codes' }, 'the subject is the service');
+            assert.deepStrictEqual(sent.actor, { type: 'service', id: 'codes' }, 'and so is the actor');
+            assert.ok(!JSON.stringify(sent).includes(ada.subject), 'no account travels with the event');
+            const v = validate('events.event-envelope@1', sent);
+            assert.ok(v.valid, 'the envelope still matches the contract: ' + JSON.stringify(v.errors));
         });
     } finally {
         await t.close();
+        events.close();
     }
     done();
 })();
