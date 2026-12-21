@@ -10,7 +10,7 @@
  *
  *   GET  /memory             the page: the sources, then one tab (notes, disagree, suggested, profile, reads, import)
  *   POST /memory/import/preview  an export zip or pasted memory list, parsed by the store into a preview;
- *                                answers 303 to a GET page held for two hours (post/redirect/get, so the
+ *                                answers 303 to a GET page held until the draft expires (post/redirect/get, so the
  *                                uploading page's script can navigate to the preview; refresh and back work)
  *   GET  /memory/import/preview/:token  that preview, to the person who uploaded it, until it expires
  *   POST /memory/import/:id/commit  the candidates the person ticked, and the draft is gone
@@ -123,6 +123,7 @@ const problemWord = (e) => PROBLEMS[String((e && e.code) || '')] || 'Your memory
 /** The store's own ids: a note is a mem_ ULID. Anything else is not a note and never reaches the store. */
 const NOTE_ID = /^mem_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SOURCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+const IMPORT_ID = /^mimp_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
 
@@ -135,33 +136,46 @@ function createMemoryRoutes(ctx, kit) {
         type: ['multipart/form-data', 'application/zip', 'application/x-zip-compressed', 'application/octet-stream'],
         limit: '25mb',
     });
-    // The preview answer, held until it expires: the POST answers 303 here so the uploading page's script can
-    // navigate to xhr.responseURL (a GET-able URL) instead of landing back on the POST-only preview route.
-    // The XHR itself follows that redirect first, so showing must not spend the preview — navigation,
-    // refresh and back all read it until the TTL; each entry expires on its own timer, upload or not.
-    // The draft itself stays sealed in the store; this only carries its showing, to its uploader only.
+    // The XHR follows the POST's 303 before navigating; showing and refreshing must not spend the draft.
     const previewStash = new Map();
-    // The showing lasts as long as the sealed draft itself (two hours, as the import tab promises).
-    const PREVIEW_STASH_TTL = 2 * 60 * 60 * 1000;
+    const EMPTY_PREVIEW_TTL = 2 * 60 * 60 * 1000;  // a no-notes answer has no draft or deadline in AI
+    function removePreview(token) {
+        const hit = previewStash.get(token);
+        if (hit) clearTimeout(hit.timer);
+        previewStash.delete(token);
+    }
     function stashPreview(owner, out) {
+        const draft = out?.import;
+        if (!owner || !Array.isArray(draft?.items)) return null;
         const now = Date.now();
-        for (const [key, hit] of previewStash) if (now - hit.at > PREVIEW_STASH_TTL) previewStash.delete(key);
+        const empty = draft.id === null && draft.expires_at === null && draft.items.length === 0;
+        const expiresAt = empty ? now + EMPTY_PREVIEW_TTL
+            : IMPORT_ID.test(draft.id) && typeof draft.expires_at === 'string' ? Date.parse(draft.expires_at) : NaN;
+        // AI accepts a draft at the exact expiry millisecond but not after it.
+        if (!Number.isFinite(expiresAt) || expiresAt < now) return null;
+        for (const [key, hit] of previewStash) if (hit.expiresAt < now) removePreview(key);
         const token = crypto.randomBytes(18).toString('base64url');
-        previewStash.set(token, { out, owner: String(owner || ''), at: now });
-        const timer = setTimeout(() => previewStash.delete(token), PREVIEW_STASH_TTL);
-        if (timer.unref) timer.unref();
+        const hit = { out, owner, expiresAt };
+        previewStash.set(token, hit);
+        const expire = () => {
+            const remaining = expiresAt - Date.now() + 1;
+            if (remaining <= 0) return removePreview(token);
+            hit.timer = setTimeout(expire, Math.min(remaining, 0x7fffffff));
+            hit.timer.unref?.();
+        };
+        expire();
         return token;
     }
-    /** Once the draft is kept or discarded it is gone in the store; its showing ends with it. */
-    function invalidatePreview(importId) {
+    /** AI has confirmed that this owner's draft is gone. End every showing of it. */
+    function invalidatePreview(owner, importId) {
         for (const [token, hit] of previewStash) {
-            if (hit.out && hit.out.import && hit.out.import.id === importId) previewStash.delete(token);
+            if (hit.owner === owner && hit.out.import.id === importId) removePreview(token);
         }
     }
     function peekPreview(token) {
         const hit = previewStash.get(token);
         if (!hit) return null;
-        if (Date.now() - hit.at > PREVIEW_STASH_TTL) { previewStash.delete(token); return null; }
+        if (Date.now() > hit.expiresAt) { removePreview(token); return null; }
         return hit;
     }
 
@@ -736,13 +750,15 @@ function createMemoryRoutes(ctx, kit) {
 
 
     // Memory M3: the export is forwarded untouched to the store, which parses, redacts and holds a sealed draft.
-    // The answer is shown once; nothing is kept until the person ticks and submits the preview form.
+    // Nothing is kept until the person ticks and submits the preview form.
     router.post('/memory/import/preview', importUpload, async (req, res) => {
         if (refuse(req, res)) return;
         if (!Buffer.isBuffer(req.body) || !req.body.length) return back(req, res, 'import', '', 'Choose an export file or paste an answer first.');
         try {
             const out = await withToken(req, res, (token) => memory.preview(token, { body: req.body, contentType: req.get('content-type') || '' }));
-            return res.redirect(303, '/memory/import/preview/' + stashPreview(viewer(req), out));
+            const preview = stashPreview(String(viewer(req) || ''), out);
+            if (!preview) return back(req, res, 'import', '', 'That preview is no longer here. Drop the export again.');
+            return res.redirect(303, '/memory/import/preview/' + preview);
         } catch (e) {
             return back(req, res, 'import', '', problemWord(e));
         }
@@ -751,8 +767,9 @@ function createMemoryRoutes(ctx, kit) {
     // The showing: only the person who uploaded gets it, until it expires. Ownership is checked before
     // anything is shown, and a foreign visit spends nothing.
     router.get('/memory/import/preview/:token', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
         const hit = peekPreview(String(req.params.token || ''));
-        if (!hit || (hit.owner && String(viewer(req) || '') !== hit.owner)) {
+        if (!hit || String(viewer(req) || '') !== hit.owner) {
             return back(req, res, 'import', '', 'That preview is no longer here. Drop the export again.');
         }
         return previewPage(req, res, hit.out);
@@ -761,20 +778,24 @@ function createMemoryRoutes(ctx, kit) {
     router.post('/memory/import/:id/commit', form, async (req, res) => {
         if (refuse(req, res)) return;
         const id = String(req.params.id || '');
-        if (!/^mimp_[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) return back(req, res, 'import', '', 'That preview is no longer here.');
+        if (!IMPORT_ID.test(id)) return back(req, res, 'import', '', 'That preview is no longer here.');
         const body = req.body || {};
+        const owner = String(viewer(req) || '');
         try {
             if (String(body.action || '') === 'discard') {
                 await withToken(req, res, (token) => memory.discard(token, id));
-                invalidatePreview(id);
+                invalidatePreview(owner, id);
                 return back(req, res, 'import', 'Nothing was kept.');
             }
             const keep = body.keep == null ? [] : Array.isArray(body.keep) ? body.keep : [body.keep];
             const out = await withToken(req, res, (token) => memory.commit(token, id, keep));
-            invalidatePreview(id);
+            invalidatePreview(owner, id);
             return back(req, res, 'import', 'Kept ' + out.kept + (out.kept === 1 ? ' note' : ' notes')
                 + (out.left_out ? '; ' + out.left_out + ' left out.' : '.'));
         } catch (e) {
+            if ((e?.status === 410 && e.code === 'import.expired') || (e?.status === 404 && e.code === 'import.not_found')) {
+                invalidatePreview(owner, id);
+            }
             return back(req, res, 'import', '', problemWord(e));
         }
     });
