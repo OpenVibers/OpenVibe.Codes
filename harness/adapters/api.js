@@ -20,7 +20,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { createExchangeClient } = require('openvibe-sdk/exchange');
 const ev = require('../events');
-const { signalTree, treeAlive, confirmTree } = require('../process');
+const { startProcess, exitReason, onIteratorClose, cleanupError } = require('../process');
 const { applyEdit } = require('./edit-match');
 
 const SYSTEM = `You are a careful coding agent working in a repository on the user's machine. Use the tools to look before
@@ -200,6 +200,7 @@ function findRg() {
  * A pattern ripgrep cannot read (JavaScript-only syntax such as a look-behind) and a missing ripgrep go to runTool.
  */
 function grepTool(args, cwd, signal) {
+    if (signal?.aborted) return Promise.resolve(['stopped', true]);
     const a = args || {};
     const rg = findRg();
     if (!rg) return Promise.resolve(runTool('grep', a, cwd));
@@ -215,6 +216,7 @@ function grepTool(args, cwd, signal) {
         let rest = '';
         let err = '';
         let full = false;
+        let finished = false;
         const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
         const abort = () => child.kill('SIGKILL');
         if (signal) signal.addEventListener('abort', abort, { once: true });
@@ -233,14 +235,17 @@ function grepTool(args, cwd, signal) {
         });
         child.stderr.on('data', (d) => { err = (err + d.toString()).slice(-2000); });
         const finish = (code) => {
+            if (finished) return;
+            finished = true;
             clearTimeout(timer);
             if (signal) signal.removeEventListener('abort', abort);
             // 2: ripgrep could not read the pattern (or a path): JavaScript's own grep answers instead, as before.
+            if (signal?.aborted) return resolve(['stopped', true]);
             if (code === 2 && !full && !hits.length) return resolve(runTool('grep', a, cwd));
             resolve([hits.join('\n') || 'no matches', false]);
         };
         child.on('close', finish);
-        child.on('error', () => { clearTimeout(timer); resolve(runTool('grep', a, cwd)); });
+        child.on('error', () => finish(2));
     });
 }
 
@@ -450,11 +455,11 @@ function runTool(name, args, cwd) {
  *
  * @returns {Promise<[string, boolean, boolean]>} the answer, whether it failed, and whether to stop asking
  */
-async function askAdvice({ doFetch, base, env, bearer, runId, transcript, question, model }) {
+async function askAdvice({ doFetch, base, env, bearer, runId, transcript, question, model, signal }) {
     let res;
     try {
         res = await doFetch(`${adviceRoot(base)}/api/v1/runs/${encodeURIComponent(runId)}/advice`, {
-            method: 'POST',
+            method: 'POST', signal,
             headers: { 'content-type': 'application/json', ...(bearer ? { authorization: `Bearer ${bearer}` } : {}), ...extraHeaders(env) },
             body: JSON.stringify({ transcript, ...(question ? { question } : {}), ...(model ? { model } : {}) }),
         });
@@ -471,32 +476,22 @@ async function askAdvice({ doFetch, base, env, bearer, runId, transcript, questi
 }
 
 /** run_command, asynchronously (the only tool that waits on something else); onChunk(text) hears its output as it comes. */
-function runCommand(command, cwd, signal, onChunk) {
-    // Already aborted before dispatch: launch nothing. (An abort listener attached now would never fire —
-    // the abort already happened — so without this guard a cancel landing at the tool-use event still ran.)
-    if (signal && signal.aborted) return Promise.resolve(['stopped', true]);
-    return new Promise((resolve) => {
-        const child = spawn('bash', ['-lc', String(command)], { cwd, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
-        let out = '';
-        const add = (d) => { out = (out + d.toString()).slice(-16_000); if (onChunk) { try { onChunk(d.toString()); } catch { /* a listener never stops the command */ } } };
-        child.stdout.on('data', add); child.stderr.on('data', add);
-        let stopping = false;
-        let settled = false;
-        const stop = () => { if (settled) return; stopping = true; signalTree(child.pid, 'SIGKILL'); };
-        const onAbort = () => stop();
-        const timer = setTimeout(stop, 120_000);
-        if (signal) signal.addEventListener('abort', onAbort, { once: true });
-        const settle = () => { settled = true; clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); };
-        child.on('close', async (code) => {
-            settle();
-            // A stop takes the command's whole tree with it, and the answer is final only once the tree is
-            // confirmed gone; when it cannot be confirmed in time, the output says so instead of implying it.
-            let note = '';
-            if (stopping && treeAlive(child.pid) && !(await confirmTree(child.pid))) note = '\n(stopped, but part of the command is still running)';
-            resolve([`${out.trim()}${code ? `\n(exit ${code})` : ''}${note}` || '(no output)', code !== 0]);
-        });
-        child.on('error', (err) => { settle(); resolve([err.message, true]); });
-    });
+async function runCommand(command, cwd, signal, onChunk, timeoutMs = 120_000) {
+    let out = '';
+    const add = (text) => {
+        out = (out + text).slice(-16_000);
+        if (onChunk) { try { onChunk(text); } catch { /* a listener never stops the command */ } }
+    };
+    const { done } = startProcess({ cmd: 'bash', args: ['-lc', String(command)], cwd, signal, timeoutMs, graceMs: 0,
+        attach(child) {
+            child.stdout.setEncoding('utf8').on('data', add);
+            child.stderr.setEncoding('utf8').on('data', add);
+        } });
+    const info = await done;
+    const failed = info.cancelled || info.timedOut || info.treeStopped === false || info.code !== 0;
+    const problem = (info.cancelled || info.timedOut || info.treeStopped === false || info.signal || info.spawnError) ? exitReason(info, 'The command') : failed ? `(exit ${info.code})`
+        : info.treeStopped === null ? '(descendant cleanup cannot be verified on this platform)' : '';
+    return [[out.trim(), problem].filter(Boolean).join('\n') || '(no output)', failed, info.treeStopped];
 }
 
 /** What a step shows of its input: an edit its change and a new file its start (clipped, secrets scrubbed), so a
@@ -616,11 +611,18 @@ function apiAgent(spec) {
             const compact = !(t.options && t.options.compact === false) && env.OPENVIBE_CODES_COMPACT !== 'off';
             const retryBase = Number.isFinite(Number(env.OPENVIBE_CODES_RETRY_MS)) && env.OPENVIBE_CODES_RETRY_MS !== undefined
                 ? Math.max(0, Number(env.OPENVIBE_CODES_RETRY_MS)) : 2000;
-            let cancelled = false;
+            let cancelled = false, unconfirmed = false, completed = false;
+            let activeCommand = null;
             const controller = new AbortController();
-            if (t.signal) t.signal.addEventListener('abort', () => { cancelled = true; controller.abort(); }, { once: true });
+            const cancel = () => { if (!cancelled && !completed) { cancelled = true; controller.abort(); } };
+            if (t.signal?.aborted) cancel();
+            else t.signal?.addEventListener('abort', cancel, { once: true });
 
-            const iterator = (async function* run() {
+            async function* run() {
+                if (cancelled) {
+                    yield ev.result({ ok: false, text: `${spec.name} was stopped` });
+                    return;
+                }
                 const prior = t.resume && ctx.sessions ? ctx.sessions.load(sessionId) : null;
                 const messages = prior && Array.isArray(prior.messages) ? prior.messages : [{ role: 'system', content: SYSTEM }];
                 messages.push({ role: 'user', content: t.prompt });
@@ -636,7 +638,8 @@ function apiAgent(spec) {
                     let body;
                     if (spec.exchange) body = await exchangeTurn(spec, { env, doFetch, payload, signal: controller.signal });
                     else {
-                        const bearer = spec.token ? await spec.token(env, doFetch) : key;
+                        const bearer = spec.token ? await spec.token(env, doFetch, controller.signal) : key;
+                        controller.signal.throwIfAborted();
                         const res = await doFetch(`${base}/chat/completions`, { method: 'POST', signal: controller.signal,
                             headers: { 'content-type': 'application/json', ...(bearer ? { authorization: `Bearer ${bearer}` } : {}), ...extraHeaders(env) }, body: JSON.stringify(payload) });
                         body = await res.json().catch(() => null);
@@ -667,6 +670,7 @@ function apiAgent(spec) {
                         const dropped = trimContext(messages, budget);
                         if (dropped) yield ev.warning(`older tool output (${dropped} characters) was dropped to keep the conversation under ${budget} characters`);
                         // The second tier: still over the limit, the earlier turns become a summary the model writes.
+                        if (cancelled) break;
                         const plan = compact ? compactPlan(messages, budget) : null;
                         if (plan) {
                             const span = messages.slice(plan.from, plan.to);
@@ -678,6 +682,7 @@ function apiAgent(spec) {
                                 yield ev.warning(`the earlier conversation could not be summarized (${(sum && sum.error) || 'no answer'}): it is sent as it is`);
                             }
                         }
+                        if (cancelled) break;
                         const payload = { ...(spec.extra ? spec.extra(env) : {}), model, messages, tools, tool_choice: 'auto',
                             // Codes L31/AI AL3: the reasoning level the caller asked for, and the option to ask
                             // the AI router's advisor for guidance. AI ignores both when its own request does not
@@ -688,6 +693,7 @@ function apiAgent(spec) {
                         // A busy or briefly broken API is asked again (retriesFor), and the reader is told; a
                         // refusal, or the last failure, ends the run as before.
                         for (let attempt = 0; ; attempt++) {
+                            if (cancelled) break turnLoop;
                             let wait = null;
                             let why = '';
                             res = null;
@@ -710,7 +716,8 @@ function apiAgent(spec) {
                                     }
                                 }
                             } else {
-                                const bearer = spec.token ? await spec.token(env, doFetch) : key;
+                                const bearer = spec.token ? await spec.token(env, doFetch, controller.signal) : key;
+                                controller.signal.throwIfAborted();
                                 try {
                                     res = await doFetch(`${base}/chat/completions`, {
                                         method: 'POST',
@@ -759,6 +766,7 @@ function apiAgent(spec) {
                         if (x && Number.isFinite(+x.cost_usd)) { reported.usd += +x.cost_usd; reported.any = true; }
                         u.input += +usage.prompt_tokens || 0; u.output += +usage.completion_tokens || 0;
                         u.cacheRead += +(usage.prompt_cache_hit_tokens || (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens)) || 0;
+                        if (cancelled) break;
                         const msg = body.choices[0].message || {};
                         messages.push({ role: 'assistant', content: msg.content || '', ...(msg.tool_calls ? { tool_calls: msg.tool_calls } : {}) });
                         const text = typeof msg.content === 'string' && msg.content.trim() ? msg.content : '';
@@ -794,8 +802,9 @@ function apiAgent(spec) {
                                     const question = typeof args.question === 'string' ? args.question.trim().slice(0, 4000) : '';
                                     const advisorModel = t.advisor && typeof t.advisor === 'object' && typeof t.advisor.model === 'string' ? t.advisor.model : null;
                                     try {
-                                        const b = spec.token ? await spec.token(env, doFetch) : key;
-                                        const [text, failed, exhausted] = await askAdvice({ doFetch, base, env, bearer: b, runId: adviceRunId, transcript: adviceTranscript(messages), question, model: advisorModel });
+                                        const b = spec.token ? await spec.token(env, doFetch, controller.signal) : key;
+                                        controller.signal.throwIfAborted();
+                                        const [text, failed, exhausted] = await askAdvice({ doFetch, base, env, bearer: b, runId: adviceRunId, transcript: adviceTranscript(messages), question, model: advisorModel, signal: controller.signal });
                                         if (failed) { if (exhausted) adviceUsed = MAX_ADVICE; out = [text, true]; }
                                         else { adviceUsed++; out = [`${text}\n\n(advice ${adviceUsed} of ${MAX_ADVICE})`, false]; }
                                     } catch (err) {
@@ -809,28 +818,31 @@ function apiAgent(spec) {
                                 const refused = refusedCommand(args.command);
                                 if (refused) out = [refused, true];
                                 else {
-                                // The command's output reaches the stream as it comes (batched every 150 ms), so a
-                                // reader sees a long test run move instead of waiting for its end.
-                                const chunks = []; let wake = null; let finished = null;
-                                const nudge = () => { if (wake) { const w = wake; wake = null; w(); } };
-                                runCommand(args.command, t.cwd, controller.signal, (d) => { chunks.push(d); nudge(); }).then((r) => { finished = r; nudge(); });
-                                while (!finished) {
-                                    await new Promise((r) => { wake = r; if (finished || chunks.length) nudge(); });
-                                    if (!finished) await new Promise((r) => setTimeout(r, 150));
+                                    // The command's output reaches the stream as it comes (batched every 150 ms), so a
+                                    // reader sees a long test run move instead of waiting for its end.
+                                    const chunks = []; let wake = null; let finished = null;
+                                    const nudge = () => { if (wake) { const w = wake; wake = null; w(); } };
+                                    activeCommand = runCommand(args.command, t.cwd, controller.signal, (d) => { chunks.push(d); nudge(); });
+                                    activeCommand.then((r) => { finished = r; unconfirmed ||= r[2] === false; nudge(); });
+                                    while (!finished) {
+                                        await new Promise((r) => { wake = r; if (finished || chunks.length) nudge(); });
+                                        if (!finished) await new Promise((r) => setTimeout(r, 150));
+                                        if (chunks.length) yield ev.toolProgress(call.id, chunks.splice(0).join(''));
+                                    }
                                     if (chunks.length) yield ev.toolProgress(call.id, chunks.splice(0).join(''));
-                                }
-                                if (chunks.length) yield ev.toolProgress(call.id, chunks.splice(0).join(''));
-                                out = finished;
+                                    out = finished;
+                                    activeCommand = null;
                                 }
                             }
                             else if (name === 'execute' && cmRepo) {
-                                const r = await require('openvibe-sdk/code-mode').runCode(String(args.code || ''), { tools: cmRepo.defs.map((d) => d.name), call: (kind, toolName, input) => (kind === 'tool' ? cmRepo.call(toolName, input) : { ok: false, error: 'no functions here' }), limits: require('../code-mode').LIMITS });
+                                const r = await require('openvibe-sdk/code-mode').runCode(String(args.code || ''), { tools: cmRepo.defs.map((d) => d.name), call: (kind, toolName, input) => (cancelled ? { ok: false, error: 'stopped' } : kind === 'tool' ? cmRepo.call(toolName, input) : { ok: false, error: 'no functions here' }), limits: require('../code-mode').LIMITS });
                                 out = [JSON.stringify({ ok: r.ok, ...(r.ok ? { value: r.value } : { error: r.error }), logs: (r.logs || []).slice(0, 60), calls: r.calls }), !r.ok];
                             }
                             else if (name === 'grep') { try { out = await grepTool(args, t.cwd, controller.signal); } catch (err) { out = [err.message, true]; } }
                             else { try { out = runTool(name, args, t.cwd); } catch (err) { out = [err.message, true]; } }
                             yield ev.toolResult(call.id, out[0], out[1]);
                             messages.push({ role: 'tool', tool_call_id: call.id, content: String(out[0]).slice(0, 16_000) });
+                            if (unconfirmed) { failure = String(out[0]); break turnLoop; }
                         }
                     }
                     if (!failure && !cancelled && !finalText) {
@@ -845,18 +857,31 @@ function apiAgent(spec) {
                 if (!answered) resolvedModel = reportedModel = disclosure = receiptId = null;
                 if (ctx.sessions) ctx.sessions.save(sessionId, { agent: spec.id, model: answerModel(), messages: forResume(messages, 200) });
                 const cost = reported.any ? reported.usd : (u.input * (spec.priceIn || 0) + u.output * (spec.priceOut || 0)) / 1000;
-                yield ev.result({ ok: answered, text: answered ? finalText : (failure || `${spec.name} was stopped`), sessionId, model: answerModel(), startedAt, turns, costUsd: cost,
+                completed = true;
+                yield ev.result({ ok: answered, text: answered ? finalText : (failure || `${spec.name} was stopped`), ...(unconfirmed ? { tree_stopped: false } : {}), sessionId, model: answerModel(), startedAt, turns, costUsd: cost,
                     ...(resolvedModel ? { resolved_model: resolvedModel } : {}),
                     ...(reportedModel ? { reported_model: reportedModel } : {}),
                     ...(receiptId ? { receipt_id: receiptId } : {}),
                     ...(disclosure ? { disclosure } : {}),
                     usage: ev.usage({ input: u.input - u.cacheRead, output: u.output, cacheRead: u.cacheRead }) });
+            }
+            const iterator = (async function* events() {
+                try { yield* run(); } finally {
+                    t.signal?.removeEventListener('abort', cancel);
+                    if (!completed) cancel();
+                    if (activeCommand) await activeCommand;
+                }
             }());
-            iterator.cancel = () => { cancelled = true; controller.abort(); };
-            return iterator;
+            iterator.cancel = cancel;
+            return onIteratorClose(iterator, async () => {
+                cancel();
+                t.signal?.removeEventListener('abort', cancel);
+                if (activeCommand) await activeCommand;
+                if (unconfirmed) throw cleanupError();
+            });
         },
     };
     return adapter;
 }
 
-module.exports = { apiAgent, exchangeTurn, refusalOf, extraHeaders, runTool, grepTool, trimContext, compactPlan, spanTranscript, forResume, retriesFor, retryWait, inside, refusedCommand, adviceTranscript, TOOL_DEFS, SYSTEM };
+module.exports = { apiAgent, runCommand, exchangeTurn, refusalOf, extraHeaders, runTool, grepTool, trimContext, compactPlan, spanTranscript, forResume, retriesFor, retryWait, inside, refusedCommand, adviceTranscript, TOOL_DEFS, SYSTEM };
