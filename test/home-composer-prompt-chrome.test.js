@@ -29,14 +29,19 @@ const FRAME_READS = new Map([
 ]);
 
 /** Give the hosted Frame's real startup calls inert answers before they can reach the network. */
-async function localBrowser(p, t) {
+async function localBrowser(p, t, { holdTrendingCss = false } = {}) {
     const localOrigins = new Set([t.base, t.network.url, t.bot.url].map((url) => new URL(url).origin));
     const seen = new Map();
     let blocked = 0;
+    const pausedCss = new Set();
     p.on('Fetch.requestPaused', ({ requestId, request }) => {
         const url = new URL(request.url);
         const data = url.origin === FRAME ? FRAME_READS.get(url.pathname) : null;
         let reply;
+        if (holdTrendingCss && url.origin === t.base && url.pathname === '/shared/ov-trending.css') {
+            pausedCss.add(requestId);
+            return;
+        }
         if (localOrigins.has(url.origin)) reply = p.send('Fetch.continueRequest', { requestId });
         else if (data && (request.method === 'GET' || request.method === 'OPTIONS')) {
             const read = request.method === 'GET';
@@ -60,7 +65,15 @@ async function localBrowser(p, t) {
         reply.catch(() => {}); // a resize or closed target can cancel a paused request
     });
     await p.send('Fetch.enable', { patterns: [{ urlPattern: 'http*' }] });
-    return { seen, blocked: () => blocked };
+    return {
+        seen, blocked: () => blocked, pendingTrendingCss: () => pausedCss.size,
+        async releaseTrendingCss() {
+            holdTrendingCss = false;
+            const pending = [...pausedCss];
+            pausedCss.clear();
+            await Promise.all(pending.map(requestId => p.send('Fetch.continueRequest', { requestId })));
+        },
+    };
 }
 
 /** Read only the main session's prompt; keep safe state explaining a readiness failure. */
@@ -123,6 +136,58 @@ async function readPrompt(p, width, phone, label, network) {
     return observed;
 }
 
+// Delay the actual Shared stylesheet independently of a box resize. Give the
+// outer ghost its normal box first, but leave its real line unstyled so only
+// releasing the stylesheet can fit it. Don't stub Shared's formatter or clock.
+async function checkLateStyles(p, network) {
+    let before;
+    await h.eventually(async () => {
+        assert.ok(network.pendingTrendingCss(), 'the real trending stylesheet request was intercepted');
+        before = await p.evaluate(`(() => {
+            const ta = document.querySelector(${JSON.stringify(COMPOSER + ' textarea')});
+            const ghost = ta?.nextElementSibling;
+            const css = document.getElementById('ov-trending-css');
+            const current = ta && window.OVTrending?.current(ta)?.query;
+            if (!ghost?.classList.contains('ovt-ghost') || !css || css.sheet || !current) return null;
+            ta.focus({ preventScroll: true });
+            ghost.style.position = 'absolute';
+            ghost.style.display = 'block';
+            ghost.style.boxSizing = 'border-box';
+            const lines = ghost.querySelectorAll('.ovt-line');
+            const line = lines[lines.length - 1];
+            return { current, viewport: innerWidth, width: ghost.getBoundingClientRect().width,
+                inline: line?.clientWidth === 0, long: line?.classList.contains('is-long') };
+        })()`);
+        assert.ok(before?.inline && before.long && before.width > 0, 'focused hint fitted before the CSS was available');
+        assert.strictEqual(before.viewport, 1280, 'delay keeps the desktop viewport');
+    }, { timeout: 12000 });
+    await network.releaseTrendingCss();
+    try {
+        await h.eventually(async () => {
+            const after = await p.evaluate(`(() => {
+                const ta = document.querySelector(${JSON.stringify(COMPOSER + ' textarea')});
+                const ghost = ta.nextElementSibling;
+                const css = document.getElementById('ov-trending-css');
+                const lines = ghost.querySelectorAll('.ovt-line');
+                return { loaded: !!css?.sheet, current: window.OVTrending.current(ta)?.query,
+                    focused: document.activeElement === ta, viewport: innerWidth,
+                    width: ghost.getBoundingClientRect().width,
+                    long: lines[lines.length - 1]?.classList.contains('is-long') };
+            })()`);
+            assert.ok(after.loaded && after.long === false, 'the actual stylesheet refits the hint');
+            assert.deepStrictEqual([after.current, after.focused, after.viewport, after.width],
+                [before.current, true, before.viewport, before.width], 'fixed width release preserves the focused hint');
+        });
+    } finally {
+        await p.evaluate(`(() => {
+            const ghost = document.querySelector(${JSON.stringify(COMPOSER + ' textarea + .ovt-ghost')});
+            for (const name of ['position', 'display', 'box-sizing']) ghost.style.removeProperty(name);
+        })()`);
+    }
+    await acceptPrompt(p, '1280 after real stylesheet delay', { expected: before.current });
+    say('1280 delayed stylesheet refits the focused hint at fixed width');
+}
+
 // Reproduce a late layout change without changing the viewport or waiting
 // for another suggestion to rotate. Focus keeps the existing hint on screen.
 async function checkLateLayout(p, network) {
@@ -172,9 +237,9 @@ async function acceptPrompt(p, label, { expected, hold = false } = {}) {
     if (!hold) await p.evaluate(`${input}.blur()`);
 }
 
-// Shared appends the new active line before the outgoing line receives .is-out.
-// Observe an actual transition at that boundary, then focus to hold exactly the
-// new hint while the old one leaves. No synthetic lines or timer acceleration.
+// Capture the incoming line at insertion, then measure in a frame after
+// Shared's already-queued fit. The outgoing line must still exist. No fake
+// hints, sleeps used as paint barriers or timer acceleration.
 async function checkRotation(p, width, phone, label, network) {
     await acceptPrompt(p, label + ' before rotation');
     const pair = await p.evaluate(`new Promise((resolve, reject) => {
@@ -187,19 +252,26 @@ async function checkRotation(p, width, phone, label, network) {
             const outgoing = term(lines[0]), active = term(lines[1]);
             if (active === outgoing) return;
             observer.disconnect();
-            clearTimeout(timeout);
-            const activeBox = lines[1].querySelector('.ovt-term').getBoundingClientRect();
-            const ghostBox = ghost.getBoundingClientRect();
-            const fits = activeBox.width > 0 && activeBox.height > 0 &&
-                activeBox.left >= ghostBox.left - 1 && activeBox.right <= ghostBox.right + 1;
-            ta.focus({ preventScroll: true });
-            resolve({ outgoing, active, fits, held: window.OVTrending.current(ta)?.query });
+            requestAnimationFrame(() => {
+                clearTimeout(timeout);
+                const incoming = lines[1];
+                const term = incoming.querySelector('.ovt-term');
+                const activeBox = term.getBoundingClientRect();
+                const ghostBox = ghost.getBoundingClientRect();
+                const overlapping = lines[0].parentElement === ghost && incoming.parentElement === ghost;
+                const fits = !incoming.classList.contains('is-long') && activeBox.width > 0 && activeBox.height > 0 &&
+                    activeBox.left >= ghostBox.left - 1 && activeBox.right <= ghostBox.right + 1;
+                ta.focus({ preventScroll: true });
+                resolve({ outgoing, active, fits, overlapping, held: window.OVTrending.current(ta)?.query,
+                    activeWidth: activeBox.width, availableWidth: ghostBox.width });
+            });
         });
         const timeout = setTimeout(() => { observer.disconnect(); reject(new Error('no real overlapping hints')); }, 10000);
         observer.observe(ghost, { childList: true });
     })`);
     assert.notStrictEqual(pair.active, pair.outgoing, label + ': crossed a real rotation');
-    assert.ok(pair.fits, label + ': measured the incoming hint, not the outgoing line');
+    assert.ok(pair.overlapping, label + ': fit was measured while both real lines were present');
+    assert.ok(pair.fits, label + ': fitted incoming hint stays inside its box (' + pair.activeWidth + '/' + pair.availableWidth + ')');
     assert.strictEqual(pair.held, pair.active, label + ': focused hint is incoming, not outgoing');
     await acceptPrompt(p, label + ' during rotation', { expected: pair.active, hold: true });
     await h.eventually(async () => {
@@ -255,9 +327,17 @@ function checkPrompt(r, width, phone, label) {
             const context = await b.newContext();
             const p = await h.openPage(b, context, { width, height: 844 });
             await p.send('Page.bringToFront');
-            const network = await localBrowser(p, t);
+            const delayCss = width === 1280;
+            const network = await localBrowser(p, t, { holdTrendingCss: delayCss });
             await p.send('Network.setCookie', { name: 'codes_at', value: cookie, url: t.base, path: '/' });
-            await p.goto(t.base + '/', { maxMs: 20000 });
+            const navigation = p.goto(t.base + '/', { maxMs: 20000 });
+            try {
+                if (delayCss) await checkLateStyles(p, network);
+                await navigation;
+            } finally {
+                if (network.pendingTrendingCss()) await network.releaseTrendingCss();
+                await navigation.catch(() => {});
+            }
             assert.strictEqual(p.state.doc?.status, 200, 'mounted Codes homepage response');
             checkPrompt(await readPrompt(p, width, width === 390, `${width} initial`, network), width, width === 390, `${width} initial`);
             await checkRotation(p, width, width === 390, `${width} initial`, network);
