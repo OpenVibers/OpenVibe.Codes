@@ -2,7 +2,8 @@
 /**
  * AI at work (plan-ai-activity-1217): a coding task that really ran and ended is one anonymous ai.activity count for
  * Network's rollups. Nobody is named, the minute is rounded down, and nothing about the task leaves Codes: the kind,
- * the minutes it took and the minute it ended. A task that never ran writes nothing.
+ * the minutes it took and the minute it ended. A task that never ran writes nothing, and neither does a task whose
+ * work is not public (test/ai-activity-public.test.js carries those cases).
  */
 const assert = require('assert');
 const http = require('http');
@@ -50,6 +51,12 @@ const { boot, check, done } = require('./helpers/boot');
         await check('a task that ran and ended writes one anonymous activity', async () => {
             assert.strictEqual((await activities()).length, 0, 'a queued task is not activity yet');
             readState = 'succeeded';
+            // Only work that is public is counted (plan-ai-activity-1217): the owner shares the task, and the
+            // task's own share row is then the proof that its work may be counted at all.
+            await t.ctx.sharing.shares.setAudience(
+                { subject: { type: 'user', id: ada.subject } },
+                { service: 'codes', kind: 'task', id: task.id }, 'public',
+            );
             const row = await db.one('SELECT * FROM run_tasks WHERE id = $1', [task.id]);
             const done_ = await t.ctx.tasks.refresh(row, { force: true });
             assert.strictEqual(done_.state, 'succeeded');

@@ -25,6 +25,13 @@ const TOPIC_SET = new Set(TOPICS);
 const ACTIVITY_TOPIC = 'ai.activity';
 /** The UTC minute an event belongs to: the contract wants the minute, rounded down. */
 const minuteFloor = (iso) => new Date(Math.floor(Date.parse(iso) / 60000) * 60000).toISOString();
+/** A row's own finish time as an ISO string, or null when the row has none. */
+function finishedAt(row) {
+    const value = row && row.finished_at;
+    if (!value) return null;
+    const date = value instanceof Date ? value : new Date(String(value));
+    return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
 /**
  * The one event the Dock's Code tab follows instead of polling (codes.task.updated@1): written on every task state
  * change, alongside the per-state codes.task.* event above. Its payload is the per-state payload with the task's
@@ -218,7 +225,9 @@ function createOutbox({ store, log = console, baseUrl = null } = {}) {
     async function emitActivity(row, { kind, site, counts } = {}) {
         if (!row || !row.id || !row.subject) return null;
         const eventId = ids.newId('event', store.now());
-        const at = store.iso();
+        // The minute the work ended in, not the minute the result was read: a task that finished at 10:04 and was
+        // read at 10:14 belongs to 10:04, or the network's rollups would put the work in the wrong hour.
+        const at = finishedAt(row) || store.iso();
         const payload = { kind, site, at: minuteFloor(at), counts: counts || { actions: 1 }, actor: null };
         const sql = 'INSERT INTO codes_outbox (event_id, topic, subject, payload, created_at, next_attempt_at)'
             + ' VALUES ($1, $2, $3, $4::jsonb, $5::timestamptz, $5::timestamptz)';

@@ -498,6 +498,22 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
 
 
     /**
+     * The proof that a task's work is public: the task's own share row says so. A task that is private, shared
+     * with a link or with named people, whose share was revoked, or that the sharing system does not know at all is
+     * not public, and the plan's rule is that such work is never shown, not even as a count
+     * (plan-ai-activity-1217: "Never private work").
+     */
+    async function publiclyVisible(taskId) {
+        if (!sharing || !taskId) return false;
+        try {
+            return await sharing.audienceOf(String(taskId)) === 'public';
+        } catch (e) {
+            log.warn(`[Codes] task ${taskId}: the sharing check failed: ${String((e && e.message) || e).slice(0, 160)}`);
+            return false;
+        }
+    }
+
+    /**
      * One state change: update the row, write its codes.task.* outbox row in the same transaction, and on a terminal
      * state reconcile the session with the result and mark it complete. A late or out-of-order state never moves a
      * task backwards, and a terminal state is final.
@@ -533,8 +549,14 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                 // AI at work (plan-ai-activity-1217): a task that ran and ended is one anonymous count of the
                 // work the network's AI did. Nobody is named (no consent switch exists here yet) and nothing about
                 // the task leaves Codes: the kind, the minutes it took and the minute it ended.
-                if (COUNTED.has(state) && updated.started_at) {
+                // Only work that is public is counted: the task's own share row has to say so, so a task that is
+                // private, unlisted, revoked or unknown never reaches the network's counters.
+                if (COUNTED.has(state) && updated.started_at && !updated.activity_counted_at && await publiclyVisible(updated.id)) {
                     await taskOutbox.emitActivity(updated, { kind: 'coding_task', site: 'codes', counts: { actions: 1, minutes: minutesOf(updated) } });
+                    // The work of one task is counted once. The marker is written in the same transaction as the count,
+                    // so a duplicate delivery, a continue that starts a new attempt and the recovery fallback all find
+                    // it and leave the count alone.
+                    await db.one('UPDATE run_tasks SET activity_counted_at = $2 WHERE id = $1 RETURNING *', [updated.id, store.iso()]);
                 }
             }
             // Every Run job is one attempt: the attempt of this job follows the job.
@@ -1133,7 +1155,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         await attemptStore.bind(attempt.id, { job_id: job.id, state: 'queued' });
         const updated = await db.one(
             `UPDATE run_tasks SET job_id = $2, state = 'queued', outcome = NULL, outcome_note = NULL, error = NULL,
-                end_state = NULL, finished_at = NULL, updated_at = $3 WHERE id = $1 RETURNING *`,
+                end_state = NULL, started_at = NULL, finished_at = NULL, updated_at = $3 WHERE id = $1 RETURNING *`,
             [row.id, job.id, store.now()]);
         await taskOutbox.emitTask(updated, row.state);
         return { attempt, created: true, job, row: updated };
@@ -1263,7 +1285,9 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             });
             attempt = made.attempt;
             if (claims.length) await filesStore.link(row.subject, claims, { taskId: row.id, attemptN: Number(attempt.n), messageId: turnId });
-            await db.one(`UPDATE run_tasks SET state = 'queued', outcome = NULL, outcome_note = NULL, error = NULL, end_state = NULL, job_id = NULL, finished_at = NULL, updated_at = $2 WHERE id = $1 RETURNING *`,
+            // A new attempt starts the clock again: the task's start time belongs to the attempt before it, and
+            // the new one must not inherit it (the minutes of the new attempt are its own).
+            await db.one(`UPDATE run_tasks SET state = 'queued', outcome = NULL, outcome_note = NULL, error = NULL, end_state = NULL, job_id = NULL, started_at = NULL, finished_at = NULL, updated_at = $2 WHERE id = $1 RETURNING *`,
                 [row.id, store.now()]);
             return { row: current };
         });
