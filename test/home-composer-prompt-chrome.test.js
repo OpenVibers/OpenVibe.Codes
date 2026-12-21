@@ -27,7 +27,7 @@ async function readPrompt(p, width, phone, label) {
             try { examples = JSON.parse((ta.form && ta.form.getAttribute('data-ovc-examples')) || '[]'); } catch { /* none */ }
             const hasLong = examples.includes('Fix the failing test in my repository');
             if (${phone ? "hasLong || !examples.includes('Fix a failing test')" : '!hasLong'}) return null;
-            if (line.classList.contains('is-long')) return null;
+            if (!examples.includes(term.textContent) || line.classList.contains('is-long')) return null;
             const cs = getComputedStyle(term);
             const gr = ghost.getBoundingClientRect();
             const tr = term.getBoundingClientRect();
@@ -57,7 +57,7 @@ async function readPrompt(p, width, phone, label) {
 function checkPrompt(r, width, phone, label) {
     assert.strictEqual(r.w, width, `${label}: viewport width`);
     assert.ok(r.examples.length >= 3, `${label}: the prompt has examples (${r.examples.length})`);
-    assert.ok(r.term.trim(), `${label}: a prompt is on screen (${r.term})`);
+    assert.ok(r.examples.includes(r.term), label + ': the visible prompt belongs to the selected list (' + r.term + ')');
     assert.ok(r.over <= 1 && r.inside, `${label}: the prompt fits its line (${r.term}: over ${r.over}, inside ${r.inside})`);
     assert.strictEqual(r.long, false, `${label}: the prompt does not slide under the controls`);
     assert.ok(r.ghostH <= r.size * 2.2, `${label}: the prompt stays on one line (${r.ghostH}px)`);
@@ -78,8 +78,20 @@ function checkPrompt(r, width, phone, label) {
         const ada = t.network.addUser('prompt-ada');
         const cookie = t.signIn(ada).replace(/^codes_at=/, '');
         b = await h.launch({ tmpDir: require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'codes-prompt-')) });
+        const localOrigins = new Set([t.base, t.network.url, t.bot.url].map((url) => new URL(url).origin));
         for (const width of [390, 1280]) {
-            const p = await h.openPage(b, await b.newContext(), { width, height: 844 });
+            const context = await b.newContext();
+            const p = await h.openPage(b, context, { width, height: 844 });
+            // The real session makes Frame/settings requests, including a desktop-only runs fetch.
+            // Only this test's local servers may answer; public services aren't part of the fixture.
+            p.on('Fetch.requestPaused', ({ requestId, request }) => {
+                const url = new URL(request.url);
+                const local = !/^https?:$/.test(url.protocol) || localOrigins.has(url.origin);
+                const reply = local ? p.send('Fetch.continueRequest', { requestId })
+                    : p.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+                reply.catch(() => {});  // target may close before an in-flight reply
+            });
+            await p.send('Fetch.enable', { patterns: [{ urlPattern: 'http*' }] });
             await p.send('Network.setCookie', { name: 'codes_at', value: cookie, url: t.base, path: '/' });
             await p.goto(t.base + '/', { maxMs: 20000 });
             checkPrompt(await readPrompt(p, width, width === 390, `${width} initial`), width, width === 390, `${width} initial`);
@@ -96,6 +108,7 @@ function checkPrompt(r, width, phone, label) {
                 checkPrompt(await readPrompt(p, 1280, false, '390 back to 1280'), 1280, false, '390 back to 1280');
             }
             await p.close();
+            await context.dispose();
         }
         say('home-composer-prompt-chrome: 390 and 1280 animated prompt fits, follows New session and resizing');
     } finally { if (b) await b.close(); await t.close(); }
