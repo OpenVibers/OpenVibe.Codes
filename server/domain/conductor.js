@@ -31,7 +31,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { coalesced, pickFirst } = require('./default-project');
+const { coalesced, projectList, selectDefault } = require('./default-project');
 const failover = require('./conductor-failover');
 const { windowFull } = require('../../engine/router');
 
@@ -126,50 +126,29 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
     }
 
     /**
-     * The project a conductor runs in: the person's first project they may delegate in (created when they have none),
-     * read from Network with their own token. A person whose token cannot read Network falls back to the project of
-     * their latest task; null when there is none, and the caller says so.
+     * Run in the newest eligible Network project, creating one only when needed. The historical
+     * latest-task fallback covers legacy callers without a token or an initial Network outage;
+     * it must never override a successful eligibility snapshot or an explicit denial.
      */
-    // Overlapping starts for one person coalesce onto the shared in-flight ensure (default-project.js),
-    // across the Account and Conductor paths of this instance alike.
     async function projectFor(token, subject) {
-        return coalesced(subject, async () => {
-            if (token) {
-                try {
-                    const base = String(config.networkInternalUrl || '').replace(/\/+$/, '');
-                    const listRaw = async () => {
-                        const out = await fetch(`${base}/api/v1/projects`, {
-                            headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }, signal: AbortSignal.timeout(8000),
-                        });
-                        return out.ok ? ((await out.json()).projects || []) : null;
-                    };
-                    // A just-created project that is already archived is never run in: the loop mints a
-                    // fresh one (bounded), instead of the re-list fallback returning the archived id.
-                    for (let attempt = 0; attempt < 3; attempt++) {
-                        const raw = await listRaw();
-                        if (!raw) break;
-                        const first = pickFirst(raw);
-                        if (first) return first.id;
-                        const made = await fetch(`${base}/api/v1/projects`, {
-                            method: 'POST',
-                            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-                            body: JSON.stringify({ name: 'Conductor' }), signal: AbortSignal.timeout(8000),
-                        });
-                        if (!made.ok) break;
-                        const created = (await made.json()).id;
-                        const now = await listRaw().catch(() => null);
-                        if (!now) return created;
-                        const relisted = pickFirst(now);
-                        if (relisted) return relisted.id;
-                        if (!now.some((p) => p && p.id === created)) return created;
-                    }
-                    log.warn(`[Codes] conductor: no usable project for ${subject} after creating one`);
-                } catch (e) {
-                    log.warn(`[Codes] conductor: the projects of ${subject} could not be read: ${String(e && e.message).slice(0, 160)}`);
-                }
-            }
-            return await tasks.latestProject(subject);
-        });
+        if (!token) return await tasks.latestProject(subject);
+        const base = String(config.networkInternalUrl || '').replace(/\/+$/, '');
+        const request = async (options = {}) => {
+            const out = await fetch(`${base}/api/v1/projects`, {
+                ...options,
+                headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', ...options.headers },
+                signal: AbortSignal.timeout(8000),
+            });
+            if (!out.ok) throw Object.assign(new Error(`Network answered ${out.status} for the projects`), { status: out.status });
+            return out.json();
+        };
+        const result = await coalesced(subject, () => selectDefault(
+            async () => projectList(await request()),
+            () => request({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Conductor' }) }),
+        ));
+        if (result.id) return result.id;
+        log.warn(`[Codes] conductor: no usable project for ${subject}: ${String(result.error?.message || '').slice(0, 160)}`);
+        return result.initialUnavailable ? await tasks.latestProject(subject) : null;
     }
 
     /**

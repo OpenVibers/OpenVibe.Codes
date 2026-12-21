@@ -9,8 +9,7 @@
  * Conductor paths (mixed pairs included: one shared in-flight ensure, server/domain/default-project.js).
  * Narrowed, disclosed limits: the guided path's ensure lives in pages.js, frozen by PR #761, so guided
  * overlaps (its own or mixed) are sequential-only until that merges; separate app instances cannot
- * coalesce in memory, so across instances tasks converge on the deterministic re-list-first project while
- * Network may still mint a duplicate there. A just-created project the re-list shows archived is never
+ * coalesce in memory; identical list snapshots select the same default, but Network may still mint a duplicate. A just-created project the re-list shows archived is never
  * returned on either covered path: a fresh one is minted instead.
  */
 const assert = require('assert');
@@ -38,7 +37,8 @@ const REPO = 'https://git.openvibe.codes/OpenVibers/OpenVibe.Codes';
         async cancel(jobId) { calls.push(['cancel', jobId]); return { id: jobId, state: 'cancelled' }; },
         async streamUrl() { throw new Error('no stream in this test'); },
     };
-    const t = await boot({ run });
+    const listing = new Map();
+    const t = await boot({ run, network: { projectList: (user, projects) => listing.get(user.subject)?.(projects) } });
     const ada = t.network.addUser('ada');
     const bo = t.network.addUser('bo');
     const cy = t.network.addUser('cy');
@@ -76,10 +76,10 @@ const REPO = 'https://git.openvibe.codes/OpenVibers/OpenVibe.Codes';
             await assert.rejects(coalesced('unit-person', async () => { runs++; throw new Error('db down'); }), /db down/);
             assert.equal(await coalesced('unit-person', async () => { runs++; return 'again'; }), 'again', 'a rejected ensure leaves nothing wedged (and no detached rejection)');
             const mk = (id, created_at, extra = {}) => ({ id, role: 'owner', archived_at: null, created_at, ...extra });
-            const list = [mk('prj_b', '2026-01-01T00:00:00Z'), mk('prj_a', '2026-01-01T00:00:00Z'), mk('prj_old', '2025-01-01T00:00:00Z', { archived_at: '2026-02-01T00:00:00Z' })];
-            assert.equal(eligible(list).length, 2, 'the archived project is never eligible');
-            assert.equal(pickFirst(list).id, 'prj_a', 'earliest eligible, id breaks the tie, order-free');
-            assert.equal(pickFirst([...list].reverse()).id, 'prj_a', 'same pick whatever order Network listed');
+            const list = [mk('prj_B', '2026-01-01T00:00:00Z'), mk('prj_C', '2026-01-01T00:00:00Z'), mk('prj_A', '2025-01-01T00:00:00Z'), mk('prj_X', '2027-01-01T00:00:00Z', { archived_at: '2027-02-01T00:00:00Z' })];
+            assert.equal(eligible(list).length, 3, 'the archived project is never eligible');
+            assert.equal(pickFirst(list).id, 'prj_C', 'newest eligible, Network order breaks the tie');
+            assert.equal(pickFirst([...list].reverse()).id, 'prj_C', 'same pick whatever order Network listed');
         });
 
         let adaProject = null;
@@ -230,6 +230,89 @@ const REPO = 'https://git.openvibe.codes/OpenVibers/OpenVibe.Codes';
             assert.ok(fresh, 'one project is still eligible');
             assert.equal(fresh.name, 'Conductor', 'the fresh replacement carries the surface name');
             assert.equal(submits().filter((s) => s.subject === hal.subject).at(-1).project, fresh.id, 'the conductor turn runs in the fresh project, not the archived one');
+        });
+
+        const listOk = (projects) => ({ status: 200, body: { projects } });
+        const start = (surface, u) => surface === 'Account'
+            ? t.get('/api/v1/me/tasks', { as: u, json: { repo: REPO, prompt: 'Review synthetic default project' } })
+            : t.get('/api/v1/conductor', { as: u, json: { folder: '/home/fixture/demo', model: 'opus', safety: 'ask', note: 'synthetic turn' } });
+        const personProjects = async (u, names) => {
+            for (let i = 0; i < names.length; i++) {
+                const response = await fetch(t.network.url + '/api/v1/projects', {
+                    method: 'POST', headers: { Authorization: 'Bearer ' + t.network.userToken(u), 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: names[i] }),
+                });
+                assert.equal(response.status, 201);
+                const body = await response.json();
+                t.network.state.projects.get(body.id).created_at = new Date(Date.UTC(2026, 0, 1 + i)).toISOString();
+            }
+            return projectsOf(u);
+        };
+        await check('Guided (canonical list), Account and Conductor (unordered lists) all choose the newest eligible project', async () => {
+            const kai = addPerson('kai', '9');
+            const [old, recent, archived] = await personProjects(kai, ['Old', 'Recent', 'Archived']);
+            archived.archived_at = '2026-01-04T00:00:00Z';
+            const withRole = (rows) => rows.map(p => p.id === recent.id ? { ...p, role: 'admin' } : p);
+            listing.set(kai.subject, (rows) => listOk(withRole(rows.toReversed())));
+            const guided = await post('/improve/start', kai, { repo: REPO, ref: 'main', prompt: 'Guided current default', agent: 'claude-code', permission: 'edit' });
+            assert.equal(guided.status, 303, guided.text);
+            assert.equal(submits().at(-1).project, recent.id, old.id);
+            for (const [i, surface] of ['Account', 'Conductor'].entries()) {
+                listing.set(kai.subject, (rows) => listOk(withRole(i ? rows : rows.toReversed())));
+                const res = await start(surface, kai);
+                assert.equal(res.status, 201, res.text);
+                assert.equal(submits().at(-1).project, recent.id, surface);
+            }
+            assert.equal(projectsOf(kai).length, 3);
+        });
+
+        for (const surface of ['Account', 'Conductor']) {
+            for (const scenario of ['missing', 'lost role', 'archive repeatedly', 'eligible alternative', 'temporary re-list error', 'auth re-list denial', 'malformed initial list']) {
+                await check(surface + ': ' + scenario, async () => {
+                    const who = t.network.addUser((surface + '-' + scenario).replaceAll(' ', '-').toLowerCase());
+                    // Give Conductor a legitimate historical task, then archive its project. A later
+                    // successful list that excludes it must not be treated as an outage and fall back.
+                    const allowed = scenario === 'eligible alternative' || scenario === 'temporary re-list error';
+                    const historical = await start(surface, who);
+                    assert.equal(historical.status, 201, historical.text);
+                    const old = projectsOf(who)[0];
+                    old.archived_at = '2026-01-04T00:00:00Z';
+                    const alternative = scenario === 'eligible alternative'
+                        ? (await personProjects(who, ['Candidate']))[1] : null;
+                    const previous = projectsOf(who).length;
+                    const before = submits().length;
+                    listing.set(who.subject, (rows) => {
+                        if (scenario === 'malformed initial list') return { status: 200, body: {} };
+                        if (projectsOf(who).length === previous) return listOk(rows.filter(p => p.id === old.id));
+                        if (scenario === 'temporary re-list error') return { status: 503, body: { error: 'temporary' } };
+                        if (scenario === 'auth re-list denial') return { status: 403, body: { error: 'refused' } };
+                        if (scenario === 'lost role') return listOk(rows.map(p => p.id === old.id ? p : { ...p, role: 'developer' }));
+                        if (scenario === 'archive repeatedly') return listOk(rows.map(p => ({ ...p, archived_at: old.archived_at })));
+                        if (alternative) return listOk(rows.filter(p => p.id === old.id || p.id === alternative.id));
+                        return listOk(rows.filter(p => p.id === old.id));
+                    });
+                    const res = await start(surface, who);
+                    assert.equal(res.status, allowed ? 201 : surface === 'Account' ? 502 : 409, res.text.slice(0, 220));
+                    assert.equal(submits().length, before + Number(allowed), 'no unverified project gets a job');
+                    const creates = scenario === 'archive repeatedly' ? 3 : Number(scenario !== 'malformed initial list');
+                    assert.equal(projectsOf(who).length, previous + creates, 'retry only on confirmed archive and stay bounded');
+                    if (allowed) assert.equal(submits().at(-1).project, alternative?.id || projectsOf(who).at(-1).id);
+                });
+            }
+        }
+
+        await check('a simultaneous initial outage preserves Conductor fallback without sharing it into Account', async () => {
+            const who = t.network.addUser('initial-outage');
+            assert.equal((await start('Account', who)).status, 201);
+            const p = projectsOf(who)[0].id;
+            const before = submits().length;
+            listing.set(who.subject, () => ({ status: 503, body: { error: 'offline' } }));
+            const [conductor, account] = await Promise.all([start('Conductor', who), start('Account', who)]);
+            assert.equal(conductor.status, 201);
+            assert.equal(account.status, 502);
+            assert.equal(submits().length, before + 1);
+            assert.equal(submits().at(-1).project, p);
+            assert.equal(projectsOf(who).length, 1);
         });
 
         done();
