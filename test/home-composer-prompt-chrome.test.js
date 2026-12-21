@@ -115,6 +115,54 @@ async function readPrompt(p, width, phone, label, network) {
     return observed;
 }
 
+// Reproduce a late layout change without changing the viewport or waiting
+// for another suggestion to rotate. Focus keeps the existing hint on screen.
+async function checkLateLayout(p, network) {
+    const original = await p.evaluate(`(() => {
+        const ta = document.querySelector(${JSON.stringify(COMPOSER + ' textarea')});
+        const width = ta.style.maxWidth;
+        ta.style.maxWidth = '150px';
+        ta.focus({ preventScroll: true });
+        window.OVTrending.update(ta);
+        return width;
+    })()`);
+    try {
+        await h.eventually(async () => {
+            assert.ok(await p.evaluate(`(() => {
+                const ghost = document.querySelector(${JSON.stringify(COMPOSER + ' textarea + .ovt-ghost')});
+                return ghost?.getBoundingClientRect().width <= 150 && !!ghost.querySelector('.ovt-line.is-long');
+            })()`), 'desktop hint overflowed while its box was smaller');
+        });
+    } finally {
+        await p.evaluate(`document.querySelector(${JSON.stringify(COMPOSER + ' textarea')}).style.maxWidth = ${JSON.stringify(original)}`);
+    }
+    checkPrompt(await readPrompt(p, 1280, false, '1280 after layout grows', network), 1280, false, '1280 after layout grows');
+    await acceptPrompt(p, '1280 after layout grows');
+}
+
+async function acceptPrompt(p, label) {
+    const observed = await p.evaluate(`(() => {
+        const ta = document.querySelector(${JSON.stringify(COMPOSER + ' textarea')});
+        const term = ta.nextElementSibling.querySelector('.ovt-line:not(.is-out) .ovt-term').textContent;
+        ta.focus({ preventScroll: true });
+        return { term, picked: window.OVTrending.current(ta)?.query };
+    })()`);
+    assert.ok(observed.term, label + ': a real suggestion is displayed');
+    assert.strictEqual(observed.picked, observed.term, label + ': keyboard accepts the displayed suggestion');
+    for (const type of ['keyDown', 'keyUp']) {
+        await p.send('Input.dispatchKeyEvent', { type, key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 });
+    }
+    const chosen = await p.evaluate(`(() => {
+        const ta = document.querySelector(${JSON.stringify(COMPOSER + ' textarea')});
+        const value = ta.value;
+        ta.value = '';
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        ta.blur();
+        return value;
+    })()`);
+    assert.strictEqual(chosen, observed.term, label + ': the chosen suggestion is placed in the composer');
+}
+
 function checkPrompt(r, width, phone, label) {
     assert.strictEqual(r.w, width, `${label}: viewport width`);
     assert.ok(r.examples.length >= 3, `${label}: the prompt has examples (${r.examples.length})`);
@@ -151,6 +199,7 @@ function checkPrompt(r, width, phone, label) {
             await p.goto(t.base + '/', { maxMs: 20000 });
             assert.strictEqual(p.state.doc?.status, 200, 'mounted Codes homepage response');
             checkPrompt(await readPrompt(p, width, width === 390, `${width} initial`, network), width, width === 390, `${width} initial`);
+            await acceptPrompt(p, `${width} initial`);
             if (width === 390) {
                 // New session rebuilds the composer; the phone's short list must follow it.
                 const replaced = await p.evaluate(`(() => {
@@ -164,6 +213,7 @@ function checkPrompt(r, width, phone, label) {
                 assert.strictEqual(replaced, true, 'New session replaces the main composer');
                 checkPrompt(await readPrompt(p, 390, true, '390 after New session', network), 390, true, '390 after New session');
             } else {
+                await checkLateLayout(p, network);
                 // The desktop-only startup read must also complete locally; a phone never proves it.
                 await h.eventually(async () => {
                     assert.ok(network.seen.get('/api/frame/runs'), 'desktop runs read answered by the Frame fixture');
@@ -179,6 +229,6 @@ function checkPrompt(r, width, phone, label) {
             await p.close();
             await context.dispose();
         }
-        say('home-composer-prompt-chrome: 390 and 1280 animated prompt fits, follows New session and resizing');
+        say('home-composer-prompt-chrome: 390 and 1280 prompts fit and are selectable after late layout changes, New session and resizing');
     } finally { if (b) await b.close(); await t.close(); }
 })().catch((e) => { process.stderr.write(String(e.stack || e) + '\n'); process.exit(1); });
