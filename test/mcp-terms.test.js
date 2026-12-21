@@ -9,8 +9,8 @@
 const assert = require('assert');
 const http = require('http');
 const { check, done } = require('./helpers/boot');
-const { RUNNERS } = require('../bin/mcp.js');
-const { linkTerms } = require('../server/domain/terms');
+const { RUNNERS, TOOLS } = require('../bin/mcp.js');
+const { linkTerms, MAX_TEXT } = require('../server/domain/terms');
 
 const TERMS = [
     { id: 'connect', label: 'OpenVibe Connect', aliases: ['Connect'], url: 'https://connect.openvibe.link/', summary: 'Share one port with the people you pick', site: 'connect', kind: 'feature' },
@@ -144,6 +144,25 @@ const FILLER = 'The linker keeps one link every sixty words, so a longer text ca
             assert.strictEqual(second.ok, false, JSON.stringify(second));
             assert.strictEqual(second.text, src, 'an expired registry that cannot be read adds no link');
             await flaky.close();
+        });
+
+        await check('a text that is too big is refused, and the linker leaves it alone', async () => {
+            // One limit, not two: the schema says the same number the linker enforces.
+            const schema = TOOLS.find((t) => t.name === 'codes_link_terms');
+            assert.strictEqual(schema.inputSchema.properties.text.maxLength, MAX_TEXT, 'the schema and the linker share one limit');
+            const huge = 'Connect ' + 'x'.repeat(50_000);
+            const refused = await RUNNERS.codes_link_terms({ text: huge });
+            assert.strictEqual(refused.isError, true, JSON.stringify(refused));
+            assert.match(refused.content[0].text, /longer than 50000 characters/);
+            // And the linker itself never walks a text that big: it comes back as it was.
+            const direct = await linkTerms({ text: huge });
+            assert.strictEqual(direct.ok, false, JSON.stringify(direct));
+            assert.strictEqual(direct.text, huge, 'the text is unchanged');
+            assert.deepStrictEqual(direct.mentions, []);
+            // A text of exactly the limit is still taken.
+            const atLimit = 'x'.repeat(50_000);
+            const ok = answerOf(await RUNNERS.codes_link_terms({ text: atLimit }));
+            assert.strictEqual(ok.ok, true, JSON.stringify(ok).slice(0, 200));
         });
 
         await check('the tool refuses what its schema does not take', async () => {

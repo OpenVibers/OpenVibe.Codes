@@ -29,7 +29,7 @@ const os = require('os');
 const { auth, call } = require('./task');
 const { probe: probeLogins } = require('../engine/logins');
 const { createShip } = require('../server/domain/ship');
-const { linkTerms } = require('../server/domain/terms');
+const { linkTerms, MAX_TEXT } = require('../server/domain/terms');
 
 const APPROVAL_TIMEOUT_MS = Math.max(10_000, Number(process.env.APPROVAL_TIMEOUT_MS) || 15 * 60_000);
 const POLL_MS = 2500;
@@ -149,7 +149,7 @@ const TOOLS = [
         inputSchema: {
             type: 'object',
             properties: {
-                text: { type: 'string', description: 'The post or note, in Markdown (or HTML with format "html")' },
+                text: { type: 'string', maxLength: 50000, description: 'The post or note, in Markdown (or HTML with format "html")' },
                 format: { type: 'string', enum: ['markdown', 'html'], description: 'What the text is (default markdown)' },
                 self: { type: 'string', description: 'The term id or URL the page is about: it is never linked to itself' },
             },
@@ -398,6 +398,9 @@ async function linkTermsTool(args) {
     // term id or url of the page itself. Anything else is refused here, the way the schema says it is.
     if (typeof a.text !== 'string') return failed('the text must be a string');
     if (!a.text.trim()) return failed('say what the text is');
+    // The schema says how much text it takes (maxLength); the linker reads every line of it, so a text that is
+    // over the limit is refused here rather than walked.
+    if (a.text.length > MAX_TEXT) return failed('the text is longer than ' + MAX_TEXT + ' characters');
     if (a.format != null && a.format !== 'markdown' && a.format !== 'html') return failed('the format must be "markdown" or "html"');
     if (a.self != null && typeof a.self !== 'string') return failed('self must be the term id or the url of the page');
     return text(await linkTerms({ text: a.text, format: a.format, self: a.self }));

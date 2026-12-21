@@ -16,6 +16,7 @@ const TTL_MS = 10 * 60_000;        // a compiled matcher is good for ten minutes
 const RETRY_MS = 30_000;           // a registry that failed is not asked again straight away
 const DENSITY = 60;                // one link per ~60 words: the spacing the shared linker keeps
 const MAX_LINKS = 40;              // and never more than forty links in one text
+const MAX_TEXT = 50_000;           // and never more than fifty thousand characters in one text
 const compiled = new Map();        // registry url -> { matcher, version, at, failedAt }
 
 /** Where the registry lives. OPENVIBE_NETWORK_URL points the tool at another network (a test, a staging one). */
@@ -90,6 +91,10 @@ async function linkTerms(args, options) {
     const src = String(a.text == null ? '' : a.text);
     const format = a.format == null ? 'markdown' : (a.format === 'html' ? 'html' : (a.format === 'markdown' ? 'markdown' : null));
     if (!format) return { ok: false, format: String(a.format), text: src, mentions: [], note: 'the format must be "markdown" or "html"' };
+    // A text is bounded before it is walked: the linker reads every line and every segment of it, so a caller
+    // that hands in a huge one would make the server do that much work for it. A post that is too big is left
+    // alone, the way a post is never lost to a link.
+    if (src.length > MAX_TEXT) return { ok: false, format, text: src, mentions: [], note: 'the text is longer than ' + MAX_TEXT + ' characters; the text is unchanged' };
     const m = await matcher(opts.url || registryUrl(), opts);
     if (!m) return { ok: false, format, text: src, mentions: [], note: 'the term registry could not be read; the text is unchanged' };
     try {
@@ -253,4 +258,4 @@ function segments(line) {
     return parts;
 }
 
-module.exports = { linkTerms, matcher, registryUrl, linkMarkdown, isOurs, ourHosts };
+module.exports = { linkTerms, matcher, registryUrl, linkMarkdown, isOurs, ourHosts, MAX_TEXT };
