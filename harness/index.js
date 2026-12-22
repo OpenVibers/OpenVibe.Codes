@@ -266,7 +266,8 @@ function unfitFor(adapter, { permission, sandboxed }) {
     return `${adapter.name || adapter.id} has no edits-only mode: outside a sandbox it would run any command. Use --permission full, or run it on a paired machine`;
 }
 
-function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch, store = createStore({ env }), catalog = createHarnesses() } = {}) {
+function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch, store = createStore({ env }), catalog = createHarnesses(),
+    stallTimers = { setTimeout, clearTimeout } } = {}) {
     const adapters = adaptersFor(env);
 
     function agents() {
@@ -349,10 +350,10 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
                 let pending = null;           // the next() still in flight when the stall timer won the race
                 while (true) {
                     let timer;
-                    const quiet = new Promise((r) => { timer = setTimeout(() => r({ stalled: true }), stallMs); timer.unref?.(); });
+                    const quiet = new Promise((r) => { timer = stallTimers.setTimeout(() => r({ stalled: true }), stallMs); timer.unref?.(); });
                     if (!pending) pending = current.next();
                     const next = await Promise.race([pending, quiet]);
-                    clearTimeout(timer);
+                    stallTimers.clearTimeout(timer);
                     if (next.stalled) { if (!stalled) { stalled = true; current.cancel(); controller.abort(); } continue; }
                     pending = null;
                     if (next.done) break;

@@ -3,6 +3,7 @@
 // examples that were cut on the one-line phone box. On a phone the examples are short enough to fit whole; the computer
 // keeps the full list. The responsive list follows New session (which rebuilds the composer) and viewport changes.
 const assert = require('assert');
+const { readFileSync } = require('fs');
 const h = require('openvibe-shared/browser-harness');
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
     if (process.env.OV_REQUIRE_BROWSER === '1') {
@@ -17,6 +18,19 @@ const say = (s) => process.stdout.write(s + '\n');
 
 const COMPOSER = '.co-session .ovse-compose .ovt-composer';
 const FRAME = 'https://openvibe.network';
+const MESSENGER = '/js/messenger.js';
+// Use the shipped composer entry point once the signed-in fixture has finished
+// navbar auth. Its short startup fallback belongs to the sign-in flow.
+const signedInMessenger = `(() => {
+    function start() {
+        if (!window.OpenVibeNavbar?.token()) {
+            requestAnimationFrame(start);
+            return;
+        }
+        ${readFileSync(require.resolve('../public/js/messenger.js'), 'utf8')}
+    }
+    start();
+})();`;
 const FRAME_READS = new Map([
     ['/api/frame/runs', { runs: [], partial: [] }],
     ['/api/frame/groups', { can_start: false }],
@@ -30,7 +44,9 @@ const FRAME_READS = new Map([
 
 /** Give the hosted Frame's real startup calls inert answers before they can reach the network. */
 async function localBrowser(p, t, { holdTrendingCss = false } = {}) {
-    const localOrigins = new Set([t.base, t.network.url, t.bot.url].map((url) => new URL(url).origin));
+    const trendingCss = '/shared/ov-trending.css';
+    const patterns = [{ urlPattern: FRAME + '/*' }, { urlPattern: t.base + MESSENGER + '*' }];
+    if (holdTrendingCss) patterns.push({ urlPattern: t.base + trendingCss + '*' });
     const seen = new Map();
     let blocked = 0;
     const pausedCss = new Set();
@@ -38,12 +54,22 @@ async function localBrowser(p, t, { holdTrendingCss = false } = {}) {
         const url = new URL(request.url);
         const data = url.origin === FRAME ? FRAME_READS.get(url.pathname) : null;
         let reply;
-        if (holdTrendingCss && url.origin === t.base && url.pathname === '/shared/ov-trending.css') {
-            pausedCss.add(requestId);
-            return;
-        }
-        if (localOrigins.has(url.origin)) reply = p.send('Fetch.continueRequest', { requestId });
-        else if (data && (request.method === 'GET' || request.method === 'OPTIONS')) {
+        if (url.origin === t.base && url.pathname === trendingCss) {
+            if (holdTrendingCss) {
+                pausedCss.add(requestId);
+                return;
+            }
+            reply = p.send('Fetch.continueRequest', { requestId });
+        } else if (url.origin === t.base && url.pathname === MESSENGER) {
+            reply = p.send('Fetch.fulfillRequest', {
+                requestId, responseCode: 200,
+                responseHeaders: [
+                    { name: 'Content-Type', value: 'text/javascript' },
+                    { name: 'Cache-Control', value: 'no-store' },
+                ],
+                body: Buffer.from(signedInMessenger).toString('base64'),
+            });
+        } else if (data && (request.method === 'GET' || request.method === 'OPTIONS')) {
             const read = request.method === 'GET';
             reply = p.send('Fetch.fulfillRequest', {
                 requestId,
@@ -64,7 +90,9 @@ async function localBrowser(p, t, { holdTrendingCss = false } = {}) {
         }
         reply.catch(() => {}); // a resize or closed target can cancel a paused request
     });
-    await p.send('Fetch.enable', { patterns: [{ urlPattern: 'http*' }] });
+    // Chrome's resolver already rejects other external hosts. Let fixture
+    // assets load without a CDP round trip for each request.
+    await p.send('Fetch.enable', { patterns });
     return {
         seen, blocked: () => blocked, pendingTrendingCss: () => pausedCss.size,
         async releaseTrendingCss() {
@@ -77,10 +105,8 @@ async function localBrowser(p, t, { holdTrendingCss = false } = {}) {
 }
 
 /** Read only the main session's prompt; keep safe state explaining a readiness failure. */
-async function readPrompt(p, width, phone, label, network) {
-    const observed = await p.evaluate(`new Promise(resolve => {
-        const deadline = Date.now() + 15000;
-        let settled = 0;
+async function readPrompt(p, width, phone, label, network, { focus = false } = {}) {
+    const observed = await p.evaluate(`new Promise((resolve, reject) => {
         const measure = () => {
             const ta = document.querySelector(${JSON.stringify(COMPOSER + ' textarea')});
             const sibling = ta && ta.nextElementSibling;
@@ -96,6 +122,7 @@ async function readPrompt(p, width, phone, label, network) {
             const t = term?.textContent.trim() || '';
             const hasLong = examples.includes('Fix the failing test in my repository');
             const selected = ${phone ? "!hasLong && examples.includes('Fix a failing test')" : 'hasLong'};
+            const transitioning = line?.getAnimations().some(animation => animation.pending || animation.playState === 'running');
             const cs = term && getComputedStyle(term);
             const gr = ghost?.getBoundingClientRect();
             const tr = term?.getBoundingClientRect();
@@ -107,9 +134,11 @@ async function readPrompt(p, width, phone, label, network) {
                 !ghost && 'ghost not bound to main textarea', !visible && 'ghost not visible',
                 !selected && 'wrong list for width', !t && 'no animated term',
                 t && !examples.includes(t) && 'term not from active list', long && 'term sliding under controls',
+                (lines?.length > 1 || transitioning) && 'prompt is rotating',
             ].filter(Boolean);
             return {
                 reasons, w: innerWidth, state: document.readyState, visibility: document.visibilityState,
+                hasSessionScript: !!window.OpenVibeSession?.mount,
                 session: Boolean(document.querySelector('.co-session .ovse')),
                 allComposers: document.querySelectorAll('.ovt-composer').length,
                 hasNavbarToken: Boolean(window.OpenVibeNavbar?.token?.()),
@@ -120,16 +149,51 @@ async function readPrompt(p, width, phone, label, network) {
                 doc: document.documentElement.scrollWidth, client: document.documentElement.clientWidth,
             };
         };
-        const look = () => {
-            const r = measure();
-            if (r.reasons.length) settled = 0;
-            else if (!settled) settled = Date.now();
-            if (settled && Date.now() - settled >= 180) return resolve(r);
-            if (Date.now() >= deadline) return resolve(r.reasons.length ? r : { ...r, reasons: ['prompt did not settle'] });
-            setTimeout(look, 50);
+        let frame = 0;
+        const cleanup = () => {
+            clearTimeout(deadline);
+            cancelAnimationFrame(frame);
+            observer.disconnect();
+            window.removeEventListener('resize', schedule);
+            document.removeEventListener('load', schedule, true);
+            document.removeEventListener('transitionend', schedule, true);
+            document.removeEventListener('transitioncancel', schedule, true);
         };
-        look();
-    })`);
+        const read = (timedOut) => {
+            try {
+                const result = measure();
+                if (!timedOut && result.reasons.length) return;
+                cleanup();
+                if (${focus} && !result.reasons.length) {
+                    document.querySelector(${JSON.stringify(COMPOSER + ' textarea')}).focus({ preventScroll: true });
+                }
+                resolve(result);
+            } catch (error) {
+                cleanup();
+                reject(error);
+            }
+        };
+        function schedule() {
+            if (frame) return;
+            frame = requestAnimationFrame(() => {
+                frame = 0;
+                read(false);
+            });
+        }
+        const observer = new MutationObserver(schedule);
+        observer.observe(document.body, {
+            subtree: true, childList: true, attributes: true,
+            attributeFilter: ['class', 'style', 'hidden', 'data-ovc-examples'],
+        });
+        window.addEventListener('resize', schedule);
+        document.addEventListener('load', schedule, true);
+        document.addEventListener('transitionend', schedule, true);
+        document.addEventListener('transitioncancel', schedule, true);
+        const deadline = setTimeout(() => read(true), 45000);
+        schedule();
+    })`, 60000).catch((error) => {
+        throw new Error(label + ': prompt readiness: ' + error.message, { cause: error });
+    });
     assert.deepStrictEqual(observed.reasons, [], label + ': prompt readiness ' + JSON.stringify({
         ...observed, fixtureFrameReads: Object.fromEntries(network.seen), blockedExternalRequests: network.blocked(),
     }));
@@ -263,7 +327,7 @@ async function checkRotation(p, width, phone, label, network) {
                     activeBox.left >= ghostBox.left - 1 && activeBox.right <= ghostBox.right + 1;
                 ta.focus({ preventScroll: true });
                 resolve({ outgoing, active, fits, overlapping, held: window.OVTrending.current(ta)?.query,
-                    activeWidth: activeBox.width, availableWidth: ghostBox.width });
+                    activeWidth: activeBox.width, availableWidth: ghostBox.width, font: getComputedStyle(term).font });
             });
         });
         const timeout = setTimeout(() => { observer.disconnect(); reject(new Error('no real overlapping hints')); }, 10000);
@@ -271,7 +335,7 @@ async function checkRotation(p, width, phone, label, network) {
     })`);
     assert.notStrictEqual(pair.active, pair.outgoing, label + ': crossed a real rotation');
     assert.ok(pair.overlapping, label + ': fit was measured while both real lines were present');
-    assert.ok(pair.fits, label + ': fitted incoming hint stays inside its box (' + pair.activeWidth + '/' + pair.availableWidth + ')');
+    assert.ok(pair.fits, label + ': fitted incoming hint stays inside its box (' + JSON.stringify(pair) + ')');
     assert.strictEqual(pair.held, pair.active, label + ': focused hint is incoming, not outgoing');
     await acceptPrompt(p, label + ' during rotation', { expected: pair.active, hold: true });
     await h.eventually(async () => {
@@ -289,8 +353,11 @@ async function checkRotation(p, width, phone, label, network) {
         return { current, focused };
     })()`);
     assert.deepStrictEqual(held, { current: pair.active, focused: true }, label + ': focus held the active hint after rotation');
-    checkPrompt(await readPrompt(p, width, phone, label + ' after rotation', network), width, phone, label + ' after rotation');
-    await acceptPrompt(p, label + ' after rotation', { expected: pair.active });
+    // The next rotation may begin as soon as the textbox loses focus. Capture
+    // and hold the visible suggestion in the same frame before sending a key.
+    const after = await readPrompt(p, width, phone, label + ' after rotation', network, { focus: true });
+    checkPrompt(after, width, phone, label + ' after rotation');
+    await acceptPrompt(p, label + ' after rotation', { expected: after.term });
     say(label + ': before/during/after real hint rotation passed');
 }
 

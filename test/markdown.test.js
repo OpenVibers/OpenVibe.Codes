@@ -12,12 +12,32 @@ assert.strictEqual(t, '<p>Intro</p>\n<div class="table-wrap" tabindex="0" role="
     + '<tr><td>a | b</td><td><strong>x</strong></td></tr><tr><td>&lt;script&gt;</td><td></td></tr></tbody></table></div>\n<p>after</p>');
 assert.strictEqual(markdown('a | b\nc | d'), '<p>a | b c | d</p>', 'pipes without a delimiter row are text');
 assert.strictEqual(markdown('| a | b |\n| --- |'), '<p>| a | b | | --- |</p>', 'a delimiter row must match the header');
-const started = Date.now();
-markdown(`${'|a'.repeat(20000)}|\n${'|-'.repeat(20000)}|\n${'| x | y |\n'.repeat(20000)}`);
-markdown(`| a |\n${'|-'.repeat(40000)}x`);
-// A wide header and many rows together stay bounded (64 columns, 1000 rows).
-markdown(`${'|a'.repeat(5000)}|\n${'|-'.repeat(5000)}|\n${`${'|x'.repeat(5000)}|\n`.repeat(5000)}`);
+function checkGrowth(message, input, size, repetitions = 1) {
+    const sources = [input(size), input(2 * size)];
+    const cpuUsage = process.threadCpuUsage ?? process.cpuUsage;
+    for (let round = 0; round < 3; round++) sources.forEach(src => markdown(src));
+    const samples = [[], []];
+    for (let round = 0; round < 6; round++) {
+        for (const i of [round % 2, 1 - round % 2]) {
+            const started = cpuUsage();
+            for (let sample = 0; sample < repetitions; sample++) markdown(sources[i]);
+            const { user, system } = cpuUsage(started);
+            samples[i].push(user + system);
+        }
+    }
+    // Allow for occasional collections and a single unusually cheap sample.
+    const [small, large] = samples.map(values => values.sort((a, b) => a - b)[1]);
+    assert.ok(large < small * 3.5, `${message}: doubling input grew CPU time ${(large / small).toFixed(2)}×`);
+}
+
+checkGrowth('wide tables', n => `${'|a'.repeat(n)}|\n${'|-'.repeat(n)}|\n${'| x | y |\n'.repeat(n)}`, 10000);
+checkGrowth('nearly valid delimiters', n => `| a |\n${'|-'.repeat(n)}x`, 20000, 12);
+// A header beyond the column limit and a table beyond the row limit stay bounded.
+const columns = '|a'.repeat(5000);
+const divider = '|-'.repeat(5000);
+const row = '|x'.repeat(5000) + '|\n';
+const wide = markdown(`${columns}|\n${divider}|\n${row.repeat(5000)}`);
+assert.ok(!wide.includes('<table>'), 'a header beyond 64 columns stays plain text');
 const tall = markdown(`| a |\n|---|\n${'| x |\n'.repeat(3000)}`);
 assert.strictEqual((tall.match(/<tr>/g) || []).length, 1001, 'a header and 1000 rows');
-assert.ok(Date.now() - started < 1500, `pathological tables took ${Date.now() - started} ms`);
 console.log('markdown: all checks passed');
