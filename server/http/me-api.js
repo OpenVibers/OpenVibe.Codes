@@ -22,6 +22,7 @@ const { http, validate } = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
 const { parseArgs } = require('../../harness/job');
 const { createRunTasks, TERMINAL } = require('../domain/run-tasks');
+const { coalesced, eligible, projectList, selectDefault } = require('../domain/default-project');
 const { summarize } = require('../domain/task-summary');
 const { corsOpenVibe } = require('./openvibe-origins');
 const start = require('./start');
@@ -31,7 +32,6 @@ const LIST_LIMIT = 50;
 
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const TASK = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
-const DELEGABLE = new Set(['owner', 'admin']);
 
 function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, userSettings = null, actorLimits, tasks = null, github = null, approvals = null, repoPicker = null, forge = null, homes = null, actorTasks = null, log = console }) {
     const r = asyncRouter();
@@ -67,30 +67,37 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         try { return new URL(origin).origin === new URL(config.baseUrl).origin; } catch { return false; }
     };
 
-    /** The person's projects they may run jobs in (owner or admin, not archived), from Network with their own token. */
-    async function projectsOf(req, res) {
-        const list = await sso.asViewer(req, res, async (token) => {
+    /** The person's projects as Network lists them, from Network with their own token. */
+    async function projectsRaw(req, res) {
+        return await sso.asViewer(req, res, async (token) => {
             const out = await fetch(`${config.networkInternalUrl}/api/v1/projects`, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
             if (out.status === 401) { const e = new Error('expired'); e.status = 401; throw e; }
-            if (!out.ok) throw new Error(`Network answered ${out.status} for the projects`);
-            return (await out.json()).projects || [];
+            if (!out.ok) throw Object.assign(new Error(`Network answered ${out.status} for the projects`), { status: out.status });
+            return projectList(await out.json());
         });
-        return list.filter((p) => DELEGABLE.has(p.role) && !p.archived_at).map((p) => ({ id: p.id, name: p.name }));
     }
 
+    /** The person's projects they may run jobs in (owner or admin, not archived). */
+    async function projectsOf(req, res) {
+        return eligible(await projectsRaw(req, res)).map((p) => ({ id: p.id, name: p.name }));
+    }
+
+    // Account and Conductor share the same in-flight selection, but not Conductor's legacy fallback.
     async function ensureProject(req, res) {
-        const projects = await projectsOf(req, res);
-        if (projects.length) return projects[0].id;
-        const created = await sso.asViewer(req, res, async (token) => {
-            const out = await fetch(`${config.networkInternalUrl}/api/v1/projects`, {
-                method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-                body: JSON.stringify({ name: 'My code' }), signal: AbortSignal.timeout(8000),
-            });
-            if (out.status === 401) { const e = new Error('expired'); e.status = 401; throw e; }
-            if (!out.ok) throw new Error(`Network answered ${out.status}`);
-            return out.json();
-        });
-        return created.id;
+        const result = await coalesced(req.viewer?.subject, () => selectDefault(
+            () => projectsRaw(req, res),
+            () => sso.asViewer(req, res, async (token) => {
+                const out = await fetch(`${config.networkInternalUrl}/api/v1/projects`, {
+                    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+                    body: JSON.stringify({ name: 'My code' }), signal: AbortSignal.timeout(8000),
+                });
+                if (out.status === 401) { const e = new Error('expired'); e.status = 401; throw e; }
+                if (!out.ok) throw new Error(`Network answered ${out.status}`);
+                return out.json();
+            }),
+        ));
+        if (result.error) throw result.error;
+        return result.id;
     }
 
     const own = async (req, id) => {

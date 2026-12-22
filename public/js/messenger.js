@@ -128,15 +128,44 @@
     var list = phone ? PHONE_EXAMPLES : LONG_EXAMPLES;
     var sig = phone ? 'phone' : 'wide';
     if (!force && host.__ovPromptSig === sig) return true;
-    T.attach(ta, { items: function () { return list; }, chips: true, prefix: '' });
+    var current = force && host.__ovPromptSig === sig && typeof T.current === 'function' && T.current(ta);
+    var i = current ? list.indexOf(current.query) : -1;
+    var items = i > 0 ? list.slice(i).concat(list.slice(0, i)) : list;
+    T.attach(ta, { items: function () { return items; }, chips: true, prefix: '' });
     if (ta.form) ta.form.dataset.ovcExamples = JSON.stringify(list);
     host.__ovPromptSig = sig;
     return true;
   }
   function setupResponsivePrompt(host) {
     var tries = 0;
+    var observedGhost = null, lastWidth = 0, watchedCss = null;
+    // Shared can fit the term before the ghost reaches its final width. Refit
+    // at the new width, even if focus is holding the current suggestion still.
+    var resize = typeof ResizeObserver === 'function' ? new ResizeObserver(function (entries) {
+      if (!host.isConnected) { resize.disconnect(); return; }
+      var entry = entries[0];
+      if (!entry || entry.target !== observedGhost || entry.contentRect.width <= 0 || entry.contentRect.width === lastWidth) return;
+      lastWidth = entry.contentRect.width;
+      attempt(true);
+    }) : null;
     function attempt(force) {
-      if (applyPromptExamples(host, force)) return;
+      if (applyPromptExamples(host, force)) {
+        var ghost = host.isConnected && host.querySelector('textarea[data-ov-trending="own"] + .ovt-ghost');
+        // Its link can arrive after the first fit even when the ghost's width
+        // did not change: before the CSS, the inline line has no client width.
+        var css = ghost && document.getElementById('ov-trending-css');
+        if (css && css !== watchedCss && !css.sheet) {
+          watchedCss = css;
+          css.addEventListener('load', function () { if (host.isConnected) attempt(true); }, { once: true });
+        }
+        if (resize && ghost !== observedGhost) {
+          resize.disconnect();
+          observedGhost = ghost;
+          lastWidth = 0;
+          if (ghost) resize.observe(ghost);
+        }
+        return;
+      }
       if (tries++ < 200) setTimeout(function () { attempt(false); }, 40);
     }
     attempt(false);

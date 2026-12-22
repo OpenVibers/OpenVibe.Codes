@@ -9,7 +9,10 @@
  * candidates. The token is never written into the page, and no note text is ever logged.
  *
  *   GET  /memory             the page: the sources, then one tab (notes, disagree, suggested, profile, reads, import)
- *   POST /memory/import/preview  an export zip or pasted memory list, parsed by the store into a preview
+ *   POST /memory/import/preview  an export zip or pasted memory list, parsed by the store into a preview;
+ *                                answers 303 to a GET page held until the draft expires (post/redirect/get, so the
+ *                                uploading page's script can navigate to the preview; refresh and back work)
+ *   GET  /memory/import/preview/:token  that preview, to the person who uploaded it, until it expires
  *   POST /memory/import/:id/commit  the candidates the person ticked, and the draft is gone
  *   GET  /memory/remove      what one source's removal would take away, and the one form that does it
  *   POST /memory/remove      everything from one source, gone (the store's own delete)
@@ -26,6 +29,7 @@
  * only script on the site is the one the other workspace pages already load.
  */
 
+const crypto = require('crypto');
 const express = require('express');
 const { asyncRouter } = require('./router');
 const { esc } = require('../render/html');
@@ -119,6 +123,7 @@ const problemWord = (e) => PROBLEMS[String((e && e.code) || '')] || 'Your memory
 /** The store's own ids: a note is a mem_ ULID. Anything else is not a note and never reaches the store. */
 const NOTE_ID = /^mem_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SOURCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+const IMPORT_ID = /^mimp_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
 
@@ -131,6 +136,49 @@ function createMemoryRoutes(ctx, kit) {
         type: ['multipart/form-data', 'application/zip', 'application/x-zip-compressed', 'application/octet-stream'],
         limit: '25mb',
     });
+    // The XHR follows the POST's 303 before navigating; showing and refreshing must not spend the draft.
+    const previewStash = new Map();
+    const EMPTY_PREVIEW_TTL = 2 * 60 * 60 * 1000;  // a no-notes answer has no draft or deadline in AI
+    function removePreview(token) {
+        const hit = previewStash.get(token);
+        if (hit) clearTimeout(hit.timer);
+        previewStash.delete(token);
+    }
+    function stashPreview(owner, out) {
+        const draft = out?.import;
+        if (!owner || !Array.isArray(draft?.items)) return null;
+        const now = Date.now();
+        const empty = draft.id === null && draft.expires_at === null && draft.items.length === 0;
+        const expiresAt = empty ? now + EMPTY_PREVIEW_TTL
+            : IMPORT_ID.test(draft.id) && typeof draft.expires_at === 'string' ? Date.parse(draft.expires_at) : NaN;
+        // AI accepts a draft at the exact expiry millisecond but not after it.
+        if (!Number.isFinite(expiresAt) || expiresAt < now) return null;
+        for (const [key, hit] of previewStash) if (hit.expiresAt < now) removePreview(key);
+        const token = crypto.randomBytes(18).toString('base64url');
+        const hit = { out, owner, expiresAt };
+        previewStash.set(token, hit);
+        const expire = () => {
+            const remaining = expiresAt - Date.now() + 1;
+            if (remaining <= 0) return removePreview(token);
+            hit.timer = setTimeout(expire, Math.min(remaining, 0x7fffffff));
+            hit.timer.unref?.();
+        };
+        expire();
+        return token;
+    }
+    /** AI has confirmed that this owner's draft is gone. End every showing of it. */
+    function invalidatePreview(owner, importId) {
+        for (const [token, hit] of previewStash) {
+            if (hit.owner === owner && hit.out.import.id === importId) removePreview(token);
+        }
+    }
+    function peekPreview(token) {
+        const hit = previewStash.get(token);
+        if (!hit) return null;
+        if (Date.now() > hit.expiresAt) { removePreview(token); return null; }
+        return hit;
+    }
+
     const importUpload = (req, res, next) => importBody(req, res, (err) => {
         if (!err) return next();
         return back(req, res, 'import', '', err.type === 'entity.too.large'
@@ -278,6 +326,7 @@ function createMemoryRoutes(ctx, kit) {
         const from = sourceName(draft.provider || '');
         const summary = draft.summary || {};
         const items = Array.isArray(draft.items) ? draft.items : [];
+        res.set('Cache-Control', 'no-store');
         if (!items.length) {
             return page(req, res, title, wrap(head + flash(req)
                 + '<section class="c4-card"><h2>No notes found</h2>'
@@ -701,33 +750,52 @@ function createMemoryRoutes(ctx, kit) {
 
 
     // Memory M3: the export is forwarded untouched to the store, which parses, redacts and holds a sealed draft.
-    // The answer is shown once; nothing is kept until the person ticks and submits the preview form.
+    // Nothing is kept until the person ticks and submits the preview form.
     router.post('/memory/import/preview', importUpload, async (req, res) => {
         if (refuse(req, res)) return;
         if (!Buffer.isBuffer(req.body) || !req.body.length) return back(req, res, 'import', '', 'Choose an export file or paste an answer first.');
         try {
             const out = await withToken(req, res, (token) => memory.preview(token, { body: req.body, contentType: req.get('content-type') || '' }));
-            return previewPage(req, res, out);
+            const preview = stashPreview(String(viewer(req) || ''), out);
+            if (!preview) return back(req, res, 'import', '', 'That preview is no longer here. Drop the export again.');
+            return res.redirect(303, '/memory/import/preview/' + preview);
         } catch (e) {
             return back(req, res, 'import', '', problemWord(e));
         }
     });
 
+    // The showing: only the person who uploaded gets it, until it expires. Ownership is checked before
+    // anything is shown, and a foreign visit spends nothing.
+    router.get('/memory/import/preview/:token', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        const hit = peekPreview(String(req.params.token || ''));
+        if (!hit || String(viewer(req) || '') !== hit.owner) {
+            return back(req, res, 'import', '', 'That preview is no longer here. Drop the export again.');
+        }
+        return previewPage(req, res, hit.out);
+    });
+
     router.post('/memory/import/:id/commit', form, async (req, res) => {
         if (refuse(req, res)) return;
         const id = String(req.params.id || '');
-        if (!/^mimp_[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) return back(req, res, 'import', '', 'That preview is no longer here.');
+        if (!IMPORT_ID.test(id)) return back(req, res, 'import', '', 'That preview is no longer here.');
         const body = req.body || {};
+        const owner = String(viewer(req) || '');
         try {
             if (String(body.action || '') === 'discard') {
                 await withToken(req, res, (token) => memory.discard(token, id));
+                invalidatePreview(owner, id);
                 return back(req, res, 'import', 'Nothing was kept.');
             }
             const keep = body.keep == null ? [] : Array.isArray(body.keep) ? body.keep : [body.keep];
             const out = await withToken(req, res, (token) => memory.commit(token, id, keep));
+            invalidatePreview(owner, id);
             return back(req, res, 'import', 'Kept ' + out.kept + (out.kept === 1 ? ' note' : ' notes')
                 + (out.left_out ? '; ' + out.left_out + ' left out.' : '.'));
         } catch (e) {
+            if ((e?.status === 410 && e.code === 'import.expired') || (e?.status === 404 && e.code === 'import.not_found')) {
+                invalidatePreview(owner, id);
+            }
             return back(req, res, 'import', '', problemWord(e));
         }
     });
