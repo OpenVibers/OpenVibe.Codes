@@ -20,7 +20,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const { collectProof } = require('../engine/proof');
-const { createCheckpoints, toolPaths, restoreReceipt, handoffPlan, safeName } = require('./checkpoints');
+const { createCheckpoints, toolPaths, restoreReceipt, privateStore, safeName } = require('./checkpoints');
 const { runCheck } = require('./goal-check');
 const { boundedEvidence } = require('../engine/goal');
 const { validatePlan } = require('../engine/model-plan');
@@ -497,14 +497,93 @@ async function changes(dir, since = null) {
 }
 
 /**
- * W1-R01: the name an unfinished attempt's clone is held under on its machine when no receipt could be saved for it,
- * in the job's temporary folder: `codes-held-<task>-<run>`. The name says which task it belongs to; it is never a path.
+ * W1-R01: the name an unfinished attempt's clone is held under when no receipt could be saved for it, in the recovery
+ * store's `held/` folder: `codes-held-<task>-<run>`. The name says which task it belongs to; it is never a path.
  */
 const heldPrefix = (taskId) => `codes-held-${safeName(taskId)}-`;
 const heldNameOf = (taskId, value) => (taskId && typeof value === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(value)
     && value.startsWith(heldPrefix(taskId)) && value.length > heldPrefix(taskId).length ? value : null);
 /** The ref a held clone keeps the commit its first attempt started from in, so a later receipt still sits on it. */
 const HELD_BASE = 'refs/codes/held/base';
+
+/** A path as the file system resolves it (symlinks followed), for a folder that may not exist yet. */
+function realPath(p) {
+    const rest = [];
+    let head = path.resolve(p);
+    for (;;) {
+        try { return path.join(fs.realpathSync(head), ...rest); } catch {
+            const up = path.dirname(head);
+            if (up === head) return path.resolve(p);
+            rest.unshift(path.basename(head));
+            head = up;
+        }
+    }
+}
+const within = (root, p) => {
+    const rel = path.relative(root, p);
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
+
+/**
+ * W1-R01: the recovery store (OPENVIBE_CODES_RECOVERY_DIR), only where unfinished work outlives the job and stays its
+ * owner's alone. Anything else turns recovery off for the job (`{ store: null, reason }`), so no result ever says work
+ * is kept where it is not:
+ * - never in the job's temporary folder, which goes with the job;
+ * - in a Link job (OPENVIBE_JOB_ID), only inside the person's persistent sandbox (OPENVIBE_SANDBOX): the Link removes
+ *   the job's /tmp, home and working folder when it ends and its root is read-only, so the sandbox is the one place
+ *   that outlives it, and it is that person's alone (made 0700 for them by the Link);
+ * - a plain folder of this user's, owner-only before anything goes into it (privateStore); a symlink is refused.
+ * Unset, recovery is off as it always was, and nothing is said (`{ store: null, reason: null }`).
+ */
+function recoveryStore(env, tmp) {
+    const set = env.OPENVIBE_CODES_RECOVERY_DIR;
+    if (!set) return { store: null, reason: null };
+    const off = (reason) => ({ store: null, reason });
+    if (!path.isAbsolute(set)) return off('the recovery folder is not an absolute path');
+    const store = path.resolve(set);
+    const real = realPath(store);
+    if (within(realPath(tmp), real)) return off('the recovery folder is in the job\'s temporary folder, which goes when the job ends');
+    if (env.OPENVIBE_JOB_ID) {
+        if (!env.OPENVIBE_SANDBOX || !path.isAbsolute(env.OPENVIBE_SANDBOX)) return off('this job has no persistent sandbox that outlives it');
+        const box = realPath(env.OPENVIBE_SANDBOX);
+        if (real === box || !within(box, real)) return off('the recovery folder is not in the person\'s persistent sandbox');
+    }
+    try {
+        privateStore(store);
+    } catch (e) {
+        return off(e && e.code === 'checkpoint.receipt' ? String(e.message).replace(/^checkpoint: /, '') : 'the recovery folder could not be made');
+    }
+    return { store, reason: null };
+}
+
+/**
+ * A copy of a clone (its .git, tracked, untracked and ignored files), checked before it counts: the same commit and the
+ * same changes as the original. A Link job's /tmp is a file system of its own, so a clone moves to the store by copy.
+ */
+async function copyClone(from, to) {
+    fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false, preserveTimestamps: true });
+    const state = async (cwd) => `${await headOf(cwd)}\n${await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd })}`;
+    if (await state(from) !== await state(to)) throw new Error('the copy of the clone does not match it');
+}
+
+/**
+ * W1-R01: hold a clone no receipt could be written for in the recovery store (`held/<name>/repo`), so the next attempt
+ * of its task works in it. It is written under a hidden name and renamed into place only once the copy checks out.
+ */
+async function holdClone(work, store, name) {
+    const root = privateStore(path.join(store, 'held'));
+    const target = path.join(root, name);
+    if (fs.existsSync(target)) throw new Error('already held');
+    const part = path.join(root, `.${name}.part`);
+    fs.rmSync(part, { recursive: true, force: true });
+    fs.mkdirSync(part, { mode: 0o700 });
+    try {
+        await copyClone(work, path.join(part, 'repo'));
+        fs.renameSync(part, target);
+    } finally {
+        fs.rmSync(part, { recursive: true, force: true });
+    }
+}
 
 /** The commit a folder is at, or null (not a repository, or no commit yet). */
 async function headOf(dir) {
@@ -892,42 +971,60 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
     let codeModeRun = null;
     const conductorRestores = [];
     const putBack = () => { if (codeModeRun) codeModeRun.cleanup(); while (conductorRestores.length) { try { conductorRestores.pop()(); } catch { /* best effort */ } } };
-    // W1-R01: unfinished work outlives the scratch clone only through a verified receipt in this machine's private
-    // store. Off unless OPENVIBE_CODES_RECOVERY_DIR is set; nothing is pushed or sent anywhere.
-    const store = job.kind === 'code' && env.OPENVIBE_CODES_RECOVERY_DIR ? env.OPENVIBE_CODES_RECOVERY_DIR : null;
+    // W1-R01: unfinished work outlives the scratch clone only through a verified receipt, or the clone held, in a
+    // recovery store that outlives the job and is its owner's alone (recoveryStore). Off unless
+    // OPENVIBE_CODES_RECOVERY_DIR is set, and off for a job where that folder would not outlive it; nothing is pushed or
+    // sent anywhere.
+    const recovery = job.kind === 'code' ? recoveryStore(env, tmp) : { store: null, reason: null };
+    const store = recovery.store;
     let checkpoints = null;
     // The commit the agent started from and the checkpoints' run name, for a receipt taken after the checkpoints failed.
     let startHead = null;
     let checkpointRun = null;
-    // An earlier attempt of this task whose work is held in its clone on a machine (no receipt could be saved): this
-    // attempt works in that clone, or waits. It never starts over in a fresh one while that work is elsewhere.
+    // An earlier attempt of this task whose work is held in the recovery store (no receipt could be saved): this
+    // attempt works in a copy of that clone, or waits. It never starts over in a fresh one while that work is elsewhere.
     const held = job.kind === 'code' && job.recovery && job.recovery.state === 'held' ? job.recovery : null;
     let heldBase = null;
+    // The held clone this attempt took over: claimed (moved to the store's `taken/`), and removed only once this
+    // attempt's work is accounted for; otherwise put back under its name.
+    let taken = null;
     const recoveredWork = () => !!(result.recovered && (result.recovered.state === 'restored' || result.recovered.state === 'reused'));
     try {
         let adapterOptions = null;
         if (job.kind === 'code' && held) {
             const name = heldNameOf(job.taskId, held.clone);
-            const from = name ? path.join(tmp, name) : null;
-            const plan = !job.taskId ? { action: 'wait', reason: 'no task' }
-                : !name ? { action: 'wait', reason: 'nothing names the clone the work is held in' }
-                    : handoffPlan({ workspace: path.join(from, 'repo') });
-            if (plan.action === 'reuse') {
-                // The task's own repository, as the clone was made for it: another one's clone is never worked in.
-                const origin = (await git(['remote', 'get-url', 'origin'], { cwd: path.join(from, 'repo') }).catch(() => '')).trim();
-                if (origin !== job.repo) Object.assign(plan, { action: 'wait', reason: 'the held clone is of another repository' });
+            const wait = (reason) => {
+                result.recovered = { state: 'pending', reason };
+                throw new Error(`The earlier attempt's work is not on this machine (${reason}); this attempt waits`);
+            };
+            if (!job.taskId) wait('no task');
+            if (!name) wait('nothing names the clone the work is held in');
+            if (!store) wait('recovery is off on this machine');
+            let from = null;
+            try { from = path.join(privateStore(path.join(store, 'held')), name); } catch { wait('the held clone is not on this machine'); }
+            if (!fs.existsSync(path.join(from, 'repo', '.git'))) wait('the held clone is not on this machine');
+            // The task's own repository, as the clone was made for it: another one's clone is never worked in.
+            const origin = (await git(['remote', 'get-url', 'origin'], { cwd: path.join(from, 'repo') }).catch(() => '')).trim();
+            if (origin !== job.repo) wait('the held clone is of another repository');
+            // Where the task's work started: everything since it (the earlier attempts' commits too) is the work.
+            heldBase = (await git(['rev-parse', '--verify', '-q', HELD_BASE], { cwd: path.join(from, 'repo') }).catch(() => '')).trim() || null;
+            if (!heldBase) wait('the held clone does not say where its work started');
+            // Claimed in one rename, so two attempts can never both take it; then worked in as a copy, so the held
+            // clone stays whole until this attempt's work is saved, held or finished.
+            let claimed = null;
+            try {
+                claimed = path.join(privateStore(path.join(store, 'taken')), name);
+                if (fs.existsSync(claimed)) throw new Error('already taken');
+                fs.renameSync(from, claimed);
+            } catch { wait('the held clone could not be taken over'); }
+            try {
+                await copyClone(path.join(claimed, 'repo'), work);
+            } catch {
+                fs.rmSync(work, { recursive: true, force: true });
+                try { fs.renameSync(claimed, from); } catch { /* it stays claimed, still whole */ }
+                wait('the held clone could not be taken over');
             }
-            if (plan.action === 'reuse') {
-                // Taken over whole (one rename, so two attempts can never both take it): it is this attempt's clone now.
-                try { fs.renameSync(path.join(from, 'repo'), work); } catch { plan.action = 'wait'; plan.reason = 'the held clone could not be taken over'; }
-            }
-            if (plan.action !== 'reuse') {
-                result.recovered = { state: 'pending', reason: plan.action === 'wait' && plan.reason === 'no receipt' ? 'the held clone is not on this machine' : plan.reason };
-                throw new Error(`The earlier attempt's work is not on this machine (${result.recovered.reason}); this attempt waits`);
-            }
-            fs.rmSync(from, { recursive: true, force: true });
-            heldBase = (await git(['rev-parse', '--verify', '-q', HELD_BASE], { cwd: work }).catch(() => '')).trim() || null;
-            startHead = heldBase;
+            taken = { name, from, claimed };
             result.recovered = { state: 'reused' };
             say({ t: 'step', text: 'Picked up the earlier attempt\'s clone, held on this machine' });
         }
@@ -1073,10 +1170,11 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                 say({ t: 'step', text: `Code mode: the agent works in scripts${strict ? '' : ' beside its own tools'} (${permission})` });
             }
         }
-        // The commit the agent starts from: what it changes is measured from here, committed by it or not.
-        const startedAt = job.kind === 'code' ? await headOf(work) : null;
-        // A held clone's receipt sits on the commit its first attempt started from, as a fresh clone's would.
-        startHead = heldBase || startedAt;
+        // The commit the agent starts from: what it changes is measured from here, committed by it or not. In a held
+        // clone taken over, that is where the task's first attempt started: the earlier attempts' commits are part of
+        // the work, reported, published and saved with it, never taken for the branch it started from.
+        const startedAt = job.kind === 'code' ? (heldBase || await headOf(work)) : null;
+        startHead = startedAt;
         const run = job.plan ? {
             runId: job.taskId || 'plan',
             async *[Symbol.asyncIterator]() {
@@ -1244,47 +1342,59 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         say({ t: 'note', text: result.error });
     } finally {
         putBack();
-        let keep = false;
+        // Whether this attempt's work is accounted for (finished, saved or held anew): only then does a held clone it
+        // took over go; otherwise that clone is put back under its name, the earlier work whole.
+        let accounted = result.ok && !result.error;
         if (job.recovery && !recoveredWork()) {
             // The earlier attempt's work was not picked up, so it still lives only in its receipt or its held clone:
             // that goes on to the next attempt as it came, and this attempt's empty clone never stands in for it.
             const reason = (result.recovered && result.recovered.reason) || 'not restored';
             const name = held ? heldNameOf(job.taskId, held.clone) : null;
             result.recovery = held ? { state: 'pending', reason, ...(name ? { held: name } : {}) } : { state: 'pending', reason, receipt: job.recovery };
-        } else if ((store || (result.recovered && result.recovered.state === 'reused')) && !result.ok && fs.existsSync(path.join(work, '.git'))) {
-            // A clone taken over from a held one is held again if its work cannot be saved, recovery on or off now.
-            let reason = 'no durable receipt could be written';
-            try {
-                // Only a task's own receipt can be resumed: a job without a task id keeps its clone instead.
-                if (!job.taskId) { reason = 'the job names no task, so no receipt could be resumed'; throw new Error(reason); }
-                // Checkpoints that failed (or never started) are tried once more now, on the commit the agent started
-                // from: the clone is about to go, and this is the last chance to save what is in it.
-                if (!checkpoints) checkpoints = createCheckpoints({ cwd: work, task: job.taskId, run: env.OPENVIBE_JOB_ID || checkpointRun || `run_${started.toString(36)}`, ...(startHead ? { base: startHead } : {}) });
-                // The latest tree, or no receipt: an older checkpoint must never stand in for the work.
-                if (!checkpoints.capture('handoff')) throw new Error('no room for a last checkpoint');
-                result.recovery = { state: 'saved', receipt: checkpoints.saveReceipt(store) };
-                say({ t: 'note', level: 'info', text: `The unfinished work is saved for the next attempt (checkpoint ${result.recovery.receipt.n})` });
-            } catch {
-                // No durable receipt: keep the checkout (only it) where it is, private to this user, rather than lose it.
-                result.recovery = { state: 'pending', reason };
-                keep = fs.existsSync(path.join(work, '.git'));
-                for (const name of keep ? fs.readdirSync(dir) : []) if (name !== 'repo') fs.rmSync(path.join(dir, name), { recursive: true, force: true });
-                // Held under its task's name (the folder stays 0700, as mkdtemp made it), so the next attempt of the
-                // same task works in it rather than starting over; the result names it, the site passes the name on.
-                if (keep && job.taskId) {
+        } else if (store && !result.ok && fs.existsSync(path.join(work, '.git'))) {
+            if (!job.taskId) {
+                // Only a task's own work can be resumed: a job without a task id has nothing to save it for.
+                result.recovery = { state: 'off', reason: 'the job names no task, so its work could not be resumed' };
+            } else {
+                try {
+                    // Checkpoints that failed (or never started) are tried once more now, on the commit the agent
+                    // started from: the clone is about to go, and this is the last chance to save what is in it.
+                    if (!checkpoints) checkpoints = createCheckpoints({ cwd: work, task: job.taskId, run: env.OPENVIBE_JOB_ID || checkpointRun || `run_${started.toString(36)}`, ...(startHead ? { base: startHead } : {}) });
+                    // The latest tree, or no receipt: an older checkpoint must never stand in for the work.
+                    if (!checkpoints.capture('handoff')) throw new Error('no room for a last checkpoint');
+                    result.recovery = { state: 'saved', receipt: checkpoints.saveReceipt(store) };
+                    accounted = true;
+                    say({ t: 'note', level: 'info', text: `The unfinished work is saved for the next attempt (checkpoint ${result.recovery.receipt.n})` });
+                } catch {
+                    // No receipt: the clone itself is held in the same store, under its task's name, so the next
+                    // attempt of the task works in it rather than starting over; the result names it, the site passes
+                    // the name on.
                     const name = `${heldPrefix(job.taskId)}${safeName(checkpointRun || env.OPENVIBE_JOB_ID || `run_${started.toString(36)}`)}`;
                     try {
-                        if (startHead) await git(['update-ref', HELD_BASE, startHead], { cwd: work });
-                        if (fs.existsSync(path.join(tmp, name))) throw new Error('already held');
-                        fs.renameSync(dir, path.join(tmp, name));
-                        result.recovery.held = name;
-                    } catch { /* it stays where it is, still kept; the next attempt waits for it */ }
+                        if (!startHead) throw new Error('no start commit');
+                        await git(['update-ref', HELD_BASE, startHead], { cwd: work });
+                        await holdClone(work, store, name);
+                        result.recovery = { state: 'pending', reason: 'no durable receipt could be written', held: name };
+                        accounted = true;
+                        say({ t: 'note', level: 'warning', text: 'No receipt could be written for the unfinished work; its clone is held on this machine for the next attempt' });
+                    } catch {
+                        result.recovery = taken
+                            ? { state: 'pending', reason: 'this attempt\'s work could not be saved; the earlier attempt\'s is still held', held: taken.name }
+                            : { state: 'off', reason: 'the unfinished work could not be saved or held' };
+                    }
                 }
-                say({ t: 'note', level: 'warning', text: `The unfinished work could not be saved; ${keep ? 'the clone is kept on this machine' : 'there is no clone to keep'}` });
             }
+        } else if (recovery.reason && !result.ok && job.kind === 'code') {
+            result.recovery = { state: 'off', reason: recovery.reason };
+        }
+        // Said, never pretended: with recovery off only the bounded patch carries the work on, as without it.
+        if (result.recovery && result.recovery.state === 'off') say({ t: 'note', level: 'warning', text: `The unfinished work is not kept for the next attempt: ${result.recovery.reason}` });
+        if (taken) {
+            if (accounted) fs.rmSync(taken.claimed, { recursive: true, force: true });
+            else { try { fs.renameSync(taken.claimed, taken.from); } catch { /* it stays claimed, still whole */ } }
         }
         result.duration_ms = Date.now() - started;
-        if (!keep) fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(dir, { recursive: true, force: true });
     }
     result.lines = LINES;
     result.log = sessionLog(log);

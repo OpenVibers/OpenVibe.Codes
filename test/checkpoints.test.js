@@ -269,14 +269,13 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             assert.strictEqual(first.recovery.state, 'saved', JSON.stringify(first.recovery));
             assert.deepStrictEqual(fs.readdirSync(tmp), [], 'the scratch clone is gone once the receipt is verified');
 
-            // A job that names no task cannot have its receipt resumed: no receipt, and the clone stays.
+            // A job that names no task cannot have its work resumed: recovery is off for it, said, and nothing is
+            // written under a fallback name.
             const saved = fs.readdirSync(store).sort();
             const nameless = await job({ agent: 'codex', task_id: undefined });
-            assert.deepStrictEqual(nameless.recovery, { state: 'pending', reason: 'the job names no task, so no receipt could be resumed' });
+            assert.deepStrictEqual(nameless.recovery, { state: 'off', reason: 'the job names no task, so its work could not be resumed' });
             assert.deepStrictEqual(fs.readdirSync(store).sort(), saved, 'no receipt under a fallback name');
-            const [namelessClone] = fs.readdirSync(tmp);
-            assert.ok(fs.readFileSync(path.join(tmp, namelessClone, 'repo', 'img.bin')).equals(BINARY));
-            fs.rmSync(path.join(tmp, namelessClone), { recursive: true, force: true });
+            assert.deepStrictEqual(fs.readdirSync(tmp), []);
 
             const second = await job({ agent: 'claude-code', recovery: first.recovery.receipt });
             assert.strictEqual(second.recovered.state, 'restored', JSON.stringify(second.recovered));
@@ -290,20 +289,17 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             // The receipt that was not picked up goes on to the next attempt as it came; no empty one replaces it.
             assert.deepStrictEqual(stale.recovery, { state: 'pending', reason: 'stale', receipt: { ...first.recovery.receipt, bytes: 1 } });
 
-            // No durable storage: pending, and the clone with the work stays on this machine, held under its task's name.
+            // No durable storage: recovery is off for the job, said so, and nothing claims the work is kept.
             fs.writeFileSync(path.join(dir, 'flat'), 'x');
             const lost = await job({ agent: 'codex' }, { ...env, OPENVIBE_CODES_RECOVERY_DIR: path.join(dir, 'flat', 'store') });
-            const [kept] = fs.readdirSync(tmp);
-            assert.deepStrictEqual(lost.recovery, { state: 'pending', reason: 'no durable receipt could be written', held: kept });
-            assert.ok(kept.startsWith(`codes-held-${TASK}-`), kept);
-            assert.deepStrictEqual(fs.readdirSync(path.join(tmp, kept)), ['repo']);
-            assert.ok(fs.readFileSync(path.join(tmp, kept, 'repo', 'img.bin')).equals(BINARY));
+            assert.deepStrictEqual(lost.recovery, { state: 'off', reason: 'the recovery folder could not be made' });
+            assert.deepStrictEqual(fs.readdirSync(tmp), []);
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
         }
     });
 
-    await check('a job whose checkpoints failed at the start still saves its work, or keeps the clone (W1-R01)', async () => {
+    await check('a job whose checkpoints failed at the start still saves its work, or says it is not kept (W1-R01)', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-rcpt-off-'));
         const repo = path.join(dir, 'repo');
         const tmp = path.join(dir, 'tmp');
@@ -354,25 +350,108 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             assert.ok(seen && seen.equals(BINARY), 'the binary file came back byte for byte');
             assert.strictEqual(second.ok, true);
 
-            // No durable storage either: pending, and the clone with the work stays.
+            // No durable storage either: recovery is off for the job, and said so.
             fs.writeFileSync(path.join(dir, 'flat'), 'x');
             const lost = await job(broken, {}, { ...env, OPENVIBE_CODES_RECOVERY_DIR: path.join(dir, 'flat', 'store') });
-            const [kept] = fs.readdirSync(tmp);
-            assert.ok(kept, 'the clone is kept');
-            assert.deepStrictEqual(lost.recovery, { state: 'pending', reason: 'no durable receipt could be written', held: kept });
-            assert.ok(fs.readFileSync(path.join(tmp, kept, 'repo', 'img.bin')).equals(BINARY));
+            assert.deepStrictEqual(lost.recovery, { state: 'off', reason: 'the recovery folder could not be made' });
+            assert.deepStrictEqual(fs.readdirSync(tmp), []);
         } finally {
             putTmpBack();
             fs.rmSync(dir, { recursive: true, force: true });
         }
     });
 
-    await check('work no receipt could be written for is held: the next attempt works in that clone or waits, never starts over (W1-R01)', async () => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-held-job-'));
+    /**
+     * A git that refuses to write a bundle while `marker` exists: the recovery store is there, owner-only and durable,
+     * but no receipt can be written into it (a full disk, a git that fails), so the clone itself must be held.
+     */
+    const bundleRefuser = (bin, marker) => fs.writeFileSync(path.join(bin, 'git'), `#!${process.execPath}
+const fs = require('fs');
+const { spawnSync } = require('child_process');
+const args = process.argv.slice(2);
+if (args[0] === 'bundle' && args[1] === 'create' && fs.existsSync(${JSON.stringify(marker)})) { console.error('no room'); process.exit(1); }
+const r = spawnSync(${JSON.stringify(execFileSync('which', ['git'], { encoding: 'utf8' }).trim())}, args, { stdio: 'inherit' });
+process.exit(r.status === null ? 1 : r.status);
+`, { mode: 0o755 });
+
+    await check('recovery is on only in a store that outlives the job and is its owner\'s alone; anywhere else it is off (W1-R01)', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-rcpt-life-'));
         const repo = path.join(dir, 'repo');
         const bin = path.join(dir, 'bin');
         const tmp = path.join(dir, 'tmp');
-        [repo, bin, tmp].forEach((p) => fs.mkdirSync(p));
+        const box = path.join(dir, 'sandbox');
+        [repo, bin, tmp, box].forEach((p) => fs.mkdirSync(p));
+        fs.writeFileSync(path.join(repo, 'a.js'), 'const a = 1;\n');
+        git(repo, ['init', '-q']);
+        git(repo, ['add', '-A']);
+        git(repo, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']);
+        fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+const fs = require('fs');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'cx-l' }));
+fs.writeFileSync('img.bin', Buffer.from(${JSON.stringify([...BINARY])}));
+console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'You have hit your usage limit.' } }));
+process.exit(1);
+`, { mode: 0o755 });
+        const env = {
+            ...process.env, PATH: `${bin}:${path.dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim())}`,
+            OPENVIBE_CODES_HOME: path.join(dir, 'home'), OPENVIBE_CODES_ALLOW_FILE_REPO: '1',
+            DEEPSEEK_API_KEY: '', OPENVIBE_AI_TOKEN: '', OPENVIBE_APP_ID: '', OPENVIBE_APP_SECRET: '',
+        };
+        delete env.OPENVIBE_JOB_ID;
+        delete env.OPENVIBE_SANDBOX;
+        const job = async (e) => {
+            let doc = null;
+            await runJob({ input: JSON.stringify({ kind: 'code', repo: pathToFileURL(repo).href, prompt: 'Work', task_id: TASK, agent: 'codex' }),
+                harness: createHarness({ env: e }), env: e, tmp, emit: () => {}, writeResult: (d) => { doc = d; } });
+            return doc;
+        };
+        // Everything a Link job's sandbox gives it besides its person's sandbox goes when the job ends: its TMPDIR, its
+        // HOME and its working folder are one temporary folder, and its root is read-only.
+        const link = { ...env, OPENVIBE_JOB_ID: 'job_life', OPENVIBE_SANDBOX: box };
+        try {
+            for (const [e, reason, where] of [
+                [{ ...env, OPENVIBE_CODES_RECOVERY_DIR: path.join(tmp, 'store') }, 'the recovery folder is in the job\'s temporary folder, which goes when the job ends', path.join(tmp, 'store')],
+                [{ ...env, OPENVIBE_JOB_ID: 'job_life', OPENVIBE_CODES_RECOVERY_DIR: path.join(dir, 'store') }, 'this job has no persistent sandbox that outlives it', path.join(dir, 'store')],
+                [{ ...link, OPENVIBE_CODES_RECOVERY_DIR: path.join(dir, 'store') }, 'the recovery folder is not in the person\'s persistent sandbox', path.join(dir, 'store')],
+                [{ ...link, OPENVIBE_CODES_RECOVERY_DIR: box }, 'the recovery folder is not in the person\'s persistent sandbox', null],
+                [{ ...env, OPENVIBE_CODES_RECOVERY_DIR: 'store' }, 'the recovery folder is not an absolute path', null],
+            ]) {
+                const off = await job(e);
+                assert.strictEqual(off.ok, false);
+                assert.deepStrictEqual(off.recovery, { state: 'off', reason }, reason);
+                assert.ok(off.log.some((l) => l.t === 'note' && l.text === `The unfinished work is not kept for the next attempt: ${reason}`), 'said, not pretended');
+                if (where) assert.ok(!fs.existsSync(where), 'nothing was written where it would not outlive the job');
+                assert.deepStrictEqual(fs.readdirSync(tmp), [], 'and no clone is left behind as if it were kept');
+            }
+            // A store reached through a link into the job's temporary folder is in it all the same.
+            fs.symlinkSync(tmp, path.join(dir, 'via'));
+            const via = await job({ ...env, OPENVIBE_CODES_RECOVERY_DIR: path.join(dir, 'via', 'store') });
+            assert.strictEqual(via.recovery.state, 'off');
+            assert.ok(!fs.existsSync(path.join(tmp, 'store')));
+
+            // In the person's persistent sandbox, a Link job's receipt is saved there, owner-only.
+            const store = path.join(box, 'codes', 'recovery');
+            const kept = await job({ ...link, OPENVIBE_CODES_RECOVERY_DIR: store });
+            assert.strictEqual(kept.recovery.state, 'saved', JSON.stringify(kept.recovery));
+            assert.strictEqual(fs.statSync(store).mode & 0o777, 0o700);
+            assert.deepStrictEqual(fs.readdirSync(store), [kept.recovery.receipt.file]);
+
+            // Recovery left unset: nothing changes and nothing is said, as before.
+            const unset = await job(env);
+            assert.strictEqual(unset.recovery, undefined);
+            assert.ok(!unset.log.some((l) => /not kept for the next attempt/.test(l.text || '')));
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    await check('work no receipt could be written for is held in the recovery store: the next attempt works in it or waits (W1-R01)', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-held-job-'));
+        const repo = path.join(dir, 'repo');
+        const bin = path.join(dir, 'bin');
+        const gitBin = path.join(dir, 'gitbin');
+        const tmp = path.join(dir, 'tmp');
+        [repo, bin, gitBin, tmp].forEach((p) => fs.mkdirSync(p));
         fs.writeFileSync(path.join(repo, 'a.js'), 'const a = 1;\n');
         git(repo, ['init', '-q']);
         git(repo, ['add', '-A']);
@@ -380,6 +459,8 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
         const origin = git(repo, ['rev-parse', 'HEAD']);
         const ran = path.join(dir, 'claude-ran');
         const seen = path.join(dir, 'seen-log');
+        const refuse = path.join(dir, 'refuse-bundles');
+        bundleRefuser(gitBin, refuse);
         // Codex works and hits its limit; on its first turn it also commits (work that exists only in this clone).
         fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
 const fs = require('fs');
@@ -402,61 +483,165 @@ const out = (o) => console.log(JSON.stringify(o));
 out({ type: 'system', subtype: 'init', session_id: 'cl-h', model: 'fake-claude' });
 out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on', session_id: 'cl-h' });
 `, { mode: 0o755 });
-        fs.writeFileSync(path.join(dir, 'flat'), 'x');
+        const store = path.join(dir, 'store');
         const env = {
             ...process.env, PATH: `${bin}:${path.dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim())}`,
-            OPENVIBE_CODES_HOME: path.join(dir, 'home'), OPENVIBE_CODES_ALLOW_FILE_REPO: '1', OPENVIBE_CODES_RECOVERY_DIR: path.join(dir, 'flat', 'store'),
+            OPENVIBE_CODES_HOME: path.join(dir, 'home'), OPENVIBE_CODES_ALLOW_FILE_REPO: '1', OPENVIBE_CODES_RECOVERY_DIR: store,
             DEEPSEEK_API_KEY: '', OPENVIBE_AI_TOKEN: '', OPENVIBE_APP_ID: '', OPENVIBE_APP_SECRET: '',
         };
+        delete env.OPENVIBE_JOB_ID;
+        const pathWas = process.env.PATH;
         const job = async (args, e = env) => {
             let doc = null;
-            await runJob({ input: JSON.stringify({ kind: 'code', repo: pathToFileURL(repo).href, prompt: 'Work', task_id: TASK, ...args }),
-                harness: createHarness({ env: e }), env: e, tmp, emit: () => {}, writeResult: (d) => { doc = d; } });
+            process.env.PATH = `${gitBin}:${pathWas}`;
+            try {
+                await runJob({ input: JSON.stringify({ kind: 'code', repo: pathToFileURL(repo).href, prompt: 'Work', task_id: TASK, ...args }),
+                    harness: createHarness({ env: e }), env: e, tmp, emit: () => {}, writeResult: (d) => { doc = d; } });
+            } finally { process.env.PATH = pathWas; }
             return doc;
         };
         const claudeRuns = () => (fs.existsSync(ran) ? fs.readFileSync(ran, 'utf8').split('\n').filter(Boolean).length : 0);
         try {
-            // The receipt cannot be written: the clone is held, private, under a name the result carries.
+            // The receipt cannot be written: the clone is held in the recovery store (which outlives the job), private,
+            // under a name the result carries. Nothing is left in the job's temporary folder, which goes with the job.
+            fs.writeFileSync(refuse, '');
             const first = await job({ agent: 'codex' });
             assert.strictEqual(first.ok, false);
             const name = first.recovery.held;
             assert.ok(name && name.startsWith(`codes-held-${TASK}-`), JSON.stringify(first.recovery));
-            assert.deepStrictEqual(fs.readdirSync(tmp), [name]);
-            assert.strictEqual(fs.statSync(path.join(tmp, name)).mode & 0o777, 0o700);
+            assert.deepStrictEqual(first.recovery, { state: 'pending', reason: 'no durable receipt could be written', held: name });
+            assert.deepStrictEqual(fs.readdirSync(tmp), []);
+            assert.deepStrictEqual(fs.readdirSync(path.join(store, 'held')), [name]);
+            assert.strictEqual(fs.statSync(path.join(store, 'held')).mode & 0o777, 0o700);
+            assert.strictEqual(fs.statSync(path.join(store, 'held', name)).mode & 0o777, 0o700);
+            const heldRepo = path.join(store, 'held', name, 'repo');
+            assert.ok(fs.readFileSync(path.join(heldRepo, 'img.bin')).equals(BINARY));
+            assert.strictEqual(git(heldRepo, ['rev-parse', 'refs/codes/held/base']), origin);
 
-            // Not the held clone (another machine, another name, another task, or no name): the attempt waits, runs no
-            // agent, starts nothing fresh, and carries the work's whereabouts on. The held clone is untouched.
-            for (const [args, reason] of [
+            // Not the held clone (another name, another task, no name, another repository, or a machine where recovery is
+            // off): the attempt waits, runs no agent, starts nothing fresh, and carries the work's whereabouts on. The
+            // held clone is untouched.
+            const { OPENVIBE_CODES_RECOVERY_DIR: _set, ...noStore } = env;
+            for (const [args, reason, e] of [
                 [{ recovery: { state: 'held', clone: `codes-held-${TASK}-elsewhere` } }, 'the held clone is not on this machine'],
                 [{ recovery: { state: 'held', clone: name }, task_id: OTHER }, 'nothing names the clone the work is held in'],
                 [{ recovery: { state: 'held', clone: null } }, 'nothing names the clone the work is held in'],
                 [{ recovery: { state: 'held', clone: name }, repo: pathToFileURL(path.join(dir, 'nope')).href }, 'the held clone is of another repository'],
+                [{ recovery: { state: 'held', clone: name } }, 'recovery is off on this machine', noStore],
             ]) {
-                const waited = await job({ agent: 'claude-code', ...args });
+                const waited = await job({ agent: 'claude-code', ...args }, e);
                 assert.strictEqual(waited.ok, false);
                 assert.match(waited.error, /waits/);
                 assert.deepStrictEqual(waited.recovered, { state: 'pending', reason }, JSON.stringify(args));
                 const carried = args.task_id ? null : args.recovery.clone;
                 assert.deepStrictEqual(waited.recovery, { state: 'pending', reason, ...(carried ? { held: carried } : {}) });
                 assert.strictEqual(claudeRuns(), 0, 'no agent ran over a fresh clone');
-                assert.deepStrictEqual(fs.readdirSync(tmp), [name]);
+                assert.deepStrictEqual(fs.readdirSync(path.join(store, 'held')), [name]);
+                assert.deepStrictEqual(fs.readdirSync(tmp), []);
             }
 
-            // On its machine the next attempt takes the held clone over and works in it; when it fails again with a
-            // store that works now, the work is saved as a receipt on the commit the first attempt started from.
-            const second = await job({ agent: 'codex', recovery: { state: 'held', clone: name } }, { ...env, OPENVIBE_CODES_RECOVERY_DIR: path.join(dir, 'store') });
+            // The next attempt takes the held clone over and works in it; when it fails again and a receipt can be
+            // written now, the work is saved on the commit the first attempt started from, and the held clone goes.
+            fs.rmSync(refuse);
+            const second = await job({ agent: 'codex', recovery: { state: 'held', clone: name } });
             assert.deepStrictEqual(second.recovered, { state: 'reused' });
             assert.strictEqual(second.recovery.state, 'saved', JSON.stringify(second.recovery));
             assert.strictEqual(second.recovery.receipt.base, origin, 'the receipt sits on the clone\'s start, not the agent\'s commit');
-            assert.deepStrictEqual(fs.readdirSync(tmp), [], 'the held clone was taken over, and is gone once saved');
+            assert.deepStrictEqual(fs.readdirSync(path.join(store, 'held')), []);
+            assert.deepStrictEqual(fs.readdirSync(path.join(store, 'taken')), [], 'the claimed clone is gone once its work is saved');
+            assert.deepStrictEqual(fs.readdirSync(tmp), []);
 
             // A fresh clone restores both attempts' work, the committed edit and the binary file included.
-            const third = await job({ agent: 'claude-code', recovery: second.recovery.receipt }, { ...env, OPENVIBE_CODES_RECOVERY_DIR: path.join(dir, 'store') });
+            const third = await job({ agent: 'claude-code', recovery: second.recovery.receipt });
             assert.strictEqual(third.recovered.state, 'restored', JSON.stringify(third.recovered));
             assert.strictEqual(third.ok, true);
             assert.deepStrictEqual(third.files.map((f) => f.path).sort(), ['a.js', 'img.bin', 'log.txt']);
             assert.strictEqual(fs.readFileSync(seen, 'utf8'), 'turn\nturn\n');
         } finally {
+            process.env.PATH = pathWas;
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    await check('a held clone\'s earlier commits are part of the work: reported, published and kept with what comes after (W1-R01)', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-held-done-'));
+        const repo = path.join(dir, 'repo');
+        const bin = path.join(dir, 'bin');
+        const gitBin = path.join(dir, 'gitbin');
+        const tmp = path.join(dir, 'tmp');
+        [repo, bin, gitBin, tmp].forEach((p) => fs.mkdirSync(p));
+        fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n');
+        git(repo, ['init', '-q']);
+        git(repo, ['add', '-A']);
+        git(repo, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']);
+        const refuse = path.join(dir, 'refuse-bundles');
+        const addB = path.join(dir, 'add-b');
+        bundleRefuser(gitBin, refuse);
+        // Codex commits a.txt (its only work, committed, so nothing is left uncommitted) and hits its limit.
+        fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+const fs = require('fs');
+const { execFileSync } = require('child_process');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'cx-d' }));
+fs.writeFileSync('a.txt', 'a\\n');
+execFileSync('git', ['add', 'a.txt']);
+execFileSync('git', ['-c', 'user.name=a', '-c', 'user.email=a@a', 'commit', '-qm', 'dummy a.txt']);
+console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'You have hit your usage limit.' } }));
+process.exit(1);
+`, { mode: 0o755 });
+        // Claude finishes: with no edits of its own, or adding b.txt.
+        fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
+const fs = require('fs');
+if (fs.existsSync(${JSON.stringify(addB)})) fs.writeFileSync('b.txt', 'b\\n');
+const out = (o) => console.log(JSON.stringify(o));
+out({ type: 'system', subtype: 'init', session_id: 'cl-d', model: 'fake-claude' });
+out({ type: 'result', subtype: 'success', is_error: false, result: 'done', session_id: 'cl-d' });
+`, { mode: 0o755 });
+        const store = path.join(dir, 'store');
+        const env = {
+            ...process.env, PATH: `${bin}:${path.dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim())}`,
+            OPENVIBE_CODES_HOME: path.join(dir, 'home'), OPENVIBE_CODES_ALLOW_FILE_REPO: '1', OPENVIBE_CODES_RECOVERY_DIR: store,
+            DEEPSEEK_API_KEY: '', OPENVIBE_AI_TOKEN: '', OPENVIBE_APP_ID: '', OPENVIBE_APP_SECRET: '', GITHUB_TOKEN: '',
+        };
+        delete env.OPENVIBE_JOB_ID;
+        const pathWas = process.env.PATH;
+        const job = async (args) => {
+            let doc = null;
+            process.env.PATH = `${gitBin}:${pathWas}`;
+            try {
+                await runJob({ input: JSON.stringify({ kind: 'code', repo: pathToFileURL(repo).href, prompt: 'Work', task_id: TASK, ...args }),
+                    harness: createHarness({ env }), env, tmp, emit: () => {}, writeResult: (d) => { doc = d; } });
+            } finally { process.env.PATH = pathWas; }
+            return doc;
+        };
+        const heldAfterFirst = async () => {
+            fs.writeFileSync(refuse, '');
+            const first = await job({ agent: 'codex' });
+            fs.rmSync(refuse);
+            assert.strictEqual(first.recovery.state, 'pending', JSON.stringify(first.recovery));
+            assert.deepStrictEqual(first.files.map((f) => f.path), ['a.txt'], 'the commit is the first attempt\'s work');
+            return first.recovery.held;
+        };
+        try {
+            // Finished without edits of its own: the earlier commit is still the work, so it is reported, the patch
+            // carries it and the publication is tried (here it answers that it only pushes to github.com).
+            const name = await heldAfterFirst();
+            const done = await job({ agent: 'claude-code', recovery: { state: 'held', clone: name }, push: { pull_request: false } });
+            assert.deepStrictEqual(done.recovered, { state: 'reused' });
+            assert.strictEqual(done.ok, true);
+            assert.deepStrictEqual(done.files.map((f) => f.path), ['a.txt']);
+            assert.match(done.patch, /\+\+\+ b\/a\.txt/);
+            assert.ok(done.push, 'the publication was tried, with the earlier attempt\'s commit in it');
+            assert.deepStrictEqual(done.push, { pushed: false, reason: 'push is for github.com repositories' });
+            assert.deepStrictEqual(fs.readdirSync(path.join(store, 'held')), []);
+
+            // Adding b.txt on the retry: both files are the work, the earlier commit's and the new one.
+            fs.writeFileSync(addB, '');
+            const again = await heldAfterFirst();
+            const more = await job({ agent: 'claude-code', recovery: { state: 'held', clone: again } });
+            assert.strictEqual(more.ok, true);
+            assert.deepStrictEqual(more.files.map((f) => f.path).sort(), ['a.txt', 'b.txt']);
+        } finally {
+            process.env.PATH = pathWas;
             fs.rmSync(dir, { recursive: true, force: true });
         }
     });

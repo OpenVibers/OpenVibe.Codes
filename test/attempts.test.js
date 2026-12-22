@@ -424,7 +424,7 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             }
         });
 
-        await check('work held in its clone (no receipt) is never started over: every follow-up names the clone or waits (W1-R01)', async () => {
+        await check('work held in its clone (no receipt) is never started over; with recovery off nothing waits (W1-R01)', async () => {
             const lastArgs = () => calls.filter((c) => c[0] === 'submit').slice(-1)[0][1].args;
             const submitted = () => calls.filter((c) => c[0] === 'submit').length;
             const patch = 'diff --git a/cache.js b/cache.js\nnew file mode 100644\n--- /dev/null\n+++ b/cache.js\n@@ -0,0 +1 @@\n+module.exports = new Map();\n';
@@ -454,11 +454,30 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             assert.deepStrictEqual(lastArgs().recovery, { state: 'held', clone });
             assert.strictEqual(lastArgs().base_patch, undefined);
 
-            // Pending with nothing that says where: the next attempt is told so, and waits rather than starting fresh.
-            const other = await startTask('Another one.');
-            await endAttempt(other, { state: 'failed', result: { ...lost, recovery: { state: 'pending', reason: 'no durable receipt could be written' } }, error: 'usage limit reached' });
-            assert.deepStrictEqual(lastArgs().recovery, { state: 'held', clone: null });
-            assert.strictEqual(lastArgs().base_patch, undefined);
+            // Recovery off for the attempt (no store on that machine that outlives the job), or a result that names
+            // neither a receipt nor a held clone: nothing can find that work, so the retry and the owner's Continue
+            // carry on as recovery off always did, and never wait for it.
+            for (const recovery of [
+                { state: 'off', reason: 'the recovery folder is in the job\'s temporary folder, which goes when the job ends' },
+                { state: 'pending', reason: 'no durable receipt could be written' },
+                { state: 'pending', reason: 'no durable receipt could be written', held: null },
+            ]) {
+                const other = await startTask('Another one.');
+                before = submitted();
+                await endAttempt(other, { state: 'failed', result: { ...lost, recovery }, error: 'usage limit reached' });
+                assert.strictEqual(submitted(), before + 1, 'the engine carried the task on');
+                assert.strictEqual(lastArgs().recovery, undefined, JSON.stringify(recovery));
+                assert.strictEqual(lastArgs().task_id, other);
+                for (let i = 0; i < 6 && !(await rowOf(other)).outcome; i++) {
+                    before = submitted();
+                    await endAttempt(other, { state: 'failed', result: { ...lost, recovery }, error: 'usage limit reached' });
+                    if (submitted() > before) assert.strictEqual(lastArgs().recovery, undefined);
+                }
+                assert.ok((await rowOf(other)).outcome, 'the task ended');
+                assert.strictEqual((await call('POST', `/tasks/${other}/continue`, { body: { note: 'Finish it.' } })).status, 200);
+                assert.strictEqual(lastArgs().recovery, undefined, 'the owner\'s Continue does not wait either');
+                assert.strictEqual(lastArgs().base_patch, patch, 'it carries the work on as the diff, as recovery off always did');
+            }
 
             // Recovery off on that machine (no recovery in the result): the retry is as before, with no recovery.
             const legacy = await startTask('A third one.');

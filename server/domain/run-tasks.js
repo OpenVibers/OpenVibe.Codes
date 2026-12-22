@@ -76,9 +76,12 @@ const presentRoleRuns = (value) => (asArray(value) || []).slice(0, 30).map((run)
  *
  * - A receipt (names and hashes of a bundle on that machine, never a path): passed back as it is; the job restores it
  *   or waits.
- * - Work that is `saved` or `pending` without a receipt that can be passed on: the work is held in its clone on that
- *   machine. The next attempt is told which (`{ state: 'held', clone }`, a name, never a path) and works in that clone
- *   or waits; it never starts over in a fresh clone while the work is somewhere else.
+ * - Work held in its clone in that machine's recovery store (no receipt could be written): the next attempt is told
+ *   which (`{ state: 'held', clone }`, a name, never a path) and works in that clone or waits; it never starts over in
+ *   a fresh clone while the work is somewhere else.
+ * - Nothing that says where the work is (recovery `off`: no store that outlives the job on that machine, or an old
+ *   result that names neither): recovery is off for the next attempt too, which carries on from the bounded diff as
+ *   it always did, rather than wait for work nothing can find.
  */
 function recoveryOf(result) {
     const recovery = result && typeof result.recovery === 'object' && result.recovery && !Array.isArray(result.recovery) ? result.recovery : null;
@@ -86,7 +89,7 @@ function recoveryOf(result) {
     const receipt = recovery.receipt;
     if (receipt && typeof receipt === 'object' && !Array.isArray(receipt) && JSON.stringify(receipt).length <= 4096) return receipt;
     const clone = typeof recovery.held === 'string' && /^codes-held-[A-Za-z0-9._-]{1,200}$/.test(recovery.held) ? recovery.held : null;
-    return { state: 'held', clone };
+    return clone ? { state: 'held', clone } : null;
 }
 
 /** The job's result document (harness/job.js) as codes.task@1's `result`, or undefined. */
@@ -1328,8 +1331,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             ...(plan.effort ? { effort: plan.effort } : {}),
             // The work so far. An unfinished attempt that saved a recovery receipt (harness/job.js, W1-R01) is picked
             // up from it whole, binary files and long diffs included; the receipt holds every earlier turn's changes
-            // too, and the job restores it only into a clean clone, so the diff is not sent beside it. One whose work
-            // could not be saved is picked up from the clone it is held in, or the attempt waits. Otherwise the last
+            // too, and the job restores it only into a clean clone, so the diff is not sent beside it. One whose receipt
+            // could not be written is picked up from the clone held in the same store, or the attempt waits. Otherwise the last
             // turn's diff (against the branch the task started from); a diff cut to fit the result channel would not
             // apply, so it is not sent.
             ...(recovery ? { recovery } : plan.basePatch ? { base_patch: plan.basePatch } : {}),

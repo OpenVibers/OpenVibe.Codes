@@ -59,25 +59,41 @@ authored, the failed run still carrying its diffs) runs in the same file against
 The clone and its refs go when a job ends, so an unfinished job's work would otherwise survive only as the bounded
 `patch` text, which cuts long diffs and cannot carry binary bytes. With `OPENVIBE_CODES_RECOVERY_DIR` set on the
 machine, a code job that ends without `ok` takes one more checkpoint (`handoff`) and writes it as a git bundle into that
-folder, on top of the commit the run started from. The folder is owner-only before anything goes into it: it is made
-0700, an existing one of this user's is tightened to 0700, and a symlink, a file or another user's folder is refused.
+folder, on top of the commit the run started from.
+
+The folder must outlive the job and be its owner's alone, or recovery is off for that job. It is never in the job's
+temporary folder (followed through symlinks). In a Link job (`OPENVIBE_JOB_ID`), the Link removes the job's `/tmp`, home
+and working folder when it ends and the job's root is read-only, so the folder must lie inside the person's persistent
+sandbox (`OPENVIBE_SANDBOX`, 0700 and theirs alone), never be the sandbox itself, and a job with no sandbox has no
+recovery. The folder is owner-only before anything goes into it: it is made 0700, an existing one of this user's is
+tightened to 0700, and a symlink, a file or another user's folder is refused. When any of this fails the result says so,
+`recovery: { state: 'off', reason }`, with a note, and nothing claims the work is kept: the clone goes and the bounded
+patch carries the work on, as without recovery. A job that names no task (`task_id`) is `off` too, since nothing could
+resume its work. Left unset, nothing changes and nothing is said.
+
 The bundle file is created by the job itself, new and 0600, before git writes a byte into it (git writes the bundle to
 its standard output), so it is never readable by others, not even mid-write. A receipt is only read back from such a
-store and file (otherwise `not private`). The bundle is read back and its sha256
-checked before the clone is removed; the result's `recovery` is `{ state: 'saved', receipt }` with names and hashes,
-never a path. If no receipt can be written or verified, `recovery` is `{ state: 'pending', held }` and the clone (only it)
-stays on the machine instead of being removed, held in the job's temporary folder (0700) under the name `held`
-(`codes-held-<task>-<run>`, a name, never a path). Checkpoints that failed earlier in the run are tried once more at that
-point (on the commit the agent started from), so a checkpoint failure never removes the only copy of the work. A job
-that names no task (`task_id`) saves no receipt, since none could be resumed: its recovery is `pending` and the clone
-stays. Nothing is pushed or sent anywhere; the folder's retention is the machine owner's.
+store and file (otherwise `not private`). The bundle is read back and its sha256 checked before the clone is removed;
+the result's `recovery` is `{ state: 'saved', receipt }` with names and hashes, never a path. Checkpoints that failed
+earlier in the run are tried once more at that point (on the commit the agent started from).
 
-The next attempt of a task whose work is held is told which clone (`recovery: { state: 'held', clone }`) and works in
-it (taken over whole, if it is on that machine and of the task's repository), or waits without running an agent and
-carries the same name on. The site never starts a fresh attempt while the work is held: a result that is `saved` or
-`pending` without a receipt it can pass on always sends this. With recovery off, or after an attempt that finished,
-nothing changes: the follow-up carries the bounded diff as before. A taken-over clone that fails again is saved as a
-receipt on the commit its first attempt started from, or held again.
+If no receipt can be written or verified in a store that works, the clone itself is held in the same store, under
+`held/codes-held-<task>-<run>` (0700): copied there (a Link job's `/tmp` is a file system of its own), checked against
+the clone (the same commit, the same changes), and only then renamed into place, with the commit the task's work started
+from in `refs/codes/held/base`. The result is `{ state: 'pending', reason, held }` (`held` is a name, never a path). If
+it cannot be held either, the result is `off`. Nothing is pushed or sent anywhere; the folder's retention is the machine
+owner's.
+
+The next attempt of a task whose work is held is told which clone (`recovery: { state: 'held', clone }`) and works in a
+copy of it, if the clone is in this machine's recovery store and of the task's repository: claimed first (one rename
+into the store's `taken/`, so two attempts can never both take it), and removed only once this attempt's work is
+finished, saved as a receipt or held anew; otherwise it is put back under its name. What the attempt changed is measured
+from `refs/codes/held/base`, so the earlier attempts' commits are part of the work: reported in `files` and `patch`,
+published with it, and saved with it, even when the attempt adds nothing of its own. Anywhere else (another machine,
+recovery off here, another task or repository) the attempt waits without running an agent and carries the same name on.
+The site sends `held` only for a result that names a held clone; a result that is `off`, or names neither a receipt nor
+a held clone, gives the next attempt, the engine's or the owner's Continue, the bounded diff as before, never a wait for
+work nothing can find. After an attempt that finished, nothing changes either.
 
 The next attempt of the same task passes the receipt back as the job's `recovery`: the site does this for every
 follow-up, the engine's own and the owner's (`server/domain/run-tasks.js`), with the task's `task_id`, and sends the
