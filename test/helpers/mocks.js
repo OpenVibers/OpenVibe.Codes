@@ -48,7 +48,7 @@ function signJwt(claims, privateKey) {
 const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 const RANK = { viewer: 1, developer: 2, admin: 3, owner: 4 };
 
-async function startNetwork({ sandboxAudiences = ['openvibe.events', 'openvibe.media'] } = {}) {
+async function startNetwork({ sandboxAudiences = ['openvibe.events', 'openvibe.media'], projectList = null } = {}) {
     const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
     const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
     const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -125,7 +125,8 @@ async function startNetwork({ sandboxAudiences = ['openvibe.events', 'openvibe.m
         if (parts.length === 1 && parts[0] === 'catalog' && m === 'GET') return json(200, { capabilities: st.catalog || defaultCatalog(), rule: 'only active public capabilities' });
         if (!parts.length && m === 'GET') {
             const list = [...st.projects.values()].filter((p) => roleOf(p, u) || (q.get('all') === '1' && u.role === 'admin')).map((p) => projectView(p, roleOf(p, u)));
-            return json(200, { projects: list });
+            const scripted = projectList?.(u, list);
+            return scripted ? json(scripted.status, scripted.body) : json(200, { projects: list });
         }
         if (!parts.length && m === 'POST') {
             const name = String(body.name || '').trim();
