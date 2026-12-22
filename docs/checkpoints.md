@@ -53,3 +53,20 @@ mid-work, the next agent keeps that work (the hand-off note tells it what was do
 
 The module is tested in `test/checkpoints.test.js`; a job's integration (refs written, the agent's own file marked
 authored, the failed run still carrying its diffs) runs in the same file against a real local clone.
+
+## Recovery receipts (off by default)
+
+The clone and its refs go when a job ends, so an unfinished job's work would otherwise survive only as the bounded
+`patch` text, which cuts long diffs and cannot carry binary bytes. With `OPENVIBE_CODES_RECOVERY_DIR` set on the
+machine, a code job that ends without `ok` takes one more checkpoint (`handoff`) and writes it as a git bundle into that
+folder (0700, the file 0600), on top of the commit the run started from. The bundle is read back and its sha256
+checked before the clone is removed; the result's `recovery` is `{ state: 'saved', receipt }` with names and hashes,
+never a path. If no receipt can be written or verified, `recovery` is `{ state: 'pending' }` and the clone (only it)
+stays on the machine instead of being removed. Nothing is pushed or sent anywhere; the folder's retention is the
+machine owner's.
+
+The next attempt of the same task passes the receipt back as the job's `recovery`. `handoffPlan()` says what it does:
+`reuse` the clone if it is still there (a routine hand-off), `restore` a receipt that verifies, or `wait`.
+`restoreReceipt()` puts the work into the fresh clone only when the clone is clean, on the receipt's base commit, and
+the bundle matches its receipt; otherwise the job stops with `recovered: { state: 'pending', reason }` and overwrites
+nothing. A failed-turn repair still uses `restore(n)` in the same clone; that is a separate path.

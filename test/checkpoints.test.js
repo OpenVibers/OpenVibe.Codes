@@ -6,17 +6,34 @@
  * carries the refs and the diffs, never a push of them.
  */
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { pathToFileURL } = require('url');
-const { createCheckpoints, toolPaths } = require('../harness/checkpoints');
+const { createCheckpoints, toolPaths, handoffPlan, restoreReceipt } = require('../harness/checkpoints');
 const { createHarness } = require('../harness');
 const { runJob } = require('../harness/job');
 const { check, done } = require('./helpers/boot');
 
 const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+/** sha256 of every file under a folder outside .git, by relative path. */
+const hashes = (root) => {
+    const out = {};
+    const walk = (d) => {
+        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+            if (e.name === '.git') continue;
+            const p = path.join(d, e.name);
+            if (e.isDirectory()) walk(p);
+            else out[path.relative(root, p)] = crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+        }
+    };
+    walk(root);
+    return out;
+};
+const TASK = 'tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2R1';
+const BINARY = Buffer.from(Array.from({ length: 1024 }, (_, i) => (i * 7) % 256));
 
 (async () => {
     await check('a checkpoint is a git ref; the turn diff splits authored paths from imported ones', () => {
@@ -129,6 +146,129 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'finished the
             assert.ok(doc.checkpoints.turn_diff.files.some((f) => f.path === 'notes/turn.txt' && f.authored === true));
             assert.ok(doc.checkpoints.turns.some((t) => t.files_total > 0));
             assert.ok(!lines.some((l) => l.t === 'note' && /Checkpoints are off/.test(l.text)), 'checkpoints did not fail');
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    await check('an unfinished run leaves a verified receipt; the next worker reuses, restores or waits (W1-R01)', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-rcpt-'));
+        const origin = path.join(dir, 'origin');
+        fs.mkdirSync(origin);
+        git(origin, ['init', '-q']);
+        fs.writeFileSync(path.join(origin, 'a.js'), 'const a = 1;\n');
+        fs.writeFileSync(path.join(origin, '.gitignore'), '.env\n');
+        git(origin, ['add', '-A']);
+        git(origin, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']);
+        const clone = (name) => { const p = path.join(dir, name); git(dir, ['clone', '-q', origin, p]); return p; };
+        const [a, b] = [clone('a'), clone('b')];
+        try {
+            fs.writeFileSync(path.join(b, 'b-own.txt'), 'the other worktree\n');
+            const other = hashes(b);
+            const cp = createCheckpoints({ cwd: a, task: TASK, run: 'run_a' });
+            cp.capture('start');
+            fs.writeFileSync(path.join(a, 'a.js'), 'const a = 2;\n');
+            fs.writeFileSync(path.join(a, 'new.txt'), 'untracked work\n');
+            fs.writeFileSync(path.join(a, 'img.bin'), BINARY);
+            fs.writeFileSync(path.join(a, '.env'), 'SECRET=never-captured\n');
+            cp.capture('turn 1');
+            // The outward diff names the binary file but cannot carry its bytes.
+            assert.match(git(a, ['diff', cp.entries[0].sha, cp.last().sha]), /Binary files .*img\.bin differ/);
+
+            // No durable storage: no receipt, nothing half-written.
+            fs.writeFileSync(path.join(dir, 'flat'), 'x');
+            assert.throws(() => cp.saveReceipt(path.join(dir, 'flat', 'store')));
+            const store = path.join(dir, 'store');
+            const receipt = cp.saveReceipt(store);
+            assert.strictEqual(fs.statSync(store).mode & 0o777, 0o700);
+            assert.strictEqual(fs.statSync(path.join(store, receipt.file)).mode & 0o777, 0o600);
+            assert.deepStrictEqual(fs.readdirSync(store), [receipt.file]);
+            assert.ok(!JSON.stringify(receipt).includes(dir), 'a receipt names no path');
+            assert.deepStrictEqual(handoffPlan({ workspace: a, store, receipt, task: TASK }), { action: 'reuse' });
+
+            const want = hashes(a);
+            delete want['.env'];
+            fs.rmSync(a, { recursive: true, force: true }); // the worker and its clone are gone
+            assert.deepStrictEqual(handoffPlan({ workspace: a, store, receipt, task: TASK }), { action: 'restore' });
+            assert.deepStrictEqual(handoffPlan({ workspace: a, store, receipt, task: 'tsk_other' }), { action: 'wait', reason: 'another task' });
+            assert.deepStrictEqual(handoffPlan({ workspace: a, store: null, receipt: null }), { action: 'wait', reason: 'no receipt' });
+
+            const c = clone('c');
+            assert.deepStrictEqual(restoreReceipt({ cwd: c, store, receipt, task: TASK }), { state: 'restored', n: 1, sha: receipt.sha });
+            assert.deepStrictEqual(hashes(c), want);
+            assert.deepStrictEqual(hashes(b), other, 'the unrelated worktree is untouched');
+
+            // A stale receipt, or a workspace with work of its own: pending, and nothing overwritten.
+            const d = clone('d');
+            assert.deepStrictEqual(restoreReceipt({ cwd: d, store, receipt: { ...receipt, sha256: '0'.repeat(64) }, task: TASK }), { state: 'pending', reason: 'stale' });
+            assert.strictEqual(git(d, ['status', '--porcelain']), '');
+            fs.writeFileSync(path.join(d, 'a.js'), 'mine\n');
+            assert.strictEqual(restoreReceipt({ cwd: d, store, receipt, task: TASK }).state, 'pending');
+            assert.strictEqual(fs.readFileSync(path.join(d, 'a.js'), 'utf8'), 'mine\n');
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    await check('a job saves its unfinished work as a receipt; the next attempt restores it, or waits (W1-R01)', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-rcpt-job-'));
+        const repo = path.join(dir, 'repo');
+        const bin = path.join(dir, 'bin');
+        const tmp = path.join(dir, 'tmp');
+        [repo, bin, tmp].forEach((p) => fs.mkdirSync(p));
+        fs.writeFileSync(path.join(repo, 'a.js'), 'const a = 1;\n');
+        git(repo, ['init', '-q']);
+        git(repo, ['add', '-A']);
+        git(repo, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']);
+        fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+const fs = require('fs');
+const out = (o) => console.log(JSON.stringify(o));
+out({ type: 'thread.started', thread_id: 'cx-r' });
+fs.writeFileSync('a.js', 'const a = 2;\\n');
+fs.writeFileSync('img.bin', Buffer.from(${JSON.stringify([...BINARY])}));
+out({ type: 'turn.failed', error: { message: 'You have hit your usage limit.' } });
+process.exit(1);
+`, { mode: 0o755 });
+        fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
+const out = (o) => console.log(JSON.stringify(o));
+out({ type: 'system', subtype: 'init', session_id: 'cl-r', model: 'fake-claude' });
+out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on', session_id: 'cl-r' });
+`, { mode: 0o755 });
+        const store = path.join(dir, 'store');
+        const env = {
+            ...process.env, PATH: `${bin}:${path.dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim())}`,
+            OPENVIBE_CODES_HOME: path.join(dir, 'home'), OPENVIBE_CODES_ALLOW_FILE_REPO: '1', OPENVIBE_CODES_RECOVERY_DIR: store,
+            DEEPSEEK_API_KEY: '', OPENVIBE_AI_TOKEN: '', OPENVIBE_APP_ID: '', OPENVIBE_APP_SECRET: '',
+        };
+        const job = async (args, e = env) => {
+            let doc = null;
+            await runJob({ input: JSON.stringify({ kind: 'code', repo: pathToFileURL(repo).href, prompt: 'Work', task_id: TASK, ...args }),
+                harness: createHarness({ env: e }), env: e, tmp, emit: () => {}, writeResult: (d) => { doc = d; } });
+            return doc;
+        };
+        try {
+            const first = await job({ agent: 'codex' });
+            assert.strictEqual(first.ok, false);
+            assert.strictEqual(first.recovery.state, 'saved', JSON.stringify(first.recovery));
+            assert.deepStrictEqual(fs.readdirSync(tmp), [], 'the scratch clone is gone once the receipt is verified');
+
+            const second = await job({ agent: 'claude-code', recovery: first.recovery.receipt });
+            assert.strictEqual(second.recovered.state, 'restored', JSON.stringify(second.recovered));
+            assert.deepStrictEqual(second.files.map((f) => f.path).sort(), ['a.js', 'img.bin']);
+            assert.strictEqual(second.ok, true);
+            assert.strictEqual(second.recovery, undefined, 'a finished run needs no receipt');
+
+            const stale = await job({ agent: 'claude-code', recovery: { ...first.recovery.receipt, bytes: 1 } });
+            assert.deepStrictEqual(stale.recovered, { state: 'pending', reason: 'stale' });
+            assert.match(stale.error, /waits/);
+
+            // No durable storage: pending, and the clone with the work stays on this machine.
+            fs.writeFileSync(path.join(dir, 'flat'), 'x');
+            const lost = await job({ agent: 'codex' }, { ...env, OPENVIBE_CODES_RECOVERY_DIR: path.join(dir, 'flat', 'store') });
+            assert.deepStrictEqual(lost.recovery, { state: 'pending', reason: 'no durable receipt could be written' });
+            const [kept] = fs.readdirSync(tmp);
+            assert.deepStrictEqual(fs.readdirSync(path.join(tmp, kept)), ['repo']);
+            assert.ok(fs.readFileSync(path.join(tmp, kept, 'repo', 'img.bin')).equals(BINARY));
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
         }

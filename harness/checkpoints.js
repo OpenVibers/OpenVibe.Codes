@@ -23,6 +23,7 @@
  * stay out.
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -85,6 +86,8 @@ function createCheckpoints({ cwd, task = 'task', run = 'run', maxTurns = MAX_TUR
     // Every path a tool has named in this run: a diff marks a file authored if the agent touched it, however many
     // turns the write and the event that reports it fall apart by (a CLI prints the call before or after it runs).
     const named = new Set();
+    // The commit the first checkpoint sits on: a receipt's bundle carries only what the run added on top of it.
+    let base = null;
 
     const head = () => git(cwd, ['rev-parse', 'HEAD']).trim();
 
@@ -105,7 +108,8 @@ function createCheckpoints({ cwd, task = 'task', run = 'run', maxTurns = MAX_TUR
             git(cwd, ['read-tree', 'HEAD'], env);
             git(cwd, ['add', '-A'], env);
             const tree = git(cwd, ['write-tree'], env).trim();
-            const parent = entries.length ? entries[entries.length - 1].sha : head();
+            if (!entries.length) base = head();
+            const parent = entries.length ? entries[entries.length - 1].sha : base;
             const sha = git(cwd, [
                 '-c', 'user.name=OpenVibe.Codes', '-c', 'user.email=codes@openvibe.codes',
                 'commit-tree', tree, '-p', parent, '-m', `codes checkpoint ${n} ${label}`,
@@ -203,7 +207,89 @@ function createCheckpoints({ cwd, task = 'task', run = 'run', maxTurns = MAX_TUR
         return out;
     }
 
-    return { root, capture, authored, diff, restore, list, last, turns, entries, safeName };
+    /**
+     * A recovery receipt (W1-R01): the latest checkpoint as a git bundle in a private store (0700 folder, 0600 file),
+     * read back and verified before anyone may throw the clone away. The bundle holds the run's whole tree on top of
+     * `base`, so tracked, untracked and binary work all come back byte for byte; ignored and excluded files (.env,
+     * node_modules, the owner's .openvibe/) stay out as they do in every checkpoint. A failure throws: no receipt.
+     *
+     * @param {string} store the receipts folder
+     * @returns {object} the receipt (names and hashes, never a path)
+     */
+    function saveReceipt(store) {
+        const entry = last();
+        if (!store || !entry) throw Object.assign(new Error('checkpoint: no receipt store or no checkpoint'), { code: 'checkpoint.receipt' });
+        fs.mkdirSync(store, { recursive: true, mode: 0o700 });
+        const file = `${safeName(task)}.${safeName(run)}.${entry.n}.bundle`;
+        const full = path.join(store, file);
+        const part = `${full}.part`;
+        try {
+            git(cwd, ['bundle', 'create', '-q', part, entry.ref, `^${base}`]);
+            fs.chmodSync(part, 0o600);
+            git(cwd, ['bundle', 'verify', '-q', part]);
+            fs.renameSync(part, full);
+        } finally {
+            fs.rmSync(part, { force: true });
+        }
+        const bytes = fs.readFileSync(full);
+        const receipt = { version: 1, task: String(task), run: String(run), n: entry.n, ref: entry.ref, sha: entry.sha, tree: entry.tree, base, file, bytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
+        const checked = verifyReceipt(store, receipt);
+        if (!checked.ok) throw Object.assign(new Error(`checkpoint: the receipt did not verify: ${checked.reason}`), { code: 'checkpoint.receipt' });
+        return receipt;
+    }
+
+    return { root, capture, authored, diff, restore, list, last, turns, entries, safeName, saveReceipt };
 }
 
-module.exports = { createCheckpoints, toolPaths, safeName, MAX_TURNS, MAX_FILES };
+const HEX = /^[0-9a-f]{40,64}$/;
+
+/** Whether a receipt's bundle is still the one it names: the file in the store, its size and its sha256. */
+function verifyReceipt(store, receipt) {
+    const r = receipt && typeof receipt === 'object' ? receipt : {};
+    if (r.version !== 1 || !HEX.test(String(r.sha)) || !HEX.test(String(r.tree)) || !HEX.test(String(r.base))
+        || !/^[A-Za-z0-9._-]{1,300}\.bundle$/.test(String(r.file)) || !String(r.ref).startsWith('refs/codes/checkpoints/')) return { ok: false, reason: 'malformed' };
+    if (!store) return { ok: false, reason: 'no store' };
+    let bytes;
+    try { bytes = fs.readFileSync(path.join(store, r.file)); } catch { return { ok: false, reason: 'missing' }; }
+    if (bytes.length !== r.bytes || crypto.createHash('sha256').update(bytes).digest('hex') !== r.sha256) return { ok: false, reason: 'stale' };
+    return { ok: true };
+}
+
+/**
+ * What the next worker on the same task does: `reuse` the clone that is still there (a routine hand-off keeps the work
+ * in place), `restore` a verified receipt into a fresh clone, or `wait` because nothing proves the work recoverable.
+ */
+function handoffPlan({ workspace = null, store = null, receipt = null, task = null } = {}) {
+    if (workspace && fs.existsSync(path.join(workspace, '.git'))) return { action: 'reuse' };
+    if (!receipt) return { action: 'wait', reason: 'no receipt' };
+    if (task && receipt.task !== task) return { action: 'wait', reason: 'another task' };
+    const checked = verifyReceipt(store, receipt);
+    return checked.ok ? { action: 'restore' } : { action: 'wait', reason: checked.reason };
+}
+
+/**
+ * Put a receipt's work into a fresh clone of the same task. It never overwrites: a clone with changes of its own, on
+ * another commit than the receipt's base, or a bundle that is stale or does not match its receipt leaves the workspace
+ * as it was and answers `pending`.
+ */
+function restoreReceipt({ cwd, store, receipt, task = null }) {
+    const plan = handoffPlan({ store, receipt, task });
+    if (plan.action !== 'restore') return { state: 'pending', reason: plan.reason };
+    try {
+        if (git(cwd, ['status', '--porcelain', '--untracked-files=all']).trim()) return { state: 'pending', reason: 'the workspace has changes of its own' };
+        if (git(cwd, ['rev-parse', 'HEAD']).trim() !== receipt.base) return { state: 'pending', reason: 'the workspace is on another commit' };
+        const bundle = path.join(store, receipt.file);
+        git(cwd, ['bundle', 'verify', '-q', bundle]);
+        git(cwd, ['fetch', '-q', '--no-tags', bundle, `+${receipt.ref}:${receipt.ref}`]);
+        if (git(cwd, ['rev-parse', receipt.ref]).trim() !== receipt.sha || git(cwd, ['rev-parse', `${receipt.sha}^{tree}`]).trim() !== receipt.tree) {
+            return { state: 'pending', reason: 'the bundle does not match its receipt' };
+        }
+        git(cwd, ['read-tree', '--reset', '-u', receipt.sha]);
+        git(cwd, ['reset', '-q']);
+        return { state: 'restored', n: receipt.n, sha: receipt.sha };
+    } catch {
+        return { state: 'pending', reason: 'the bundle could not be applied' };
+    }
+}
+
+module.exports = { createCheckpoints, toolPaths, safeName, verifyReceipt, handoffPlan, restoreReceipt, MAX_TURNS, MAX_FILES };

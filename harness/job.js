@@ -20,7 +20,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const { collectProof } = require('../engine/proof');
-const { createCheckpoints, toolPaths } = require('./checkpoints');
+const { createCheckpoints, toolPaths, restoreReceipt } = require('./checkpoints');
 const { runCheck } = require('./goal-check');
 const { boundedEvidence } = require('../engine/goal');
 const { validatePlan } = require('../engine/model-plan');
@@ -322,6 +322,8 @@ function parseArgs(raw, env = process.env) {
         ...(a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {}),
         // The conversation's work so far (Codes L31 CH4): applied to the clone before the agent starts.
         ...(typeof a.base_patch === 'string' && a.base_patch.trim() && a.base_patch.length <= MAX_PATCH ? { base_patch: a.base_patch } : {}),
+        // W1-R01: the receipt an earlier, unfinished attempt of the same task left (restored only if it verifies).
+        ...(a.recovery && typeof a.recovery === 'object' && !Array.isArray(a.recovery) ? { recovery: a.recovery } : {}),
         ...(goal ? { goal } : {}),
         ...(plan ? { plan, planSource, preset: typeof a.preset === 'string' ? a.preset : null,
             modelFallbacks: Array.isArray(a.model_fallbacks) ? a.model_fallbacks.slice(0, 8).filter((item) => item && typeof item.role === 'string' && typeof item.requested === 'string' && typeof item.model === 'string') : [] } : {}),
@@ -880,6 +882,10 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
     let codeModeRun = null;
     const conductorRestores = [];
     const putBack = () => { if (codeModeRun) codeModeRun.cleanup(); while (conductorRestores.length) { try { conductorRestores.pop()(); } catch { /* best effort */ } } };
+    // W1-R01: unfinished work outlives the scratch clone only through a verified receipt in this machine's private
+    // store. Off unless OPENVIBE_CODES_RECOVERY_DIR is set; nothing is pushed or sent anywhere.
+    const store = job.kind === 'code' && env.OPENVIBE_CODES_RECOVERY_DIR ? env.OPENVIBE_CODES_RECOVERY_DIR : null;
+    let checkpoints = null;
     try {
         let adapterOptions = null;
         if (job.kind === 'code') {
@@ -910,6 +916,14 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                     result.base_patch = 'failed';
                     say({ t: 'note', level: 'warning', text: 'The earlier turns\' changes no longer apply to the branch; this turn starts from the branch as it is.' });
                 }
+            }
+            if (job.recovery) {
+                result.recovered = store && job.taskId
+                    ? restoreReceipt({ cwd: work, store, receipt: job.recovery, task: job.taskId })
+                    : { state: 'pending', reason: 'recovery is off on this machine' };
+                // Work that cannot be proven recoverable is waited for, never redone over or guessed at.
+                if (result.recovered.state !== 'restored') throw new Error(`The earlier attempt's work is not restored yet (${result.recovered.reason}); this attempt waits`);
+                say({ t: 'step', text: `Picked up the earlier attempt's work (checkpoint ${result.recovered.n})` });
             }
             const brief = systemBrief(job, work, env);
             if (brief) {
@@ -1041,7 +1055,6 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         // Per-turn checkpoints (Release 1, feat 11): the clone as the agent found it, then one ref per tool batch. They
         // live in this clone only and are never pushed; the result carries the refs and the turn diffs so a review can
         // see the agent's own work apart from what came from elsewhere. A checkpoint failure never fails the run.
-        let checkpoints = null;
         if (job.kind === 'code') {
             try {
                 checkpoints = createCheckpoints({ cwd: work, task: job.taskId || 'task', run: env.OPENVIBE_JOB_ID || run.runId });
@@ -1183,8 +1196,23 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         say({ t: 'note', text: result.error });
     } finally {
         putBack();
+        let keep = false;
+        if (store && checkpoints && !result.ok) {
+            try {
+                // The latest tree, or no receipt: an older checkpoint must never stand in for the work.
+                if (!checkpoints.capture('handoff')) throw new Error('no room for a last checkpoint');
+                result.recovery = { state: 'saved', receipt: checkpoints.saveReceipt(store) };
+                say({ t: 'note', level: 'info', text: `The unfinished work is saved for the next attempt (checkpoint ${result.recovery.receipt.n})` });
+            } catch {
+                // No durable receipt: keep the checkout (only it) where it is, private to this user, rather than lose it.
+                result.recovery = { state: 'pending', reason: 'no durable receipt could be written' };
+                keep = fs.existsSync(path.join(work, '.git'));
+                for (const name of keep ? fs.readdirSync(dir) : []) if (name !== 'repo') fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+                say({ t: 'note', level: 'warning', text: `The unfinished work could not be saved; ${keep ? 'the clone is kept on this machine' : 'there is no clone to keep'}` });
+            }
+        }
         result.duration_ms = Date.now() - started;
-        fs.rmSync(dir, { recursive: true, force: true });
+        if (!keep) fs.rmSync(dir, { recursive: true, force: true });
     }
     result.lines = LINES;
     result.log = sessionLog(log);
