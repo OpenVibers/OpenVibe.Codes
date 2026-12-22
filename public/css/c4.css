@@ -456,6 +456,7 @@
 .ag-fold > summary::after { content: ""; width: 10px; height: 10px; margin-left: auto; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(45deg); transition: transform .18s ease; opacity: .6; flex: none; }
 .ag-fold[open] > summary::after { transform: rotate(-135deg); }
 .ag-fold .mp-role-h p { overflow-wrap: anywhere; }
+.ag-skills select { min-height: 44px; min-width: 0; width: 100%; box-sizing: border-box; }
 .ag-instructions { display: grid; gap: 6px; margin-top: 10px; }
 .ag-instructions small { color: var(--text-secondary, #9aa4b2); font-weight: 400; }
 .ag-instructions textarea { width: 100%; box-sizing: border-box; min-height: 72px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border, #1f2937); background: var(--bg-input, #0f1626); color: inherit; font: inherit; resize: vertical; }

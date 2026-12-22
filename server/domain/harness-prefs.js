@@ -10,7 +10,7 @@
  *   effort         its reasoning level when a task names none (the harness's own levels)
  *   instructions   standing instructions added to every task it takes (≤ 2000 characters)
  *   skills         true: repository skills (engine/skills.js) ride in this agent's prompt when a task matches
- *                  one; absent/false keeps the loader off, so a prompt never grows silently (item 68)
+ *                  one; false disables the loader, and absent inherits the runner default (item 68)
  *
  * applyPrefs(args, settings) is what a job carries: a task's own choice of model or effort always wins; the instructions
  * follow the brief; code mode is the agent's own choice, else the person's switch. Runner 0.14.1 reads code_mode as
@@ -57,7 +57,8 @@ function present(map) {
 /**
  * A patch over the stored map: each named agent's entry is replaced (null or empty clears it) — except `skills`:
  * a patch that does not name it keeps the stored switch, so saving a form (or an API patch) that never mentions
- * skills cannot silently turn the person's loader off. An explicit `skills: false` is the off.
+ * skills cannot silently turn the person's loader off. Explicit false is Off; the form's own undefined
+ * property clears just the skills override (JSON clients can only send booleans or leave it out).
  */
 function merge(stored, patch, knownAgent = () => true) {
     if (patch == null) return present(stored);
@@ -66,7 +67,7 @@ function merge(stored, patch, knownAgent = () => true) {
     for (const [id, p] of Object.entries(patch)) {
         if (!AGENT.test(id) || !knownAgent(id)) throw Object.assign(new Error(`${String(id).slice(0, 40)} is not a coding agent here`), { status: 422, code: 'settings.harness_unknown' });
         let c = cleanOne(p);
-        if (p && typeof p === 'object' && !Array.isArray(p) && p.skills === undefined && next[id] && next[id].skills !== undefined) {
+        if (p && typeof p === 'object' && !Array.isArray(p) && !Object.hasOwn(p, 'skills') && next[id] && next[id].skills !== undefined) {
             c = { ...(c || {}), skills: next[id].skills };
         }
         if (c) next[id] = c; else delete next[id];

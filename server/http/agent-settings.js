@@ -15,6 +15,7 @@ const codeMode = require('../../harness/code-mode');
 const CLI_IDS = new Set(['claude-code', 'claude-other', 'codex', 'opencode', 'command-code', 'minimax-code', 'muse', 'antigravity', 'aider']);
 const API_IDS = new Set(['deepseek', 'openvibe-ai', 'openai-compatible']);
 const MODE_WORDS = { '': 'Your default', strict: 'Scripts only', beside: 'Scripts beside its own tools', off: 'Off' };
+const SKILL_MODES = Object.freeze({ inherit: 'Runner default', on: 'On', off: 'Off' });
 const VIA_WORDS = {
     claude: 'Strict works: its own file and shell tools turn off, and the work goes through scripts.',
     opencode: 'Strict works: its own tools are denied in the project\'s OpenCode config while it runs.',
@@ -47,6 +48,7 @@ function createAgentSettings(ctx, { page, wrap, header, flash, sameOrigin, viewe
         const group = (a) => (CLI_IDS.has(a.id) ? 'cli' : API_IDS.has(a.id) ? 'api' : 'acp');
         const fold = (a) => {
             const p = prefs[a.id] || {};
+            const skillsMode = p.skills === true ? 'on' : p.skills === false ? 'off' : 'inherit';
             const plan = codeMode.planFor(a.id, group(a) === 'cli' ? null : group(a));
             const efforts = effortsFor(a.id);
             const fl = state.get(a.id);
@@ -63,11 +65,12 @@ function createAgentSettings(ctx, { page, wrap, header, flash, sameOrigin, viewe
 <div class="mp-fields">${cmField}
 <label class="mp-model">Model <input name="p_${esc(a.id)}_model" value="${esc(p.model || '')}" maxlength="100" placeholder="Its own default" autocomplete="off" spellcheck="false"></label>
 ${efforts.length ? `<label>Reasoning <select name="p_${esc(a.id)}_effort"><option value="">Its own default</option>${efforts.map((e) => `<option value="${esc(e)}"${p.effort === e ? ' selected' : ''}>${esc(e)}</option>`).join('')}</select></label>` : ''}
+<input type="hidden" name="p_${esc(a.id)}_skills_original" value="${skillsMode}">
+<label class="ag-skills">Repository skills <select name="p_${esc(a.id)}_skills" aria-describedby="skills-help-${esc(a.id)}">${Object.entries(SKILL_MODES).map(([v, label]) => `<option value="${v}"${skillsMode === v ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
+<p id="skills-help-${esc(a.id)}" class="c4-hint">When enabled, a skill from the repository can guide a task whose request matches it.</p>
 </div>
 <label class="ag-instructions">Standing instructions <small>Added to every task it takes (${prefsOf.MAX_INSTRUCTIONS} characters at most).</small>
 <textarea name="p_${esc(a.id)}_instructions" rows="3" maxlength="${prefsOf.MAX_INSTRUCTIONS}" placeholder="For example: run the tests before you finish; keep commits small.">${esc(p.instructions || '')}</textarea></label>
-<input type="hidden" name="p_${esc(a.id)}_skills_form" value="1">
-<label class="ag-skills"><input type="checkbox" name="p_${esc(a.id)}_skills"${p.skills ? ' checked' : ''}> Repository skills <small>Procedures from this repository's skill folders ride in its prompt when a task matches one.</small></label>
 </details>`;
         };
         const section = (title, line, items) => (items.length ? `<h3 class="c4-subhead">${esc(title)}</h3><p class="c4-hint">${esc(line)}</p>${items.map(fold).join('\n')}` : '');
@@ -89,23 +92,17 @@ ${section('API models', 'Codes\' own agent loop over an API: the free AI, DeepSe
         if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.\n');
         const b = req.body || {};
         const patch = {};
-        // The stored prefs, so the skills checkbox below is only sent when it actually changed: this form
-        // names every agent on every save, and an unchanged box (checked or not) must write nothing — an
-        // explicit Off for all 35 agents on every save expands every entry and buries the switches that are on.
-        let stored = {};
-        try { stored = (await userSettings.get(req.viewer.subject)).harness_prefs || {}; } catch { stored = {}; }
         for (const a of (harnesses && harnesses.list ? harnesses.list() : [])) {
             const k = (f) => `p_${a.id}_${f}`;
-            if (![k('code_mode'), k('model'), k('effort'), k('instructions'), k('skills_form')].some((f) => b[f] !== undefined)) continue;
+            const base = b[k('skills_original')];
+            const want = b[k('skills')];
+            // The form sends every agent. Compare to what this tab showed, not what another tab may
+            // have saved since. Older checkboxes have no baseline and must not overwrite skills.
+            const valid = (v) => typeof v === 'string' && Object.hasOwn(SKILL_MODES, v);
+            const changed = valid(base) && valid(want) && base !== want;
+            if (!changed && ![k('code_mode'), k('model'), k('effort'), k('instructions')].some((f) => b[f] !== undefined)) continue;
             patch[a.id] = { code_mode: b[k('code_mode')] || null, model: b[k('model')] || null, effort: b[k('effort')] || null, instructions: b[k('instructions')] || null };
-            // The checkbox rides with its hidden marker: marker present + box unchecked is an explicit off,
-            // but only when that differs from what is stored; no marker (an older form) omits skills entirely
-            // and merge() keeps the stored switch.
-            if (b[k('skills_form')] !== undefined) {
-                const want = b[k('skills')] === 'on';
-                const storedOn = Boolean(stored[a.id] && stored[a.id].skills === true);
-                if (want !== storedOn) patch[a.id].skills = want;
-            }
+            if (changed) patch[a.id].skills = want === 'inherit' ? undefined : want === 'on';
         }
         try {
             await userSettings.save(req.viewer.subject, { harness_prefs: patch });

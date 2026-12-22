@@ -209,7 +209,10 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
         if (pin != null && !/^dev_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(pin))) throw Object.assign(new Error('the pin is not a machine id'), { status: 422, code: 'conductor.machine_invalid' });
         if (!subject) throw Object.assign(new Error('a conductor belongs to a person'), { status: 422, code: 'conductor.subject_required' });
 
-        const first = fragment() + (note && String(note).trim() ? `\n\n---\n\n## What the owner asked now\n\n${String(note).trim().slice(0, MAX_NOTE)}\n` : '');
+        const opening = fragment();
+        const ownerNote = String(note == null ? '' : note).trim().slice(0, MAX_NOTE);
+        const prefix = opening + '\n\n---\n\n## What the owner asked now\n\n';
+        const first = ownerNote ? prefix + ownerNote + '\n' : opening;
         const id = store.newId('tsk');
         const at = store.now();
         const repo = `conductor://${work}`.slice(0, 300);
@@ -226,13 +229,16 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             ...(imported ? { session: imported.session_id } : {}),
             why: imported ? 'the imported session continues here' : 'the conductor session starts here', kind: 'first', state: 'queued',
         });
-        const message = await enqueue(row, { text: first, attachments: [], attachmentIds, first: true });
+        const message = await enqueue(row, {
+            text: first, attachments: [], attachmentIds, first: true,
+            ownerPromptStart: ownerNote ? prefix.trimStart().length : null,
+        });
         const started = await startNext(id);
         return { task: await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [id]), message, started };
     }
 
     /** Write one message: the next turn. It waits if a turn is running. */
-    async function enqueue(task, { text, attachments = [], attachmentIds = [], first = false } = {}) {
+    async function enqueue(task, { text, attachments = [], attachmentIds = [], first = false, ownerPromptStart = null } = {}) {
         const prompt = String(text == null ? '' : text).trim();
         const legacy = cleanAttachments(attachments);
         const claimed = filesStore ? await filesStore.pending(task.subject, attachmentIds) : [];
@@ -250,9 +256,10 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             if (current.outcome === 'stopped') throw Object.assign(new Error('this conductor was stopped: start a new one'), { status: 409, code: 'conductor.stopped' });
             const n = await db.one('SELECT COALESCE(MAX(n), 0) + 1 AS n FROM codes_conductor_messages WHERE task_id = $1', [task.id]);
             const row = await db.one(
-                `INSERT INTO codes_conductor_messages (id, task_id, n, prompt, attachments, state, created_at)
-                 VALUES ($1, $2, $3, $4, $5::jsonb, 'queued', $6::timestamptz) RETURNING *`,
-                [id, task.id, n.n, prompt || (first ? 'Begin.' : 'Look at the attached files.'), files.length ? JSON.stringify(files) : null, store.iso()],
+                `INSERT INTO codes_conductor_messages (id, task_id, n, prompt, attachments, state, created_at, owner_prompt_start)
+                 VALUES ($1, $2, $3, $4, $5::jsonb, 'queued', $6::timestamptz, $7) RETURNING *`,
+                [id, task.id, n.n, prompt || (first ? 'Begin.' : 'Look at the attached files.'), files.length ? JSON.stringify(files) : null, store.iso(),
+                    first ? ownerPromptStart : prompt ? 0 : null],
             );
             if (claimed.length) await filesStore.link(task.subject, claimed, { taskId: task.id, attemptN: 1, messageId: id });
             return row;
@@ -288,9 +295,10 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             message_id: message.id,
             folder: task.folder,
             prompt: (over && over.prompt) || message.prompt,
-            // The owner's words for this turn, untouched by any generated catch-up intro in `prompt` above:
-            // repository skills are selected from this alone (harness/job.js agentPrompt).
-            message_prompt: message.prompt,
+            // Only this turn's owner-authored suffix. Setup, catch-up, attachment placeholders and a
+            // pre-migration row with unknown provenance must not select skills.
+            ...(Number.isInteger(message.owner_prompt_start) && message.owner_prompt_start >= 0
+                ? { message_prompt: message.prompt.slice(message.owner_prompt_start) } : {}),
             agent,
             ...(model ? { model } : {}),
             safety: task.safety || 'ask',

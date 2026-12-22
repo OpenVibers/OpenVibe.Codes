@@ -818,11 +818,10 @@ function agentPrompt(job, cwd = null) {
     parts.push(job.prompt);
     // Skills live in the checkout; discovery runs after the clone. A skill body is loaded only when the task names
     // the skill or matches its when-to-use words, and references stay files the agent opens itself.
-    if (job.skills && cwd) {
+    // Conductors select from this turn's verified owner text, not the generated text in the brief.
+    const matchPrompt = job.kind === 'conductor' ? job.message_prompt : job.prompt;
+    if (job.skills && cwd && typeof matchPrompt === 'string' && matchPrompt.trim()) {
         try {
-            // A conductor turn's prompt opens with generated catch-up (earlier turns, their answers): skills
-            // are selected from the owner's current message alone, never from that generated text.
-            const matchPrompt = job.kind === 'conductor' && typeof job.message_prompt === 'string' && job.message_prompt ? job.message_prompt : job.prompt;
             const loaded = skills.brief(skills.index(cwd).skills, { prompt: matchPrompt, root: cwd });
             if (loaded.block) parts.push(loaded.block);
         } catch { /* an unreadable skills folder never fails the task */ }
