@@ -48,6 +48,13 @@ async function startNetworkStub() {
     // Everything later stages keep about a person or their tasks (C2 attempts, C3 run tokens, C8 proof, C4b settings,
     // the outbox, telemetry): each must leave with the person, and only theirs.
     for (const [subject, taskId] of [[ada, adaTask], [bo, boTask]]) {
+        const binding = 'prb_' + ids.ulid();
+        const wake = 'tsk_' + ids.ulid();
+        await db.exec(`INSERT INTO pr_bindings
+            (id, task_id, repo, pr_number, role, how_found, branch, wake_claim, created_at, updated_at)
+            VALUES ($1, $2, 'a/b', 8, 'fix', 'created', 'test-branch', $3::jsonb, 1, 2)`,
+        [binding, taskId, JSON.stringify({ id: wake, args: { prompt: `${subject} pending brief` } })]);
+        await db.exec('INSERT INTO pr_wake_deliveries (binding_id, event_id, wake_id) VALUES ($1, $2, $3)', [binding, 'evt_' + ids.ulid(), wake]);
         await db.exec("INSERT INTO codes_attempts (id, task_id, n, state, agent) VALUES ($1, $2, 1, 'done', 'codex')", [`att_${ids.ulid()}`, taskId]);
         await db.exec("INSERT INTO codes_task_proof (id, task_id, attempt_n, n, kind, label, ok) VALUES ($1, $2, 1, 1, 'tests', 'tests', true)", [`prf_${ids.ulid()}`, taskId]);
         await db.exec("INSERT INTO codes_run_tokens (id, task_id, subject, provider, jti, expires_at) VALUES ($1, $2, $3, 'openai', $4, now())", [`rtk_${ids.ulid()}`, taskId, subject, `jti_${ids.ulid()}`]);
@@ -141,6 +148,12 @@ async function startNetworkStub() {
             const confirmations = stub.calls.filter((c) => c.url === `/internal/account-deletions/${deletionId}/confirmations`);
             assert.strictEqual(confirmations.length, 1);
             assert.strictEqual(confirmations[0].body.erased.run_tasks, 1);
+            assert.strictEqual(confirmations[0].body.erased.pr_wake_claims, 1);
+            assert.strictEqual(confirmations[0].body.erased.pr_wake_deliveries, 1);
+            const receipts = await db.many('SELECT b.task_id FROM pr_wake_deliveries d JOIN pr_bindings b ON b.id = d.binding_id');
+            assert.deepStrictEqual(receipts.map(r => r.task_id), [boTask]);
+            const claims = await db.many('SELECT task_id, wake_claim FROM pr_bindings WHERE wake_claim IS NOT NULL');
+            assert.deepStrictEqual(claims.map((r) => r.task_id), [boTask]);
             for (const [table, key, who] of [
                 ['codes_attempts', 'task_id', [boTask]], ['codes_task_proof', 'task_id', [boTask]], ['codes_events_inbox', 'task_id', [boTask]],
                 ['codes_notices', 'task_id', [boTask]], ['codes_machine_fleet', 'subject', [bo]],

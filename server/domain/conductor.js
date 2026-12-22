@@ -457,7 +457,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             // The person's settings for this turn's agent (2026-11-18): code mode, model and reasoning when none is set,
             // and standing instructions (server/domain/harness-prefs.js).
             if (userSettings) {
-                try { Object.assign(args, require('./harness-prefs').applyPrefs(args, await userSettings.get(task.subject))); if (!args.code_mode) delete args.code_mode; } catch { /* the turn runs as it is */ }
+                try { require('./harness-prefs').applyPrefsInPlace(args, await userSettings.get(task.subject)); } catch { /* the turn runs as it is */ }
             }
             let funding = null;
             try { funding = await tasks.fundTurn({ subject: task.subject, taskId: task.id, attemptId: attempt ? attempt.id : null, agent: args.agent }); } catch (e) {
