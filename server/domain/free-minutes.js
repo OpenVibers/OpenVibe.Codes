@@ -2,22 +2,47 @@
 
 /**
  * Free coding minutes on OpenVibe's shared nodes (plan new 269, §AD.9.4): what each person may use free per day, what
- * they used today, and whether a task may start there now.
+ * they used today, and the hold a job takes before it may run on a shared node.
  *
  * Only minutes on a shared node count. A person's own machine costs OpenVibe nothing, so it never counts and is never
- * refused here. A minute counts while an attempt was running (started_at to finished_at, or to now while it still
- * runs); time spent queued, and an attempt that never started, count nothing. The day is the UTC day.
+ * refused here. Every Run job that may run on a shared node (a first try, a retry, the owner's next turn, a conductor's
+ * turn) takes a hold before anything of it is written or sent: a bounded number of minutes, granted under a lock on
+ * the person so two starts never both take the last minute, and the job's wall clock is capped to it. The hold is
+ * charged to the UTC day it was granted on. When the job ends it is settled with the time the job really ran (from
+ * Run's start to its end; an idle conductor between turns runs nothing) and the rest is released; a job that was
+ * never sent, never placed, or ran on a machine that is not shared releases all of it.
  *
- * Off by default: with CODES_FREE_MINUTES_DAILY unset or 0, or no CODES_SHARED_NODES, nothing is enforced and the
- * policy says so. No price, plan or entitlement is read or changed here.
+ * Off by default: with CODES_FREE_MINUTES_DAILY unset or 0, or no CODES_SHARED_NODES, nothing is held, enforced or
+ * refused and the policy says so. No price, plan or entitlement is read or changed here.
  *
  *   createFreeMinutes({ store, config })
- *     policy(subject)        → { enforced, daily_minutes, used_minutes, left_minutes, resets_at }
- *     admit(subject, node)   → { ok: true } | throws { status: 429, code: 'codes.free_minutes_used' }
- *     isShared(node)         → whether that node id is one of OpenVibe's shared nodes
+ *     policy(subject)              → { enforced, daily_minutes, used_minutes, held_minutes, left_minutes, resets_at }
+ *     hold({ subject, taskId, key, node, wallMs })
+ *                                  → null (off, or `node` is known and not shared) | { id, held_ms, node }
+ *                                    | throws { status: 429, code: 'codes.free_minutes_used' }
+ *     attach(holdId, jobId)        the Run job the hold is for
+ *     release(holdId)              the job was never sent: nothing was used
+ *     started(jobId, at)           Run started the job
+ *     settle({ jobId, state, startedAt, finishedAt, machine })
+ *                                  the job ended: what it ran is used, the rest released
+ *     isShared(node) · wallOf(args) · enforced
  */
 
 const DAY_MS = 86_400_000;
+const MINUTE_MS = 60_000;
+/** A hold is never smaller than a minute: less than that is "used up today". */
+const MIN_HOLD_MS = MINUTE_MS;
+/** Run's own bounds on a job's wall clock (server/domain/run-client.js). */
+const MAX_WALL_MS = 90 * MINUTE_MS;
+const DEFAULT_WALL_MS = 30 * MINUTE_MS;
+
+const dayStartOf = (ms) => ms - (((ms % DAY_MS) + DAY_MS) % DAY_MS);
+const dayOf = (ms) => new Date(dayStartOf(ms)).toISOString().slice(0, 10);
+const msOf = (v) => {
+    if (v == null || v === '') return null;
+    const n = v instanceof Date ? v.getTime() : (typeof v === 'number' ? v : Date.parse(String(v)));
+    return Number.isFinite(n) ? n : null;
+};
 
 function createFreeMinutes({ store, config }) {
     const db = store.db;
@@ -25,47 +50,117 @@ function createFreeMinutes({ store, config }) {
     const daily = Math.max(0, Math.floor(Number(cfg.daily) || 0));
     const nodes = [...new Set((cfg.nodes || []).map((n) => String(n).trim()).filter(Boolean))];
     const enforced = daily > 0 && nodes.length > 0;
+    const dailyMs = daily * MINUTE_MS;
 
     const isShared = (node) => !!node && nodes.includes(String(node));
 
-    /** The minutes the person's attempts ran on a shared node since the start of today (UTC). */
-    async function usedToday(subject, now) {
-        const dayStart = now - (now % DAY_MS);
-        const rows = await db.many(
-            `SELECT a.started_at, a.finished_at
-               FROM codes_attempts a JOIN run_tasks t ON t.id = a.task_id
-              WHERE t.subject = $1 AND a.machine = ANY($2::text[]) AND a.started_at IS NOT NULL
-                AND (a.finished_at IS NULL OR a.finished_at > $3::timestamptz)`,
-            [subject, nodes, new Date(dayStart).toISOString()],
+    /** The wall clock Run would give a job with these args, before any hold caps it (run-client.js submit). */
+    function wallOf(args, limits = null) {
+        const asked = Number(limits && limits.wall_ms) || Number(args && args.limits && args.limits.ms) || DEFAULT_WALL_MS;
+        return Math.max(1000, Math.min(MAX_WALL_MS, asked));
+    }
+
+    /** What the person's holds of that UTC day charge: an open hold all it holds, a settled one what it used. */
+    async function chargedOn(subject, day) {
+        const row = await db.one(
+            `SELECT COALESCE(SUM(CASE WHEN state = 'held' THEN held_ms ELSE 0 END), 0)::bigint AS held,
+                    COALESCE(SUM(CASE WHEN state = 'settled' THEN used_ms ELSE 0 END), 0)::bigint AS used
+               FROM codes_free_minute_holds WHERE subject = $1 AND day = $2::date`,
+            [subject, day],
         );
-        let ms = 0;
-        for (const r of rows) {
-            const from = Math.max(dayStart, new Date(r.started_at).getTime());
-            const to = Math.min(now, r.finished_at ? new Date(r.finished_at).getTime() : now);
-            if (to > from) ms += to - from;
-        }
-        return Math.ceil(ms / 60_000);
+        return { held: Number(row.held) || 0, used: Number(row.used) || 0 };
     }
 
     async function policy(subject) {
         const now = store.now();
-        const resets = new Date(now - (now % DAY_MS) + DAY_MS).toISOString();
-        if (!enforced || !subject) return { enforced: false, daily_minutes: enforced ? daily : null, used_minutes: 0, left_minutes: null, resets_at: resets };
-        const used = await usedToday(subject, now);
-        return { enforced: true, daily_minutes: daily, used_minutes: used, left_minutes: Math.max(0, daily - used), resets_at: resets };
+        const resets = new Date(dayStartOf(now) + DAY_MS).toISOString();
+        if (!enforced || !subject) return { enforced: false, daily_minutes: enforced ? daily : null, used_minutes: 0, held_minutes: 0, left_minutes: null, resets_at: resets };
+        const c = await chargedOn(subject, dayOf(now));
+        const leftMs = Math.max(0, dailyMs - c.used - c.held);
+        return {
+            enforced: true, daily_minutes: daily,
+            used_minutes: Math.ceil(c.used / MINUTE_MS), held_minutes: Math.ceil(c.held / MINUTE_MS),
+            left_minutes: leftMs >= MIN_HOLD_MS ? Math.floor(leftMs / MINUTE_MS) : 0, resets_at: resets,
+        };
     }
 
-    /** Before a task is placed on `node`: a shared node needs free minutes left today. */
-    async function admit(subject, node) {
-        if (!enforced || !isShared(node)) return { ok: true };
-        const p = await policy(subject);
-        if (p.left_minutes > 0) return { ok: true, left_minutes: p.left_minutes };
-        throw Object.assign(new Error(`Your ${daily} free minutes on shared nodes are used for today. They come back at ${p.resets_at.slice(11, 16)} UTC, or run it on your own machine.`), {
-            status: 429, code: 'codes.free_minutes_used', resets_at: p.resets_at,
+    function usedUp(resets) {
+        return Object.assign(new Error(`Your ${daily} free minutes on shared nodes are used for today. They come back at ${resets.slice(11, 16)} UTC, or run it on your own machine.`), {
+            status: 429, code: 'codes.free_minutes_used', resets_at: resets,
         });
     }
 
-    return { policy, admit, isShared, enforced };
+    /**
+     * Before a job is written or sent: a job that may run on a shared node (`node` shared, or null when Run will place
+     * it) holds min(what is left today, its wall clock). The same key (a retried submit) keeps its one open hold.
+     */
+    async function hold({ subject, taskId = null, key, node = null, wallMs = DEFAULT_WALL_MS }) {
+        if (!enforced) return null;
+        if (node && !isShared(node)) return null;
+        if (!subject || !key) throw new Error('a free-minutes hold needs a person and a job key');
+        const wall = Math.max(1000, Math.min(MAX_WALL_MS, Number(wallMs) || DEFAULT_WALL_MS));
+        return await store.tx(async () => {
+            await db.exec('INSERT INTO codes_free_minute_people (subject) VALUES ($1) ON CONFLICT (subject) DO NOTHING', [subject]);
+            await db.one('SELECT subject FROM codes_free_minute_people WHERE subject = $1 FOR UPDATE', [subject]);
+            const open = await db.maybe("SELECT * FROM codes_free_minute_holds WHERE job_key = $1 AND state = 'held'", [String(key)]);
+            if (open) return { id: open.id, held_ms: Number(open.held_ms), node: open.node || null };
+            const now = store.now();
+            const day = dayOf(now);
+            const c = await chargedOn(subject, day);
+            const left = dailyMs - c.used - c.held;
+            if (left < MIN_HOLD_MS) throw usedUp(new Date(dayStartOf(now) + DAY_MS).toISOString());
+            const held = Math.min(left, wall);
+            const id = store.newId('fmh');
+            await db.exec(
+                `INSERT INTO codes_free_minute_holds (id, subject, day, task_id, job_key, node, held_ms, state, created_at)
+                 VALUES ($1, $2, $3::date, $4, $5, $6, $7, 'held', $8::timestamptz)`,
+                [id, subject, day, taskId, String(key), node || null, held, new Date(now).toISOString()],
+            );
+            return { id, held_ms: held, node: node || null };
+        });
+    }
+
+    async function attach(holdId, jobId) {
+        if (!holdId || !jobId) return;
+        await db.exec("UPDATE codes_free_minute_holds SET job_id = $2 WHERE id = $1 AND state = 'held'", [holdId, String(jobId)]);
+    }
+
+    async function release(holdId) {
+        if (!holdId) return;
+        await db.exec("UPDATE codes_free_minute_holds SET state = 'settled', used_ms = 0, settled_at = $2::timestamptz WHERE id = $1 AND state = 'held'",
+            [holdId, store.iso()]);
+    }
+
+    async function started(jobId, at) {
+        const ms = msOf(at);
+        if (!enforced || !jobId || ms == null) return;
+        await db.exec("UPDATE codes_free_minute_holds SET started_at = $2::timestamptz WHERE job_id = $1 AND state = 'held' AND started_at IS NULL",
+            [String(jobId), new Date(ms).toISOString()]);
+    }
+
+    /**
+     * The job ended. Used: Run's start to its end (to now when the end is not said). A job that ran on a machine that is
+     * not shared, or expired before it was placed, used nothing. A job whose start Run never said is charged its whole
+     * hold: the hold is the bound, and an unknown is not free.
+     */
+    async function settle({ jobId, state = null, startedAt = null, finishedAt = null, machine = null }) {
+        if (!jobId) return null;
+        const h = await db.maybe("SELECT * FROM codes_free_minute_holds WHERE job_id = $1 AND state = 'held'", [String(jobId)]);
+        if (!h) return null;
+        const now = store.now();
+        const from = msOf(startedAt) ?? msOf(h.started_at);
+        let used;
+        if (machine && !isShared(machine)) used = 0;
+        else if (from == null) used = state === 'expired' ? 0 : Number(h.held_ms);
+        else used = Math.max(0, (msOf(finishedAt) ?? now) - from);
+        return await db.maybe(
+            `UPDATE codes_free_minute_holds SET state = 'settled', used_ms = $2, settled_at = $3::timestamptz,
+                started_at = COALESCE(started_at, $4::timestamptz) WHERE id = $1 AND state = 'held' RETURNING *`,
+            [h.id, Math.round(used), new Date(now).toISOString(), from == null ? null : new Date(from).toISOString()],
+        );
+    }
+
+    return { policy, hold, attach, release, started, settle, isShared, wallOf, enforced };
 }
 
-module.exports = { createFreeMinutes };
+module.exports = { createFreeMinutes, DAY_MS, MIN_HOLD_MS };

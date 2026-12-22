@@ -217,6 +217,36 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         return agents.size ? { name, agents: [...agents] } : null;
     }
 
+    /**
+     * Free minutes on shared nodes (plan new 269, server/domain/free-minutes.js), before anything of a job is written or
+     * sent. While the limit is on, the node is chosen here: the task's pin, else the machine the fleet's router picks for
+     * the agent, and the job is pinned to it, so Run never places it on a shared node nobody counted. A shared node, or
+     * none known (Run may place it on one), takes a bounded hold; the job's wall clock is capped to it. Throws the 429
+     * when nothing is left today. Off, it changes nothing: the pin as it was, no hold, no limits.
+     * → { node, hold, limits }
+     */
+    async function freePlacement({ subject, agent, pin, taskId, key, args = null, wallMs = null }) {
+        if (!freeMinutes || !freeMinutes.enforced) return { node: pin || null, hold: null, limits: null };
+        const node = pin || await routedMachine(subject, agent);
+        const hold = await freeMinutes.hold({ subject, taskId, key, node, wallMs: wallMs || freeMinutes.wallOf(args) });
+        return { node, hold, limits: hold ? { wall_ms: hold.held_ms } : null };
+    }
+    /** The device the fleet's router would use for this agent (fleet.forRouter's machine), when it is a Bot device id. */
+    async function routedMachine(subject, agent) {
+        const runner = agent ? attemptStore.RUNNER_OF[agent] || null : null;
+        const f = runner ? await fleetFor(subject) : null;
+        const machine = f && f[runner] ? f[runner].machine : null;
+        return typeof machine === 'string' && /^dev_[0-9A-HJKMNP-TV-Z]{26}$/.test(machine) ? machine : null;
+    }
+    /** A job that was never sent gives its hold back. */
+    async function freeRelease(free) {
+        if (free && free.hold && freeMinutes) await freeMinutes.release(free.hold.id);
+    }
+    /** The Run job a hold is for, so its end settles it. */
+    async function freeAttach(free, jobId) {
+        if (free && free.hold && freeMinutes) await freeMinutes.attach(free.hold.id, jobId);
+    }
+
     /** Record one placement outcome at the task's end, exactly once. A stopped task is the person's own act: not counted. */
     async function recordPlacementOutcome(row) {
         if (!row || !row.placement_option_key || !row.placement_step_kind || !placementContext) return row;
@@ -565,6 +595,17 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                     });
                 }
             }
+            // Free minutes on shared nodes (plan new 269): the job's hold learns when Run started it, and is settled
+            // with what it ran when it ends. A conductor's turn is its own job, so the idle time between turns is not.
+            if (freeMinutes && freeMinutes.enforced) {
+                const jobId = (next.job && next.job.id) || current.job_id;
+                const startedAt = next.startedAt || (next.job && next.job.timings && next.job.timings.started_at) || null;
+                if (TERMINAL.has(state)) {
+                    await freeMinutes.settle({ jobId, state, startedAt, finishedAt: next.finishedAt || (next.job && next.job.timings && next.job.timings.finished_at) || null, machine: machineOf(next.job) });
+                } else if (startedAt) {
+                    await freeMinutes.started(jobId, startedAt);
+                }
+            }
             if (TERMINAL.has(updated.state) && prBindings) {
                 try { await prBindings.maybeBind(updated); } catch (e) { log.warn(`[Codes] pr-bind ${updated.id}: ${String((e && e.message) || e).slice(0, 200)}`); }
             }
@@ -627,8 +668,6 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
 
     async function start({ subject, project, args, via = null, key = null, actorRef = null, attachmentIds = [], messageId = null, pin = null, mode = null, prWake = null }) {
         if (pin && !/^dev_[0-9A-HJKMNP-TV-Z]{26}$/.test(pin)) throw new Error('the Link machine id is invalid');
-        // A shared node takes a task only while the person has free minutes left today (plan new 269); throws a 429.
-        if (pin && freeMinutes) await freeMinutes.admit(subject, pin);
         // Where the request started (the Dock's Code tab, codes.task-summary@1 mode): openvibe or repo. Rows from
         // before it, and tasks other callers start without naming one, read back by their repository.
         const startMode = mode === 'openvibe' || mode === 'repo' ? mode : null;
@@ -705,6 +744,9 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const placementLine = placed ? placed.line : null;
         const placementKey = placed ? placed.option_key : null;
         const placementKind = placed ? `harness.${taskKind}` : null;
+        // Free minutes on shared nodes (plan new 269): the node is chosen and its hold taken before the task is written
+        // or anything is sent; a person with none left today gets a 429 and nothing of the task exists.
+        const free = refusal ? { node: pin || null, hold: null, limits: null } : await freePlacement({ subject, agent, pin, taskId: id, key: id, args: runArgs });
         let inserted = existing;
         if (!inserted) await store.tx(async () => {
             inserted = await db.one(`INSERT INTO run_tasks (id, subject, project_id, repo, ref, prompt, agent, push, pull_request, state, via, idempotency_key, actor_ref, placement_line, placement_option_key, placement_step_kind, pin, goal, mode, model_plan, plan_source, preset, created_at, updated_at, agent_chosen)
@@ -713,7 +755,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             if (claims.length) await filesStore.link(subject, claims, { taskId: id, attemptN: 1, messageId: turnId });
             await taskOutbox.emitTask(inserted, null);
             return inserted;
-        });
+        }).catch(async (e) => { await freeRelease(free); throw e; });
         // Sharing (design 2026-11-06): the task is its owner's. The person's default audience for new tasks, then the
         // Share sheet changes just this one. A sharing system that is unavailable leaves the task unreadable to
         // others: every read asks canView, and a missing row answers no.
@@ -752,10 +794,11 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             // The real Run client waits for its auth token first. Gate at the last step before HTTP,
             // not before an async credential lookup during which the owner could have stopped the wake.
             if (prWake && !run.admitsBeforeSubmit && !await beforeSend()) {
+                await freeRelease(free);
                 const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [id]);
                 return current?.job_id ? current : { ...current, wakeOutcome: 'stopped' };
             }
-            job = await run.submit({ subject, project, args: input, key: id, ...(pin ? { node: pin } : {}),
+            job = await run.submit({ subject, project, args: input, key: id, ...(free.node ? { node: free.node } : {}), ...(free.limits ? { limits: free.limits } : {}),
                 ...(prWake && run.admitsBeforeSubmit ? { beforeSend } : {}) });
             if (prWake && (!/^job_[0-9A-HJKMNP-TV-Z]{26}$/.test(job?.id || '') || !STATES.has(job.state)
                 || (job.idempotency_key != null && job.idempotency_key !== id))) throw new Error('Run did not confirm this wake');
@@ -764,7 +807,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                 job = null; // an unvalidated response is not a receipt
                 const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [id]);
                 if (current?.job_id) return current; // a scoped Run event can win even if the reply was lost
-                if (denied) return { ...current, wakeOutcome: 'stopped' };
+                if (denied) { await freeRelease(free); return { ...current, wakeOutcome: 'stopped' }; }
                 // Short-lived preparation can change between retries. A conflict may name the original
                 // job; match its existing delegated receipt before settling, without retaining credentials.
                 if (sent && prWake.uncertain && e instanceof RunError && e.status === 409 && e.code === 'run.idempotency.conflict') {
@@ -780,11 +823,14 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                     const refused = !sent || (e instanceof RunError && (e.code === 'run.unconfigured'
                         || (e.status >= 400 && e.status < 500 && e.status !== 408
                             && (e.status !== 409 || e.code === 'run.job.node_offline'))));
+                    // Unknown: Run may hold the job, so its hold stays until the job's end settles it.
                     if (!refused || prWake.uncertain) return { ...current, wakeOutcome: 'unknown' };
+                    await freeRelease(free);
                     return { ...current, wakeOutcome: 'refused', wakeError: e instanceof RunError ? `${e.code}: ${e.message}` : e.message };
                 }
             } else {
                 const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
+                await freeRelease(free);
                 await attemptStore.end(first.attempt.id, { state: 'failed', reason: refusal ? 'refused' : 'error', finished_at: store.iso() });
                 const failed = await store.tx(async () => {
                     const row = await db.one(`UPDATE run_tasks SET state = 'failed', error = $2, outcome = 'unfinished', outcome_note = $3, end_state = CASE WHEN goal IS NOT NULL THEN 'failed' ELSE end_state END, finished_at = $4::timestamptz, updated_at = $5
@@ -800,6 +846,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                 return failed;
             }
         }
+        if (free.hold) await freeMinutes.attach(free.hold.id, job.id);
         if (prWake) {
             const attached = await prWake.accept(job);
             if (!attached) return { ...inserted, wakeOutcome: 'unknown' };
@@ -1180,14 +1227,18 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             return { attempt, created: true, row: failed, error: e.message };
         }
         let job;
+        let free = null;
         try {
+            // Free minutes on shared nodes (plan new 269): the retry's node and hold, before its job is sent.
+            free = await freePlacement({ subject: row.subject, agent: plan.agent || null, pin: row.pin || null, taskId: row.id, key: attempt.id, args });
             // The follow-up runs on a run token of its own, with the budget that is left: a follow-up that spends
             // through AI is capped like any other attempt.
             const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left, pin: row.pin || null });
             await attemptStore.bind(attempt.id, { run_mode: funding.mode });
-            job = await run.submit({ subject: row.subject, project: row.project_id, args: await withEnv(row.subject, args, funding.env), key: attempt.id, ...(row.pin ? { node: row.pin } : {}) });
+            job = await run.submit({ subject: row.subject, project: row.project_id, args: await withEnv(row.subject, args, funding.env), key: attempt.id, ...(free.node ? { node: free.node } : {}), ...(free.limits ? { limits: free.limits } : {}) });
         } catch (e) {
             const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
+            await freeRelease(free);
             await attemptStore.end(attempt.id, { state: 'failed', reason: 'error', finished_at: store.iso() });
             const failed = await db.one(`UPDATE run_tasks SET outcome = 'unfinished', outcome_note = $2, updated_at = $3 WHERE id = $1 RETURNING *`,
                 [row.id, `the next attempt could not start: ${why}`, store.now()]);
@@ -1195,6 +1246,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             await recordPlacementOutcome(failed);
             return { attempt, created: true, row: failed, error: why };
         }
+        if (free && free.hold) await freeMinutes.attach(free.hold.id, job.id);
         await attemptStore.bind(attempt.id, { job_id: job.id, state: 'queued' });
         const updated = await db.one(
             `UPDATE run_tasks SET job_id = $2, state = 'queued', outcome = NULL, outcome_note = NULL, error = NULL,
@@ -1311,6 +1363,15 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             await recordPlacementOutcome(stopped);
             return { error: 'the task has no budget left', row: stopped };
         }
+        // Free minutes on shared nodes (plan new 269): the next turn's node and hold, before its attempt is written or
+        // the task moves; with none left today the task stays as it was and the person is told why.
+        let free;
+        try {
+            free = await freePlacement({ subject: row.subject, agent: plan.agent || null, pin: row.pin || null, taskId: row.id, key: store.newId('fmk'), args: null });
+        } catch (e) {
+            if (e && e.code === 'codes.free_minutes_used') return { error: e.message, code: e.code, status: e.status, row };
+            throw e;
+        }
         const locked = await store.tx(async () => {
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
             if (!current) return { error: 'no such task' };
@@ -1332,15 +1393,16 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
                 [row.id, store.now()]);
             return { row: current };
         });
-        if (locked.error) return { error: locked.error };
+        if (locked.error) { await freeRelease(free); return { error: locked.error }; }
         let job;
         try {
             const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left, pin: row.pin || null });
             await attemptStore.bind(attempt.id, { run_mode: funding.mode });
             const args = followUpArgs(row, plan);
-            job = await run.submit({ subject: row.subject, project: row.project_id, args: await withEnv(row.subject, args, funding.env), key: attempt.id, ...(row.pin ? { node: row.pin } : {}) });
+            job = await run.submit({ subject: row.subject, project: row.project_id, args: await withEnv(row.subject, args, funding.env), key: attempt.id, ...(free.node ? { node: free.node } : {}), ...(free.limits ? { limits: free.limits } : {}) });
         } catch (e) {
             const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
+            await freeRelease(free);
             await attemptStore.end(attempt.id, { state: 'failed', reason: 'error', finished_at: store.iso() });
             const failed = await db.one(`UPDATE run_tasks SET state = 'failed', error = $2, outcome = 'unfinished', outcome_note = $3, finished_at = $4::timestamptz, updated_at = $5 WHERE id = $1 RETURNING *`,
                 [row.id, why, `the next attempt could not start: ${why}`, store.iso(), store.now()]);
@@ -1348,6 +1410,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             await recordPlacementOutcome(failed);
             return { error: why, row: failed, attempt };
         }
+        if (free.hold) await freeMinutes.attach(free.hold.id, job.id);
         await attemptStore.bind(attempt.id, { job_id: job.id, state: 'queued' });
         const updated = await db.one('UPDATE run_tasks SET job_id = $2, updated_at = $3 WHERE id = $1 RETURNING *', [row.id, job.id, store.now()]);
         await taskOutbox.emitTask(updated, row.state);
@@ -1459,7 +1522,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
 
     return {
         start, attachWakeJob, rejectWake, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
-        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn,
+        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn, freePlacement, freeRelease, freeAttach,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,
         setForge(f) { forge = f || null; },

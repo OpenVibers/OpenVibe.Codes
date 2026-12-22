@@ -16,7 +16,7 @@
  *   GET  /me/agents/sign-in/:job/events        → text/event-stream: what it prints (its sign-in link) and how it ended
  *   POST /me/agents/sign-in/:job/code { code } → { sent }: the code its sign-in page showed you
  *   PUT  /me/settings           → { settings }: save any of them (a field left out keeps what it had)
- *   GET  /me/free-minutes       → { enforced, daily_minutes, used_minutes, left_minutes, resets_at }: shared-node minutes today
+ *   GET  /me/free-minutes       → { enforced, daily_minutes, used_minutes, held_minutes, left_minutes, resets_at }: shared-node minutes today
  */
 const express = require('express');
 const { http, validate } = require('openvibe-contracts');
@@ -226,7 +226,7 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
     r.get('/me/free-minutes', actorLimits.reads('codes.read'), async (req, res) => {
         const subject = await subjectOf(req);
         if (!subject) return problem(req, res, 401, 'auth.required', 'sign in to read your free minutes');
-        if (!freeMinutes) return res.json({ enforced: false, daily_minutes: null, used_minutes: 0, left_minutes: null, resets_at: null });
+        if (!freeMinutes) return res.json({ enforced: false, daily_minutes: null, used_minutes: 0, held_minutes: 0, left_minutes: null, resets_at: null });
         return res.json(await freeMinutes.policy(subject));
     });
 
