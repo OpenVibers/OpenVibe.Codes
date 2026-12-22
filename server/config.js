@@ -99,6 +99,9 @@ function load(env = process.env) {
         },
         // New task behavior is owner opt-in. A saved plan has no effect until this switch is on.
         modelPlans: { enabled: bool(env.CODES_MODEL_PLANS) },
+        // Mission Control (/mission, plan new 189): the signed-in person's own orchestration status, read-only. Off by
+        // default; with it off the page is not found.
+        missionControl: { enabled: bool(env.CODES_MISSION_CONTROL) },
         // A run token (Codes C3): the short-lived Network token an attempt's harness carries, so that AI knows whose
         // key and whose budget the run is. Two hours is the longest a coding attempt may run.
         runTokens: {
