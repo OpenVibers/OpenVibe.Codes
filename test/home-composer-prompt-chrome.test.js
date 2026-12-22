@@ -19,6 +19,7 @@ const say = (s) => process.stdout.write(s + '\n');
 const COMPOSER = '.co-session .ovse-compose .ovt-composer';
 const FRAME = 'https://openvibe.network';
 const MESSENGER = '/js/messenger.js';
+const PHONE_REVIEW = 'Review last commit';
 // Use the shipped composer entry point once the signed-in fixture has finished
 // navbar auth. Its short startup fallback belongs to the sign-in flow.
 const signedInMessenger = `(() => {
@@ -304,17 +305,18 @@ async function acceptPrompt(p, label, { expected, hold = false } = {}) {
 // Capture the incoming line at insertion, then measure in a frame after
 // Shared's already-queued fit. The outgoing line must still exist. No fake
 // hints, sleeps used as paint barriers or timer acceleration.
-async function checkRotation(p, width, phone, label, network) {
+async function checkRotation(p, width, phone, label, network, expectedIncoming = null) {
     await acceptPrompt(p, label + ' before rotation');
     const pair = await p.evaluate(`new Promise((resolve, reject) => {
         const ta = document.querySelector(${JSON.stringify(COMPOSER + ' textarea')});
         const ghost = ta.nextElementSibling;
+        const expected = ${JSON.stringify(expectedIncoming)};
         const observer = new MutationObserver(() => {
             const lines = ghost.querySelectorAll('.ovt-line');
             if (lines.length !== 2 || !lines[1].classList.contains('is-in') || lines[0].classList.contains('is-out')) return;
             const term = line => line.querySelector('.ovt-term').textContent;
             const outgoing = term(lines[0]), active = term(lines[1]);
-            if (active === outgoing) return;
+            if (active === outgoing || (expected && active !== expected)) return;
             observer.disconnect();
             requestAnimationFrame(() => {
                 clearTimeout(timeout);
@@ -330,9 +332,12 @@ async function checkRotation(p, width, phone, label, network) {
                     activeWidth: activeBox.width, availableWidth: ghostBox.width, font: getComputedStyle(term).font });
             });
         });
-        const timeout = setTimeout(() => { observer.disconnect(); reject(new Error('no real overlapping hints')); }, 10000);
+        const timeout = setTimeout(() => {
+            observer.disconnect();
+            reject(new Error(expected ? 'no real rotation into ' + expected : 'no real overlapping hints'));
+        }, expected ? 35000 : 10000);
         observer.observe(ghost, { childList: true });
-    })`);
+    })`, expectedIncoming ? 40000 : 15000);
     assert.notStrictEqual(pair.active, pair.outgoing, label + ': crossed a real rotation');
     assert.ok(pair.overlapping, label + ': fit was measured while both real lines were present');
     assert.ok(pair.fits, label + ': fitted incoming hint stays inside its box (' + JSON.stringify(pair) + ')');
@@ -372,6 +377,7 @@ function checkPrompt(r, width, phone, label) {
     if (phone) {
         assert.ok(r.examples.every((x) => x.length <= 24), `${label}: phone examples are short enough to fit: ${r.examples.join(' | ')}`);
         assert.ok(r.examples.includes('Fix a failing test'), `${label}: phone example list is the short one`);
+        assert.ok(r.examples.includes(PHONE_REVIEW), `${label}: the phone lists "${PHONE_REVIEW}"`);
         assert.ok(!r.examples.includes('Fix the failing test in my repository'), `${label}: the long computer example is not on a phone`);
     } else {
         assert.ok(r.examples.includes('Fix the failing test in my repository'), `${label}: computer keeps the full example list`);
@@ -407,7 +413,7 @@ function checkPrompt(r, width, phone, label) {
             }
             assert.strictEqual(p.state.doc?.status, 200, 'mounted Codes homepage response');
             checkPrompt(await readPrompt(p, width, width === 390, `${width} initial`, network), width, width === 390, `${width} initial`);
-            await checkRotation(p, width, width === 390, `${width} initial`, network);
+            await checkRotation(p, width, width === 390, `${width} initial`, network, width === 390 ? PHONE_REVIEW : null);
             // New session rebuilds the composer at either width.
             const replaced = await p.evaluate(`(() => {
                 const session = document.querySelector('.co-session');

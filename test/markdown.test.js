@@ -12,26 +12,34 @@ assert.strictEqual(t, '<p>Intro</p>\n<div class="table-wrap" tabindex="0" role="
     + '<tr><td>a | b</td><td><strong>x</strong></td></tr><tr><td>&lt;script&gt;</td><td></td></tr></tbody></table></div>\n<p>after</p>');
 assert.strictEqual(markdown('a | b\nc | d'), '<p>a | b c | d</p>', 'pipes without a delimiter row are text');
 assert.strictEqual(markdown('| a | b |\n| --- |'), '<p>| a | b | | --- |</p>', 'a delimiter row must match the header');
-function checkGrowth(message, input, size, repetitions = 1) {
+function checkGrowth(message, input, size) {
     const sources = [input(size), input(2 * size)];
     const cpuUsage = process.threadCpuUsage ?? process.cpuUsage;
+    const minimumMicros = 4000;
+    const maxRepetitions = 65536;
     for (let round = 0; round < 3; round++) sources.forEach(src => markdown(src));
-    const samples = [[], []];
-    for (let round = 0; round < 6; round++) {
-        for (const i of [round % 2, 1 - round % 2]) {
-            const started = cpuUsage();
-            for (let sample = 0; sample < repetitions; sample++) markdown(sources[i]);
-            const { user, system } = cpuUsage(started);
-            samples[i].push(user + system);
+    for (let repetitions = 1; repetitions <= maxRepetitions; repetitions *= 2) {
+        const samples = [[], []];
+        for (let round = 0; round < 6; round++) {
+            for (const i of [round % 2, 1 - round % 2]) {
+                const started = cpuUsage();
+                for (let sample = 0; sample < repetitions; sample++) markdown(sources[i]);
+                const { user, system } = cpuUsage(started);
+                samples[i].push(user + system);
+            }
         }
+        // Batch both sizes equally until the samples exceed the CPU clock's
+        // resolution. Allow for collections and one unusually cheap sample.
+        const [small, large] = samples.map(values => values.sort((a, b) => a - b)[1]);
+        if (Math.min(small, large) < minimumMicros && repetitions < maxRepetitions) continue;
+        assert.ok(Math.min(small, large) >= minimumMicros, `${message}: CPU samples were too short (${small}µs, ${large}µs)`);
+        assert.ok(large < small * 3.5, `${message}: doubling input grew CPU time ${(large / small).toFixed(2)}×`);
+        return;
     }
-    // Allow for occasional collections and a single unusually cheap sample.
-    const [small, large] = samples.map(values => values.sort((a, b) => a - b)[1]);
-    assert.ok(large < small * 3.5, `${message}: doubling input grew CPU time ${(large / small).toFixed(2)}×`);
 }
 
 checkGrowth('wide tables', n => `${'|a'.repeat(n)}|\n${'|-'.repeat(n)}|\n${'| x | y |\n'.repeat(n)}`, 10000);
-checkGrowth('nearly valid delimiters', n => `| a |\n${'|-'.repeat(n)}x`, 20000, 12);
+checkGrowth('nearly valid delimiters', n => `| a |\n${'|-'.repeat(n)}x`, 20000);
 // A header beyond the column limit and a table beyond the row limit stay bounded.
 const columns = '|a'.repeat(5000);
 const divider = '|-'.repeat(5000);
