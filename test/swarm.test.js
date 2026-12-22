@@ -114,6 +114,32 @@ async function roleModel() {
         assert.strictEqual(git(repo, 'rev-parse', 'HEAD'), head);
     });
 
+    await check('planner and pool assignments are pinned; only unassigned Auto may hand off', async () => {
+        const cases = [
+            { plan: [{ title: 'Named', brief: 'Test a label.', agent: 'codex' }, { title: 'Pool', brief: 'Test another label.' }],
+                pool: ['openai-compatible'], want: [['codex', false], ['openai-compatible', false]] },
+            { plan: [{ title: 'Auto', brief: 'Test a label.' }], pool: [], want: [[null, true]] },
+        ];
+        for (const { plan, pool, want } of cases) {
+            const dispatched = [];
+            const fixture = createSwarm({ harness: {
+                store: harness.store,
+                run({ task, agent, handoff }) {
+                    return (async function* () {
+                        if (task === 'review') yield { type: 'result', result: JSON.stringify(plan) };
+                        else {
+                            dispatched.push([agent, handoff]);
+                            yield { type: 'result', is_error: true, result: 'Inert worker refusal' };
+                        }
+                    })();
+                },
+            } });
+            const out = result(await collect(fixture.run({ goal: 'Check ticket routing', cwd: repo, agents: pool, concurrency: 1 })));
+            assert.deepStrictEqual(dispatched, want);
+            assert.ok(out.swarm.tickets.every((ticket) => ticket.status === 'failed'));
+        }
+    });
+
     await check('a dirty working tree is refused before anything runs', async () => {
         fs.writeFileSync(path.join(repo, 'README.md'), '# changed\n');
         model.set([], {});
