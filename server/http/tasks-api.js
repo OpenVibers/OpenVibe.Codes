@@ -35,6 +35,7 @@ const { createRunTasks, TERMINAL } = require('../domain/run-tasks');
 const { createTaskEvents } = require('./task-events');
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
 const { expandMatrix } = require('../domain/bench');
+const { createBenchQueue } = require('../domain/bench-queue');
 const childReport = require('../domain/child-report');
 const { readMultipart, isMultipart } = require('./upload');
 const { corsOpenVibe } = require('./openvibe-origins');
@@ -101,7 +102,7 @@ function runUse(raw) {
     return Object.keys(out).length ? out : bad('use names a model, a harness or an effort');
 }
 
-function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forge = null, tasks = null, modelPlans = null, fleet = null, sharing = null, conductor = null, attachments = null, races = null, machines = null, log = console }) {
+function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forge = null, tasks = null, benchQueue = null, modelPlans = null, fleet = null, sharing = null, conductor = null, attachments = null, races = null, machines = null, log = console }) {
     const r = asyncRouter();
     const db = store.db;
     /** The repository the words name: a Git address in them, or one of the person's recent repositories by its name. */
@@ -125,6 +126,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         return '';
     }
     const taskStore = tasks || createRunTasks({ store, run, config, log });
+    const benchLine = benchQueue || createBenchQueue({ store, tasks: taskStore, log });
     const taskEvents = createTaskEvents({ store, config, log, attempts: taskStore.attempts });
     const problem = (req, res, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
     const json = express.json({ limit: '32kb' });
@@ -692,10 +694,11 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         if (!matrix.length) return problem(req, res, 422, 'codes.bench_empty', 'The benchmark has no tasks.');
         const total = matrix.length;
         if (total > config.bench.maxMatrixSize) return problem(req, res, 422, 'codes.bench_matrix_too_large', `This matrix has ${total} tasks; the limit is ${config.bench.maxMatrixSize}.`);
-        const running = Number(await db.value("SELECT COUNT(*)::int AS n FROM (SELECT actor_ref->'bench'->>'session' AS session FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' GROUP BY actor_ref->'bench'->>'session' HAVING bool_or(state NOT IN ('succeeded','failed','cancelled','expired'))) active", [p.subject]));
-        if (running >= 3) return problem(req, res, 429, 'codes.bench_concurrency_limit', 'A person may have at most three benchmark runs active.');
+        // At most three of the person's benchmark tasks run at once (benchLine): the rest of the matrix waits its
+        // turn, and the tasks still waiting count toward the daily cap as if they had started today.
         const today = store.now() - (store.now() % 86400000);
-        const daily = Number(await db.value("SELECT COUNT(*)::int AS n FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND created_at >= $2", [p.subject, today]));
+        const daily = Number(await db.value("SELECT COUNT(*)::int AS n FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND created_at >= $2", [p.subject, today]))
+            + await benchLine.waiting(p.subject);
         if (daily + total > config.bench.dailyTasks) return problem(req, res, 429, 'codes.bench_daily_limit', `The daily benchmark task cap is ${config.bench.dailyTasks}.`);
 
         let project;
@@ -715,25 +718,29 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         } catch (e) { return problem(req, res, 502, 'codes.bench_project_failed', `Could not get or create the person's bench project: ${e.message}`); }
 
         const session = `${req.params.id}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
-        const started = [];
+        const cells = [];
         const runIds = new Map();
-        try {
-            for (const cell of matrix) {
-                const { task, model, harness, repetition } = cell;
-                const key = `${model}\u0000${harness}\u0000${repetition}`;
-                if (!runIds.has(key)) runIds.set(key, store.newId('brn'));
-                const runId = runIds.get(key);
-                const harnessOffer = harnesses.list().find((h) => h.id === harness);
-                const inputs = Array.isArray(task.files) ? JSON.stringify(task.files).slice(0, 3000) : '';
-                const prompt = `Benchmark ${b.benchmark || req.params.id}, task ${task.id}.\n\n${String(task.prompt).slice(0, 10000)}${inputs ? `\n\nInput files:\n${inputs}` : ''}\n\nReturn only the requested artifact content. Respect the per-task limits: ${Number(definition.limits && definition.limits.ms) || 0} ms, ${Number(definition.limits && definition.limits.tokens) || 0} tokens, $${Number(definition.limits && definition.limits.usd) || 0}.`;
-                const limits = definition.limits || {};
-                const args = parseArgs(JSON.stringify({ kind: 'bench', prompt, agent: harness, model, limits }));
-                const taskRow = await taskStore.start({ subject: p.subject, project, args, via: p.via,
-                    actorRef: { bench: { run_id: runId, task_count: matrix.filter((x) => x.model === model && x.harness === harness && x.repetition === repetition).length, benchmark: `${req.params.id}@${Number(definition.version) || 1}`, session, model, provider: (harnessOffer && harnessOffer.provider) || String(model).split('/')[0] || 'unknown', harness, harness_version: (harnessOffer && harnessOffer.version) || 'unknown', repetition, task_id: String(task.id), kind: definition.kind, expected: task.expected, judges: definition.judges || [], scoring: definition.scoring || {}, limits: definition.limits || {} } } });
-                started.push(taskStore.present(taskRow));
-            }
-        } catch (e) { return problem(req, res, 502, 'codes.bench_start_failed', `Codes started ${started.length} of ${total} tasks: ${e.message}`); }
-        return res.status(202).json({ session, tasks: started, task: started[0] || null, total: started.length });
+        for (const cell of matrix) {
+            const { task, model, harness, repetition } = cell;
+            const key = `${model}\u0000${harness}\u0000${repetition}`;
+            if (!runIds.has(key)) runIds.set(key, store.newId('brn'));
+            const runId = runIds.get(key);
+            const harnessOffer = harnesses.list().find((h) => h.id === harness);
+            const inputs = Array.isArray(task.files) ? JSON.stringify(task.files).slice(0, 3000) : '';
+            const prompt = `Benchmark ${b.benchmark || req.params.id}, task ${task.id}.\n\n${String(task.prompt).slice(0, 10000)}${inputs ? `\n\nInput files:\n${inputs}` : ''}\n\nReturn only the requested artifact content. Respect the per-task limits: ${Number(definition.limits && definition.limits.ms) || 0} ms, ${Number(definition.limits && definition.limits.tokens) || 0} tokens, $${Number(definition.limits && definition.limits.usd) || 0}.`;
+            const limits = definition.limits || {};
+            const args = parseArgs(JSON.stringify({ kind: 'bench', prompt, agent: harness, model, limits }));
+            cells.push({ args,
+                actorRef: { bench: { run_id: runId, task_count: matrix.filter((x) => x.model === model && x.harness === harness && x.repetition === repetition).length, benchmark: `${req.params.id}@${Number(definition.version) || 1}`, session, model, provider: (harnessOffer && harnessOffer.provider) || String(model).split('/')[0] || 'unknown', harness, harness_version: (harnessOffer && harnessOffer.version) || 'unknown', repetition, task_id: String(task.id), kind: definition.kind, expected: task.expected, judges: definition.judges || [], scoring: definition.scoring || {}, limits: definition.limits || {} } } });
+        }
+        let admitted;
+        try { admitted = await benchLine.admit({ subject: p.subject, project, via: p.via, session, cells }); }
+        catch (e) { return problem(req, res, 502, 'codes.bench_start_failed', `Codes could not start this matrix: ${e.message}`); }
+        // The tasks of this matrix that started now (a slot may first go to an earlier matrix's waiting task).
+        const ofSession = (row) => { const ref = typeof row.actor_ref === 'string' ? JSON.parse(row.actor_ref) : row.actor_ref; return !!(ref && ref.bench && ref.bench.session === session); };
+        const started = admitted.started.filter(ofSession).map((row) => taskStore.present(row));
+        // total: the tasks of this matrix; running: its tasks started now; waiting: the person's tasks waiting for a slot.
+        return res.status(202).json({ session, tasks: started, task: started[0] || null, total, running: started.length, waiting: admitted.waiting, limit: benchLine.limit });
     });
 
     /**

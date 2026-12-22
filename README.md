@@ -151,6 +151,10 @@ Behind `CODES_AI_CATALOG` (off by default), the model pickers read OpenVibe.AI's
 
 `/api/v1` limits who calls it, once the caller is known and before any work: `server/http/actor-limits.js`, openvibe-sdk/limits, roadmap WS-R task 4. A signed-in person counts as `user:usr_…`, anyone else by address. Past a limit: `429` problem+json `rate_limited` with `Retry-After`, one `[Limits]` log line and `codes_rate_limited_total{limit,window}`. Reads: `CODES_LIMITS_MINUTE` / `CODES_LIMITS_HOUR` (120 / 3000); the router: 30 a minute, 600 an hour. Never limited per actor: `/api/health`, `/api/ready`, `/release.json`, `/metrics`, sign-in and the public pages (the per-address limit bounds them).
 
+### Benchmark matrices: three tasks at a time
+
+`POST /api/v1/benchmarks/:id/run` (Bench only) admits a whole matrix of tasks × models × harnesses × repetitions, but at most three of a person's benchmark tasks run at once, whichever matrix or cell they belong to ([server/domain/bench-queue.js](server/domain/bench-queue.js), migration 0055). What fits starts now; the rest waits in `codes_bench_waiting` and starts, oldest first, when one of the person's benchmark tasks ends (and from a five-minute sweep after a restart). The answer says `total` (the matrix), `running` (its tasks started now), `waiting` (the person's tasks still waiting) and `limit`. Waiting tasks count toward the daily cap (`CODES_BENCH_DAILY_TASKS`).
+
 ### Race matches and OpenVibe.Bench
 
 Race mode records a finished comparison at OpenVibe.Bench's `POST /api/v1/matches` with Codes' Network service token for audience `openvibe.bench`, scope `bench.judgement.cast` (the same capability Bench requires on the route). Network must grant it to the `codes` client. An absent grant (`invalid_scope`, or Bench's 401/403) is not an error: the race runs, the match is skipped once with `[Codes] race … match skipped: …`, and the race page says it was not recorded.

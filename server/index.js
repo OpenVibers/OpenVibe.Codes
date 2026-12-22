@@ -23,6 +23,7 @@ function createLifecycle({ server, ctx, exit, signals }) {
             () => { if (ctx.publisher) return ctx.publisher.stop(); return undefined; },
             () => { if (ctx.sessionRetention) ctx.sessionRetention.stop(); },
             () => { if (ctx.githubLearningJob) ctx.githubLearningJob(); },
+            () => { if (ctx.benchQueueJob) ctx.benchQueueJob(); },
             () => { if (ctx.knowledgeDreamJob) ctx.knowledgeDreamJob(); },
             () => ctx.keys.client.stop(),
             async () => { if (ctx.telemetryRetention) await ctx.telemetryRetention.stop(); await telemetry.stop(); },
@@ -36,6 +37,8 @@ async function start() {
     const { config } = ctx;
     // GitHub research is due based: the first boot catches an overdue day, then checks once an hour.
     ctx.githubLearningJob = every('codes-github-learning', 60 * 60_000, () => ctx.learning.runOnce(), { initialDelayMs: 10_000, jitterMs: 30_000, log: console });
+    // Waiting benchmark tasks start when one of the person's ends; this sweep also starts them after a restart.
+    ctx.benchQueueJob = every('codes-bench-queue', 5 * 60_000, () => ctx.benchQueue.drainAll(), { initialDelayMs: 20_000, jitterMs: 10_000, log: console });
     if (!config.drill) ctx.knowledgeDreamJob = every('codes-knowledge-dream', 60 * 60_000,
         () => ctx.knowledge.dream(), { initialDelayMs: 30_000, jitterMs: 30_000, log: console });
 
