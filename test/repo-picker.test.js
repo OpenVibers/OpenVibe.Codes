@@ -74,7 +74,8 @@ function listen(handler) {
         return { items: [{ label: 'pat/project', url: 'https://example.com/pat/project.git', private: false, sub: 'custom' }] };
     };
 
-    const t = await boot({ forge, github, fetchCustom });
+    // The selector's displayed create host matches the supplied fake Forge; transport remains stubbed.
+    const t = await boot({ forge, github, fetchCustom, env: { CODES_GIT_URL: 'https://git.openvibe.codes' } });
     const ada = t.network.addUser('ada');
     const bo = t.network.addUser('bo');
     const ola = t.network.addUser('ola', { role: 'owner' });
