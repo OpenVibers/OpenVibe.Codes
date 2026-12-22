@@ -20,6 +20,7 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
     const puts = [];
     const spent = new Map();
     const gone = new Set();
+    const tokenOfTask = new Map();   // codes:<hosted job id> → the jti AI was last asked to register for it
     const ai = { refuse: false, spent: 0.42, unreadable: false, confirm: true, echoUsd: null };
     const aiServer = http.createServer((req, res) => {
         const chunks = [];
@@ -32,6 +33,7 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
                 if (ai.refuse) return send(500, { title: 'down' });
                 const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
                 puts.push(body);
+                if (body.task_ref) tokenOfTask.set(body.task_ref, jti);
                 budgets.set(jti, body);
                 // Today's AI answers no admission; the AI this job needs confirms the reservation it was asked for.
                 return send(200, { jti, budget_usd: ai.echoUsd != null ? ai.echoUsd : body.budget_usd, budget_tokens: null, expires_at: body.expires_at, ...(ai.confirm && body.admission ? { admission: body.admission } : {}) });
@@ -92,6 +94,7 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
     const rowOf = (id) => db.one('SELECT * FROM codes_hosted_jobs WHERE id = $1', [id]);
     const jobOf = async (id) => (await rowOf(id)).job_id;
     const tokensOf = async (id) => { const v = (await rowOf(id)).tokens; return Array.isArray(v) ? v : JSON.parse(v); };
+    const tokenOf = (id) => ({ jti: tokenOfTask.get(`codes:${id}`) });
 
     try {
         await check('off by default: nothing is listed and nothing starts', async () => {
@@ -287,7 +290,7 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
             const r0 = await start(body());
             const id = r0.json().id;
             const jobId = r0.json().job_id;
-            const [token] = await tokensOf(id);
+            const token = tokenOf(id);
             views.set(jobId, hostedJob(jobId, { state: 'running', timings: { ...hostedJob(jobId).timings, finished_at: null } }));
             let out = await settle(id);
             assert.strictEqual(out.verdict, null, 'a running job is not settled');
@@ -325,7 +328,7 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
 
             // The token expired and AI's row is gone: the receipt keeps what it read, and is not final.
             const past = new Date(Date.now() - 60 * 60_000).toISOString();
-            await db.exec('UPDATE codes_hosted_jobs SET tokens = $2::jsonb WHERE id = $1', [id, JSON.stringify([{ ...token, expires_at: past }])]);
+            await db.exec('UPDATE codes_hosted_jobs SET tokens = $2::jsonb WHERE id = $1', [id, JSON.stringify([{ ...(await tokensOf(id))[0], expires_at: past }])]);
             gone.add(token.jti);
             out = await settle(id);
             assert.deepStrictEqual([out.spent_usd, out.verdict, out.final], [0.6, 'pending', false]);
@@ -344,12 +347,12 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
 
         await check('a bill past the budget, or a run past its minutes, is over', async () => {
             let r0 = await start(body());
-            let [token] = await tokensOf(r0.json().id);
+            let token = tokenOf(r0.json().id);
             views.set(r0.json().job_id, hostedJob(r0.json().job_id));
             spent.set(token.jti, 1.07);
             assert.strictEqual((await settle(r0.json().id)).verdict, 'over');
             r0 = await start(body());
-            [token] = await tokensOf(r0.json().id);
+            token = tokenOf(r0.json().id);
             spent.set(token.jti, 0.42);
             views.set(r0.json().job_id, hostedJob(r0.json().job_id, { usage: { seconds: 11 * 60 + 30 } }));
             assert.strictEqual((await settle(r0.json().id)).verdict, 'over');
