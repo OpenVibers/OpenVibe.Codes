@@ -13,6 +13,11 @@ const RUNNING = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FA1';
 const FAILED = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FA2';
 const OLD = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FA3';
 const CONDUCTOR = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FA4';
+const PLACED = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FB1';
+const RENAMED = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FB2';
+const DONE_NOW = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FB3';
+const FAILED_NOW = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FB4';
+const DEE_CONDUCTOR = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FB5';
 const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) || [])[1] || '';
 
 (async () => {
@@ -27,10 +32,22 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
         } finally { await off.close(); }
     }
 
-    const t = await boot({ env: { CODES_MISSION_CONTROL: '1' } });
+    // The balance seam of the fleet (createFleet({ balance })): a read of it is a provider call (engine/balance.js), which
+    // the page must never make. Counted from boot, so a cached read cannot hide one.
+    let balanceReads = 0;
+    const t = await boot({ env: { CODES_MISSION_CONTROL: '1' }, balance: async () => { balanceReads += 1; return { deepseek: { usd: 50, at: new Date().toISOString() } }; } });
     const ada = t.network.addUser('ada');
     const bo = t.network.addUser('bo');
+    const cy = t.network.addUser('cy');
+    const dee = t.network.addUser('dee');
     const db = t.ctx.store.db;
+    const verdict = (body) => (/<h2 id="mc-verdict-h">([^<]*)<\/h2>/.exec(body) || [])[1];
+    // Swap a method of a shared domain object for one check, and put it back whatever happens.
+    const swapped = async (obj, methods, fn) => {
+        const saved = {};
+        for (const [k, v] of Object.entries(methods)) { saved[k] = obj[k]; obj[k] = v; }
+        try { return await fn(); } finally { Object.assign(obj, saved); }
+    };
     try {
         await check('signed out: the sign-in and no status, never indexed, disallowed for crawlers', async () => {
             const r = await t.get('/mission');
@@ -39,6 +56,23 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
             assert.doesNotMatch(r.text, /Work now|Last 24 hours/);
             assert.match(r.text, /<meta name="robots" content="noindex, nofollow"/);
             assert.match((await t.get('/robots.txt')).text, /Disallow: \/mission\n/);
+        });
+
+        await check('stored-only: a cold load reads only the person\'s stored rows: no balance, no Bot, no provider read', async () => {
+            const refreshes = [];
+            const deny = (name) => async () => { refreshes.push(name); throw new Error(`${name} must not run on a page load`); };
+            await db.exec(
+                `INSERT INTO codes_machine_fleet (subject, machine, node_id, name, agent, installed, signed_in, windows, online, reported_at, updated_at)
+                 VALUES ($1,'dev_dee_desk','lnk_dee','dee-desk','deepseek',true,true,'[]'::jsonb,true,now(),now())`,
+                [dee.subject],
+            );
+            await swapped(t.ctx.fleet, { refresh: deny('refresh'), refreshAsService: deny('refreshAsService'), deviceFor: deny('deviceFor') }, async () => {
+                const body = main((await t.get('/mission', { as: dee })).text);
+                assert.match(body, /1 of 1 have room/, 'the stored reading is what the page shows');
+            });
+            assert.deepEqual(refreshes, [], 'no Bot read');
+            assert.equal(balanceReads, 0, 'no balance read: that is a call to the provider with a key that is not the person\'s');
+            await db.exec('DELETE FROM codes_machine_fleet WHERE subject = $1', [dee.subject]);
         });
 
         await check('signed in with nothing yet: Not ready, and it says why', async () => {
@@ -65,6 +99,8 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
                     ($7,$2,'prj_01ARZ3NDEKTSV4RRFFQ69G5FAW','https://github.com/OpenVibers/OpenVibe.Codes','main','The orchestrator','claude-code','succeeded','{}'::jsonb,'conductor',$5,$5)`,
             [RUNNING, ada.subject, FAILED, OLD, now - 60_000, now - 7 * 24 * 3600_000, CONDUCTOR],
         );
+        await db.exec('UPDATE run_tasks SET finished_at = $2::timestamptz WHERE id = $1', [FAILED, new Date(now - 60_000).toISOString()]);
+        await db.exec('UPDATE run_tasks SET finished_at = $2::timestamptz WHERE id = $1', [OLD, new Date(now - 7 * 24 * 3600_000).toISOString()]);
         await db.exec(`INSERT INTO codes_attempts (id, task_id, n, agent, state, tokens, started_at, finished_at)
             VALUES ('att_01ARZ3NDEKTSV4RRFFQ69G5FA1', $1, 1, 'codex', 'running', 4321, now() - interval '20 minutes', now() - interval '5 minutes')`, [RUNNING]);
         await t.ctx.approvals.create({ task: { id: CONDUCTOR, subject: ada.subject }, tool: 'Bash', summary: 'git push origin a-branch' });
@@ -79,8 +115,8 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
             assert.match(body, new RegExp(`href="/tasks/${CONDUCTOR}">Orchestrator<`));
             assert.match(body, />Waiting for you</, 'the orchestrator is idle, waiting for its next message');
             assert.match(body, /<dt>Running<\/dt><dd>1<\/dd>/);
-            assert.match(body, /<dt>Didn(&#39;|')t finish today<\/dt><dd>1<\/dd>/);
-            assert.match(body, /<dt>Done today<\/dt><dd>0<\/dd>/, 'a task from last week is not today\'s, and the orchestrator is not a task');
+            assert.match(body, /<dt>Didn(&#39;|')t finish in the last day<\/dt><dd>1<\/dd>/);
+            assert.match(body, /<dt>Done in the last day<\/dt><dd>0<\/dd>/, 'a task from last week is not today\'s, and the orchestrator is not a task');
             assert.match(body, /<dt>Runs<\/dt><dd>1<\/dd>/);
             assert.match(body, /<dt>Minutes<\/dt><dd>15<\/dd>/);
             assert.match(body, /<dt>Tokens<\/dt><dd>4,321<\/dd>/);
@@ -95,11 +131,93 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
             assert.match(body, /Nothing waits for you/);
         });
 
+        await check('fresh-mixed-unknown: only a fresh, online reading counts as room, and unknown evidence is never Ready', async () => {
+            // A machine that reported two hours ago and a machine that is offline: each says its agent has room.
+            await db.exec(
+                `INSERT INTO codes_machine_fleet (subject, machine, node_id, name, agent, installed, signed_in, windows, online, reported_at, updated_at)
+                 VALUES ($1,'dev_cy_old','lnk_cy_old','cy-old','codex',true,true,'[]'::jsonb,true,now() - interval '2 hours',now() - interval '2 hours'),
+                        ($1,'dev_cy_off','lnk_cy_off','cy-off','opencode',true,true,'[]'::jsonb,false,now(),now())`,
+                [cy.subject],
+            );
+            let body = main((await t.get('/mission', { as: cy })).text);
+            assert.equal(verdict(body), 'Not ready', 'a stale or offline reading is no evidence of room');
+            assert.match(body, /0 of 2 have room · 2 only on an old or offline reading/);
+            assert.match(body, /0 of 2 machines online and reported in the last 30 minutes · the oldest report 2h ago/);
+
+            // Mixed: a fresh machine reports codex full; the stale one still says it has room. The fresh reading wins.
+            const resets = new Date(Date.now() + 3 * 3600_000).toISOString();
+            await db.exec(
+                `INSERT INTO codes_machine_fleet (subject, machine, node_id, name, agent, installed, signed_in, windows, online, reported_at, updated_at)
+                 VALUES ($1,'dev_cy_new','lnk_cy_new','cy-new','codex',true,true,$2::jsonb,true,now(),now())`,
+                [cy.subject, JSON.stringify([{ name: '5h', used: 100, limit: 100, pct: 100, resets_at: resets }])],
+            );
+            body = main((await t.get('/mission', { as: cy })).text);
+            assert.equal(verdict(body), 'Not ready', 'the only fresh reading is full');
+            assert.match(body, /0 of 2 have room/);
+            assert.match(body, /1 of 3 machines online and reported/);
+
+            // The fresh machine frees up: Ready, and the old machines are still named as old.
+            await db.exec(`UPDATE codes_machine_fleet SET windows = '[]'::jsonb WHERE machine = 'dev_cy_new'`);
+            body = main((await t.get('/mission', { as: cy })).text);
+            assert.equal(verdict(body), 'Ready');
+            assert.match(body, /1 of 2 have room · 1 only on an old or offline reading/);
+            assert.match(body, />Old</);
+
+            // The decisions cannot be read: not Ready (it was "Nothing waits for you" before).
+            const broken = async () => { throw new Error('the database is gone'); };
+            await swapped(t.ctx.approvals, { inbox: broken, waiting: broken }, async () => {
+                body = main((await t.get('/mission', { as: cy })).text);
+            });
+            assert.equal(verdict(body), 'Not ready');
+            assert.match(body, /Codes could not read your decisions/);
+            assert.doesNotMatch(body, /Nothing waits for you/);
+
+            // What the machines reported cannot be read: not Ready, and not "nothing reported".
+            await swapped(t.ctx.fleet, { latest: broken, agents: broken, byHarness: broken }, async () => {
+                body = main((await t.get('/mission', { as: cy })).text);
+            });
+            assert.equal(verdict(body), 'Not ready');
+            assert.match(body, /Codes could not read what your machines reported/);
+        });
+
+        await check('work-and-approval-counts: a placed job is getting ready, a finish counts by when it finished, and every decision counts', async () => {
+            const at = Date.now();
+            const day = 24 * 3600_000;
+            const task = (id, state, prompt, kind, created) => db.exec(
+                `INSERT INTO run_tasks (id, subject, project_id, repo, ref, prompt, agent, state, result, kind, created_at, updated_at)
+                 VALUES ($1,$2,'prj_01ARZ3NDEKTSV4RRFFQ69G5FAW','https://github.com/OpenVibers/OpenVibe.Codes','main',$3,'codex',$4,'{}'::jsonb,$5,$6,$6)`,
+                [id, dee.subject, prompt, state, kind, created],
+            );
+            await task(PLACED, 'placed', 'Sent to the machine', 'code', at - 30_000);
+            await task(RENAMED, 'succeeded', 'Done last week, renamed today', 'code', at - 8 * day);
+            await task(DONE_NOW, 'succeeded', 'Done an hour ago', 'code', at - 2 * 3600_000);
+            await task(FAILED_NOW, 'failed', 'Failed two hours ago', 'code', at - 3 * 3600_000);
+            await task(DEE_CONDUCTOR, 'running', 'The orchestrator', 'conductor', at - 3600_000);
+            await db.exec('UPDATE run_tasks SET finished_at = $2::timestamptz WHERE id = $1', [RENAMED, new Date(at - 7 * day).toISOString()]);
+            await db.exec('UPDATE run_tasks SET finished_at = $2::timestamptz WHERE id = $1', [DONE_NOW, new Date(at - 3600_000).toISOString()]);
+            await db.exec('UPDATE run_tasks SET finished_at = $2::timestamptz WHERE id = $1', [FAILED_NOW, new Date(at - 2 * 3600_000).toISOString()]);
+            // The rename: a person's edit moves updated_at, never when the task finished.
+            await db.exec('UPDATE run_tasks SET title = $2, updated_at = $3 WHERE id = $1', [RENAMED, 'A better name', at]);
+            for (let i = 0; i < 51; i += 1) {
+                await t.ctx.approvals.create({ task: { id: DEE_CONDUCTOR, subject: dee.subject }, tool: 'Bash', summary: `step ${i}` });
+            }
+            const body = main((await t.get('/mission', { as: dee })).text);
+            assert.match(body, /<dt>Running<\/dt><dd>0<\/dd>/, 'placed is not running yet');
+            assert.match(body, /<dt>Getting ready<\/dt><dd>1<\/dd>/);
+            assert.match(body, /<dt>Done in the last day<\/dt><dd>1<\/dd>/, 'the renamed task finished last week');
+            assert.match(body, /<dt>Didn(&#39;|')t finish in the last day<\/dt><dd>1<\/dd>/);
+            assert.match(body, /51 wait for your answer/, 'the inbox lists 50; the count is all of them');
+        });
+
         await check('another person sees only their own: nothing of ada\'s', async () => {
             const body = main((await t.get('/mission', { as: bo })).text);
             assert.match(body, /<h2 id="mc-verdict-h">Not ready<\/h2>/);
             assert.match(body, /<dt>Running<\/dt><dd>0<\/dd>/);
             assert.doesNotMatch(body, new RegExp(CONDUCTOR));
+        });
+
+        await check('stored-only, after every load: still no balance read', async () => {
+            assert.equal(balanceReads, 0);
         });
     } finally {
         await t.close();
