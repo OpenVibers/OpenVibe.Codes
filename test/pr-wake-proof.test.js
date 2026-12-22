@@ -8,10 +8,10 @@
  * The comment envelopes are the ones Events builds today (prCommented in its server/github.js): author, author_type,
  * state, body, comment_id, head_sha, html_url, and no author_association, because Events reads it from the user
  * object, where GitHub never puts it. Codes does not use that field: it asks GitHub (the real server/domain/github.js
- * over a fake api.github.com) whether the author can write to the repository now, and whether the PR is open before
- * a stopped ticket is re-opened. The author is also named by author_id, the stable numeric GitHub account id, which
- * Events does not send yet: a comment without it steers nothing, and one whose id is not GitHub's for that login now
- * (a renamed login taken by someone else) neither. Unreadable permission answers 503 so Events retries it.
+ * over a fake api.github.com) who the author's account is now and whether it can write to the repository, and whether
+ * the PR is open before any worker starts. The author is named by author_id, the stable numeric GitHub account id, which
+ * Events does not send yet: a comment without it is ignored:author_unverified (steers nothing), apart from a writer
+ * GitHub refuses (ignored:not_eligible) and from evidence GitHub cannot give now (503, so Events retries it).
  * OpenVibe-Git publishes no Events envelopes (its changes notify through Network/Community), so no Git producer
  * wakes anything. Only Run jobs are "remote mutations" here: each one is counted.
  */
@@ -34,7 +34,9 @@ const ev = (type, payload, subject = SUBJECT) => ({
 const check_ = (conclusion, subject) => ev('github.check.completed', { repo: (subject || SUBJECT).split('#')[0], kind: 'check_run', conclusion, check_name: 'ci', head_sha: 'abc123' }, subject);
 let commentN = 0;
 /** GitHub's stable account ids for the fixture logins. */
-const IDS = { 'wake-owner': 101, 'wake-maintainer': 102, 'org-member': 103, 'read-collab': 104, outsider: 105, 'unknown-person': 106 };
+const IDS = { 'wake-owner': 101, 'wake-maintainer': 102, 'org-member': 103, 'read-collab': 104, outsider: 105, 'unknown-person': 106, 'former-owner': 999 };
+/** Who each account id is on GitHub now (106 has no account any more; 999 once held the login wake-owner). */
+const USERS = { 101: 'wake-owner', 102: 'wake-maintainer', 103: 'org-member', 104: 'read-collab', 105: 'outsider', 999: 'former-owner' };
 /** A github.pr.commented envelope as Events emits it, plus the account id; `association` only to prove a claimed one
  *  is not trusted; `id: null` is the envelope Events sends today (no account id). */
 const comment = (body, author, { type = 'User', state = 'commented', association, id = IDS[author] || 4242, pr = 7 } = {}) => ev('github.pr.commented', {
@@ -44,27 +46,33 @@ const comment = (body, author, { type = 'User', state = 'commented', association
 const quiet = { info() {}, warn() {}, error() {} };
 
 /**
- * The real GitHub reader over a fake api.github.com: who can write now (with GitHub's user record), and whether each
- * PR is open. `fault` makes the permission read fail (an HTTP status, or 'throw' for no answer); `during` runs once
- * while a permission is being read, to write another event in between.
+ * The real GitHub reader over a fake api.github.com: who each account id is now, who can write now (with GitHub's user
+ * record), and each PR's state. `fault` makes the permission read fail (an HTTP status, 'throw' for no answer, or
+ * 'hidden': a 404 because the token cannot see the repository); `prFault` does the same for the PR's state; `during`
+ * runs once while a permission is being read, to write another event in between.
  */
 function fakeGitHub() {
-    const permissions = { 'wake-owner': 'admin', 'wake-maintainer': 'write', 'org-member': 'read', 'read-collab': 'read', outsider: 'none' };
+    const permissions = { 'wake-owner': 'admin', 'wake-maintainer': 'write', 'org-member': 'read', 'read-collab': 'read', outsider: 'none', 'former-owner': 'none' };
     const prs = { 7: { state: 'open', merged: false } };
     const reads = [];
-    const gh = { prs, reads, fault: null, during: null };
+    const gh = { prs, reads, fault: null, prFault: null, during: null };
     const fetchImpl = async (url, opts) => {
         const path = new URL(url).pathname;
         reads.push({ path, token: Boolean(opts && opts.headers && opts.headers.Authorization) });
         const reply = (status, doc) => new Response(JSON.stringify(doc), { status, headers: { 'content-type': 'application/json' } });
-        let m = /^\/repos\/openvibers\/openvibe\.wake\/collaborators\/([^/]+)\/permission$/.exec(path);
+        let m = /^\/user\/(\d+)$/.exec(path);
+        if (m) return USERS[m[1]] ? reply(200, { login: USERS[m[1]], id: Number(m[1]), type: 'User' }) : reply(404, { message: 'Not Found' });
+        m = /^\/repos\/openvibers\/openvibe\.wake\/collaborators\/([^/]+)\/permission$/.exec(path);
         if (m) {
             if (gh.during) { const run = gh.during; gh.during = null; await run(); }
             if (gh.fault === 'throw') throw new Error('connect ETIMEDOUT');
+            if (gh.fault === 'hidden') return reply(404, { message: 'Not Found' });
             if (gh.fault) return reply(gh.fault, { message: 'unavailable' });
             return permissions[m[1]] ? reply(200, { permission: permissions[m[1]], user: { login: m[1], id: IDS[m[1]], type: 'User' } }) : reply(404, { message: 'Not Found' });
         }
         m = /^\/repos\/openvibers\/openvibe\.wake\/pulls\/(\d+)$/.exec(path);
+        if (m && gh.prFault === 'throw') throw new Error('connect ETIMEDOUT');
+        if (m && gh.prFault) return reply(gh.prFault, { message: 'unavailable' });
         if (m && prs[m[1]]) return reply(200, { number: Number(m[1]), ...prs[m[1]] });
         return reply(404, { message: 'Not Found' });
     };
@@ -99,19 +107,27 @@ async function mount(enabled) {
         return r.json();
     };
     const binding = (pr = 7) => db.one('SELECT * FROM pr_bindings WHERE repo = $1 AND pr_number = $2', [REPO, pr]);
-    /** Another ticket of ada's, bound to pull request `pr` of the same repository and finished (so a wake may start). */
-    const bindPr = async (pr) => {
+    /** Another ticket of ada's whose job will open pull request `pr` of the same repository (its result not recorded yet). */
+    const startPr = async (pr) => {
         gh.prs[pr] = { state: 'open', merged: false };
         const other = await t.ctx.tasks.start({ subject: ada.subject, project: PROJECT,
             args: parseArgs(JSON.stringify({ repo: 'https://github.com/OpenVibers/OpenVibe.Wake', prompt: `Fix #${pr}`, permission: 'edit', push: { pull_request: true } })) });
-        await finish(other.id, { ok: true, summary: 'done', push: { pushed: true, branch: `wake-${pr}`, pull_request: `https://github.com/OpenVibers/OpenVibe.Wake/pull/${pr}` } });
         return other.id;
     };
+    /** That ticket's result, which pushed and opened pull request `pr` (recorded again when called again). */
+    const finishPr = (id, pr) => finish(id, { ok: true, summary: 'done', push: { pushed: true, branch: `wake-${pr}`, pull_request: `https://github.com/OpenVibers/OpenVibe.Wake/pull/${pr}` } });
+    /** Another ticket bound to pull request `pr` and finished (so a wake may start). */
+    const bindPr = async (pr) => {
+        const id = await startPr(pr);
+        await finishPr(id, pr);
+        return id;
+    };
+    const bindings = (pr) => db.many('SELECT * FROM pr_bindings WHERE repo = $1 AND pr_number = $2', [REPO, pr]);
     const ended = async (pr) => { const b = await binding(pr); return [b.state, b.ended_reason]; };
     const inbox = (event) => db.maybe('SELECT outcome FROM codes_events_inbox WHERE event_id = $1', [event.event_id]);
     const topics = async () => (await db.many("SELECT topic FROM codes_outbox WHERE topic LIKE 'codes.pr.%' ORDER BY created_at")).map((r) => r.topic);
     jobs.length = 0; // the ticket's own job is not a wake
-    return { t, db, jobs, send, deliver, binding, bindPr, ended, inbox, topics, finish, gh, ticket: task.id };
+    return { t, db, jobs, send, deliver, binding, bindings, startPr, finishPr, bindPr, ended, inbox, topics, finish, gh, ticket: task.id };
 }
 
 (async () => {
@@ -145,48 +161,73 @@ async function mount(enabled) {
             assert.ok(asked.some((r) => r.path.includes('/collaborators/org-member/')) && asked.every((r) => r.token), 'GitHub is asked, with the token, every time');
         });
 
-        await check('a comment without a stable account id, or whose id is not GitHub\'s for that login now, steers nothing', async () => {
-            // Events sends no author_id today: a login alone is not an identity (it can be renamed and re-claimed).
-            assert.strictEqual((await on.send(comment('stop', 'wake-owner', { id: null }))).outcome, 'ignored:not_eligible');
-            assert.strictEqual((await on.send(comment('push my patch instead', 'wake-maintainer', { id: null }))).outcome, 'ignored:not_eligible');
-            // The login wake-owner now belongs to account 101; account 999 (who once held it) is not that writer.
+        await check('a comment without a stable account id is unverified, apart from a refusal; a login is not the account', async () => {
+            // Events sends no author_id today: a login alone is not an identity (it can be renamed and re-claimed). That
+            // is missing evidence, recorded as such, never as GitHub's refusal, and nothing is asked of GitHub.
+            const reads = on.gh.reads.length;
+            assert.strictEqual((await on.send(comment('stop', 'wake-owner', { id: null }))).outcome, 'ignored:author_unverified');
+            assert.strictEqual((await on.send(comment('push my patch instead', 'wake-maintainer', { id: null }))).outcome, 'ignored:author_unverified');
+            assert.strictEqual(on.gh.reads.length, reads, 'GitHub is not asked about a login');
+            // Account 999 once held the login wake-owner; GitHub says 999 is former-owner now, who cannot write.
             assert.strictEqual((await on.send(comment('stop', 'wake-owner', { id: 999 }))).outcome, 'ignored:not_eligible');
             assert.strictEqual((await on.send(comment('push my patch instead', 'wake-owner', { id: 999 }))).outcome, 'ignored:not_eligible');
+            assert.ok(on.gh.reads.some((r) => r.path.endsWith('/collaborators/former-owner/permission')), 'the permission is read for the account the id is now');
+            assert.ok(!on.gh.reads.slice(reads).some((r) => r.path.endsWith('/collaborators/wake-owner/permission')), 'never for the login the envelope names');
+            // Account 106 does not exist any more: GitHub's answer, a final no.
+            assert.strictEqual((await on.send(comment('stop', 'unknown-person'))).outcome, 'ignored:not_eligible');
             assert.strictEqual(on.jobs.length, 0);
             assert.strictEqual((await on.binding()).state, 'active');
         });
 
-        await check('writeAccess: only GitHub\'s own record of the same person with write; unreadable is null, never yes', async () => {
-            let answer = null;
+        await check('writeAccess: GitHub\'s record of the account id, then its permission; unavailable (null) is apart from no (false)', async () => {
+            let who = null;
+            let perm = null;
             const asked = [];
             const gh = createGitHub({ config: { github: { token: 'fixture-github-token' } }, log: quiet, fetchImpl: async (url) => {
-                asked.push(new URL(url).pathname);
+                const path = new URL(url).pathname;
+                asked.push(path);
+                const answer = path.startsWith('/user/') ? who : perm;
                 if (answer === 'throw') throw new Error('socket hang up');
                 return new Response(JSON.stringify(answer.doc), { status: answer.status, headers: { 'content-type': 'application/json' } });
             } });
+            const account = (over = {}) => ({ status: 200, doc: { login: 'wake-owner', id: 101, type: 'User', ...over } });
             const user = (over = {}) => ({ login: 'wake-owner', id: 101, type: 'User', ...over });
+            const ok = account();
+            const admin = { status: 200, doc: { permission: 'admin', user: user() } };
             const cases = [
-                [{ status: 200, doc: { permission: 'admin', user: user() } }, true],
-                [{ status: 200, doc: { permission: 'write', user: user() } }, true],
-                [{ status: 200, doc: { permission: 'read', user: user() } }, false],
-                [{ status: 200, doc: { permission: 'admin', user: user({ id: 999 }) } }, false],
-                [{ status: 200, doc: { permission: 'admin', user: user({ type: 'Bot' }) } }, false],
-                [{ status: 200, doc: { permission: 'admin' } }, false],
-                [{ status: 404, doc: { message: 'Not Found' } }, false],
-                [{ status: 200, doc: { message: 'odd' } }, null],
-                [{ status: 401, doc: {} }, null], [{ status: 403, doc: {} }, null], [{ status: 429, doc: {} }, null],
-                [{ status: 500, doc: {} }, null], [{ status: 502, doc: {} }, null], ['throw', null],
+                // [the account read, the permission read, the answer]
+                [ok, admin, true],
+                [ok, { status: 200, doc: { permission: 'write', user: user() } }, true],
+                [ok, { status: 200, doc: { permission: 'read', user: user() } }, false],
+                [ok, { status: 200, doc: { permission: 'none', user: user() } }, false],
+                [ok, { status: 200, doc: { permission: 'admin', user: user({ type: 'Bot' }) } }, false],
+                [{ status: 404, doc: { message: 'Not Found' } }, admin, false],
+                [account({ type: 'Bot' }), admin, false],
+                [account({ type: 'Organization' }), admin, false],
+                // Unavailable evidence: never a yes, never a final no.
+                [ok, { status: 404, doc: { message: 'Not Found' } }, null],
+                [ok, { status: 200, doc: { permission: 'admin', user: user({ id: 999 }) } }, null],
+                [ok, { status: 200, doc: { permission: 'admin' } }, null],
+                [ok, { status: 200, doc: { message: 'odd' } }, null],
+                [ok, { status: 401, doc: {} }, null], [ok, { status: 403, doc: {} }, null], [ok, { status: 429, doc: {} }, null],
+                [ok, { status: 500, doc: {} }, null], [ok, { status: 502, doc: {} }, null], [ok, 'throw', null],
+                [account({ id: 5 }), admin, null], [account({ login: null }), admin, null],
+                [{ status: 403, doc: {} }, admin, null], [{ status: 429, doc: {} }, admin, null], [{ status: 500, doc: {} }, admin, null], ['throw', admin, null],
             ];
-            for (const [a, want] of cases) {
-                answer = a;
-                assert.strictEqual(await gh.writeAccess(REPO, 'wake-owner', { id: 101 }), want, JSON.stringify(a));
+            for (const [a, b, want] of cases) {
+                who = a; perm = b;
+                assert.strictEqual(await gh.writeAccess(REPO, { id: 101 }), want, `${JSON.stringify(a)} ${JSON.stringify(b)}`);
             }
-            const n = asked.length;
-            assert.strictEqual(await gh.writeAccess(REPO, 'wake-owner'), false, 'no account id: not a writer, GitHub not asked');
-            assert.strictEqual(await gh.writeAccess(REPO, 'wake-owner', { id: '101' }), false);
-            assert.strictEqual(asked.length, n);
+            asked.length = 0;
+            who = ok; perm = admin;
+            assert.strictEqual(await gh.writeAccess(REPO, { id: 101 }), true);
+            assert.deepStrictEqual(asked, ['/user/101', '/repos/openvibers/openvibe.wake/collaborators/wake-owner/permission']);
+            asked.length = 0;
+            assert.strictEqual(await gh.writeAccess(REPO, {}), false, 'no account id: not a writer, GitHub not asked');
+            assert.strictEqual(await gh.writeAccess(REPO, { id: '101' }), false);
+            assert.strictEqual(asked.length, 0);
             const tokenless = createGitHub({ config: {}, fetchImpl: async () => { throw new Error('must not be called'); }, log: quiet });
-            assert.strictEqual(await tokenless.writeAccess(REPO, 'wake-owner', { id: 101 }), null, 'no token: unavailable, not "no"');
+            assert.strictEqual(await tokenless.writeAccess(REPO, { id: 101 }), null, 'no token: unavailable, not "no"');
         });
 
         await check('without a GitHub reader the permission is unavailable: the event throws to be retried, nothing changes', async () => {
@@ -258,7 +299,7 @@ async function mount(enabled) {
             const stop = comment('stop', 'wake-owner', { pr: 8 });
             const feedback = comment('rename the helper', 'wake-maintainer', { pr: 8 });
             try {
-                for (const fault of [503, 'throw', 429, 403]) {
+                for (const fault of [503, 'throw', 429, 403, 'hidden']) {
                     on.gh.fault = fault;
                     const r = await on.deliver(stop);
                     assert.strictEqual(r.status, 503, `${fault}: ${r.text}`);
@@ -334,6 +375,144 @@ async function mount(enabled) {
             assert.strictEqual((await off.t.ctx.prBindings.handleGithubEvent(comment('stop', 'wake-owner', { pr: 10 }))).outcome, 'ignored:ended');
             assert.deepStrictEqual(await off.ended(10), ['ended', 'merged']);
             assert.strictEqual(off.jobs.length, 3, 'only the three tickets\' own jobs');
+        });
+
+        await check('a result recorded again never re-opens or doubles a binding: after a stop, a merge, a close or a follow-up (both switches)', async () => {
+            for (const m of [on, off]) {
+                const name = m === on ? 'on' : 'off';
+                // Stopped, then the ticket's result is recorded again (a redelivered or late run event).
+                const a = await m.bindPr(20);
+                assert.strictEqual((await m.send(comment('stop', 'wake-owner', { pr: 20 }))).outcome, 'stopped');
+                await m.finishPr(a, 20);
+                assert.strictEqual((await m.bindings(20)).length, 1, `${name}: one binding`);
+                assert.deepStrictEqual(await m.ended(20), ['ended', 'stopped_by_person'], `${name}: the stop stands`);
+                // Then merged, then recorded again.
+                assert.strictEqual((await m.send(closed(true, 20))).outcome, 'ended:merged');
+                await m.finishPr(a, 20);
+                assert.deepStrictEqual(await m.ended(20), ['ended', 'merged'], `${name}: the merge stands`);
+                assert.strictEqual((await m.bindings(20)).length, 1);
+                // Active, closed, then recorded again.
+                const b = await m.bindPr(21);
+                assert.strictEqual((await m.send(closed(false, 21))).outcome, 'ended:closed');
+                await m.finishPr(b, 21);
+                assert.deepStrictEqual(await m.ended(21), ['ended', 'closed'], `${name}: the close stands`);
+                assert.strictEqual((await m.bindings(21)).length, 1);
+                assert.strictEqual((await m.send(check_('failure', `${REPO}#21`))).outcome, 'ignored:ended');
+            }
+            // Active and moved to a follow-up: the first task's result recorded again adds no second ticket.
+            const c = await on.bindPr(22);
+            const jobs = on.jobs.length;
+            assert.strictEqual((await on.send(check_('failure', `${REPO}#22`))).outcome, 'woke');
+            await on.finishPr(c, 22);
+            assert.strictEqual((await on.bindings(22)).length, 1, 'no second active binding on the same PR');
+            assert.strictEqual(on.jobs.length, jobs + 1);
+        });
+
+        await check('a PR GitHub ended before its ticket\'s result was recorded binds nothing (merged and closed, both switches)', async () => {
+            for (const m of [on, off]) {
+                for (const [pr, merged] of [[30, true], [31, false]]) {
+                    const id = await m.startPr(pr);
+                    const jobs = m.jobs.length;
+                    m.gh.prs[pr] = { state: 'closed', merged };
+                    assert.strictEqual((await m.send(closed(merged, pr))).outcome, 'ignored:no_binding');
+                    await m.finishPr(id, pr);
+                    assert.deepStrictEqual(await m.bindings(pr), [], `#${pr}: no binding after it ${merged ? 'merged' : 'closed'}`);
+                    assert.strictEqual((await m.send(check_('failure', `${REPO}#${pr}`))).outcome, 'ignored:no_binding');
+                    assert.strictEqual((await m.send(comment('fix it', 'wake-owner', { pr }))).outcome, 'ignored:no_binding');
+                    assert.strictEqual(m.jobs.length, jobs, 'no worker');
+                }
+            }
+            // Merged replaces closed there, never the other way round.
+            await on.send(closed(false, 32));
+            await on.send(closed(true, 32));
+            await on.send(closed(false, 32));
+            assert.strictEqual(await on.db.value('SELECT reason FROM pr_ended WHERE repo = $1 AND pr_number = 32', [REPO]), 'merged');
+        });
+
+        await check('every launch reads GitHub first: a PR merged or closed before its webhook arrived ends the ticket and starts nothing', async () => {
+            await on.bindPr(23);
+            await on.bindPr(24);
+            const jobs = on.jobs.length;
+            on.gh.prs[23] = { state: 'closed', merged: true, merged_at: '2026-12-22T00:00:00Z' };
+            assert.strictEqual((await on.send(check_('failure', `${REPO}#23`))).outcome, 'ended:merged');
+            assert.deepStrictEqual(await on.ended(23), ['ended', 'merged']);
+            on.gh.prs[24] = { state: 'closed', merged: false };
+            assert.strictEqual((await on.send(comment('rename the helper too', 'wake-maintainer', { pr: 24 }))).outcome, 'ended:closed');
+            assert.deepStrictEqual(await on.ended(24), ['ended', 'closed']);
+            assert.strictEqual(on.jobs.length, jobs, 'no worker on a PR GitHub ended');
+            const ends = await on.db.many(`SELECT payload FROM codes_outbox WHERE topic = 'codes.pr.ended' AND payload->>'pr_number' IN ('23', '24') ORDER BY created_at`);
+            assert.deepStrictEqual(ends.map((r) => (typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload).reason), ['merged', 'closed'], 'the portal learns of it');
+        });
+
+        await check('an unreadable PR state starts no worker and is retried (503); the same event wakes once GitHub says open', async () => {
+            await on.bindPr(25);
+            const jobs = on.jobs.length;
+            const red = check_('failure', `${REPO}#25`);
+            try {
+                for (const fault of [500, 'throw', 404]) {
+                    on.gh.prFault = fault;
+                    const r = await on.deliver(red);
+                    assert.strictEqual(r.status, 503, `${fault}: ${r.text}`);
+                    assert.strictEqual(await on.inbox(red), null);
+                    assert.deepStrictEqual(await on.ended(25), ['active', null]);
+                    assert.strictEqual(on.jobs.length, jobs);
+                }
+            } finally { on.gh.prFault = null; }
+            assert.strictEqual((await on.send(red)).outcome, 'woke');
+            assert.strictEqual((await on.send(red)).duplicate, true);
+            assert.strictEqual(on.jobs.length, jobs + 1);
+        });
+
+        await check('a writer\'s feedback on a stopped ticket while the PR state is unreadable keeps it stopped, is retried, and launches once when verified open', async () => {
+            await on.bindPr(26);
+            assert.strictEqual((await on.send(comment('stop', 'wake-owner', { pr: 26 }))).outcome, 'stopped');
+            const jobs = on.jobs.length;
+            const feedback = comment('actually, please fix the flaky test', 'wake-maintainer', { pr: 26 });
+            try {
+                for (const fault of [503, 'throw', 429]) {
+                    on.gh.prFault = fault;
+                    const r = await on.deliver(feedback);
+                    assert.strictEqual(r.status, 503, `${fault}: ${r.text}`);
+                    assert.strictEqual(await on.inbox(feedback), null, 'not recorded, so it is delivered again');
+                    assert.deepStrictEqual(await on.ended(26), ['ended', 'stopped_by_person'], 'kept stopped');
+                    assert.strictEqual(on.jobs.length, jobs);
+                }
+            } finally { on.gh.prFault = null; }
+            assert.strictEqual((await on.send(feedback)).outcome, 'reopened');
+            assert.strictEqual((await on.send(feedback)).duplicate, true);
+            assert.strictEqual(on.jobs.length, jobs + 1, 'launched once');
+            assert.match(on.jobs[on.jobs.length - 1].prompt, /please fix the flaky test/);
+            assert.deepStrictEqual(await on.ended(26), ['active', null]);
+        });
+
+        await check('a stopped ticket re-opens only when a worker starts: merged on GitHub ends it; a running worker or a failed start keeps it stopped', async () => {
+            // GitHub says merged (the webhook has not arrived): the merge is written, nothing re-opens.
+            await on.bindPr(27);
+            assert.strictEqual((await on.send(comment('stop', 'wake-owner', { pr: 27 }))).outcome, 'stopped');
+            on.gh.prs[27] = { state: 'closed', merged: true };
+            assert.strictEqual((await on.send(comment('one more fix', 'wake-owner', { pr: 27 }))).outcome, 'ended:merged');
+            assert.deepStrictEqual(await on.ended(27), ['ended', 'merged']);
+            // Its follow-up still runs when the person stops it: a comment then starts nothing and re-opens nothing.
+            await on.bindPr(28);
+            assert.strictEqual((await on.send(check_('failure', `${REPO}#28`))).outcome, 'woke');
+            assert.strictEqual((await on.send(comment('stop', 'wake-owner', { pr: 28 }))).outcome, 'stopped');
+            const jobs = on.jobs.length;
+            assert.strictEqual((await on.send(comment('one more fix', 'wake-owner', { pr: 28 }))).outcome, 'ignored:fix_running');
+            assert.deepStrictEqual(await on.ended(28), ['ended', 'stopped_by_person']);
+            // The follow-up cannot start (this binding names no branch to push again): the re-open is undone.
+            const id = await on.startPr(29);
+            await on.finish(id, { ok: true, summary: 'done', push: { pushed: true, pull_request: 'https://github.com/OpenVibers/OpenVibe.Wake/pull/29' } });
+            assert.strictEqual((await on.send(comment('stop', 'wake-owner', { pr: 29 }))).outcome, 'stopped');
+            assert.strictEqual((await on.send(comment('one more fix', 'wake-owner', { pr: 29 }))).outcome, 'ignored:fix_running');
+            assert.deepStrictEqual(await on.ended(29), ['ended', 'stopped_by_person']);
+            assert.strictEqual(on.jobs.length, jobs + 1, 'only #29\'s own ticket job');
+        });
+
+        await check('a writer who renamed their login still steers: the account id, not the login, is the person', async () => {
+            await on.bindPr(14);
+            // The comment carries the login of its day; account 101 is wake-owner now, and can write.
+            assert.strictEqual((await on.send(comment('stop', 'old-name-of-owner', { id: 101, pr: 14 }))).outcome, 'stopped');
+            assert.deepStrictEqual(await on.ended(14), ['ended', 'stopped_by_person']);
         });
     } finally {
         await on.t.close();

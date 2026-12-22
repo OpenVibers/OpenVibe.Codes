@@ -8,8 +8,8 @@
  * own test/fixtures/github (same fake repo and PR: OpenVibers/OpenVibe.Codes#999), delivered to /internal/events
  * signed the way Events signs (openvibe-sdk/events, the CODES_EVENTS_SECRET fixture). Those comments carry no
  * author_association (Events reads it from the user object, where GitHub never puts it) and carry the author's stable
- * account id (author_id) Codes requires; whether that account may steer the worker, and whether a stopped PR is still
- * open, is read from a fake api.github.com through the real server/domain/github.js.
+ * account id (author_id) Codes requires; who that account is, whether it may steer the worker, and whether the PR is
+ * still open before a worker starts, is read from a fake api.github.com through the real server/domain/github.js.
  */
 const assert = require('assert');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
@@ -78,7 +78,9 @@ const merged = () => ghEvent('github.pr.updated', SUBJECT, { repo: 'openvibers/o
         fetchImpl: async (url) => {
             const path = new URL(url).pathname;
             const reply = (status, doc) => new Response(JSON.stringify(doc), { status, headers: { 'content-type': 'application/json' } });
-            let m = /^\/repos\/openvibers\/openvibe\.codes\/collaborators\/([^/]+)\/permission$/.exec(path);
+            let m = /^\/user\/(\d+)$/.exec(path);
+            if (m) return ['77', '78'].includes(m[1]) ? reply(200, { login: m[1] === '77' ? 'owner-person' : 'other-person', id: Number(m[1]), type: 'User' }) : reply(404, { message: 'Not Found' });
+            m = /^\/repos\/openvibers\/openvibe\.codes\/collaborators\/([^/]+)\/permission$/.exec(path);
             if (m) return reply(200, { permission: m[1] === 'owner-person' ? 'admin' : 'read', user: { login: m[1], id: m[1] === 'owner-person' ? 77 : 78, type: 'User' } });
             m = /^\/repos\/openvibers\/openvibe\.codes\/pulls\/(\d+)$/.exec(path);
             if (m && prState[m[1]]) return reply(200, { number: Number(m[1]), ...prState[m[1]] });
@@ -219,7 +221,7 @@ const merged = () => ghEvent('github.pr.updated', SUBJECT, { repo: 'openvibers/o
             assert.strictEqual(submissions.length, before);
         });
 
-        await check('a writer\'s "stop" ends the binding; a writer\'s comment re-opens it only while GitHub says the PR is open', async () => {
+        await check('a writer\'s "stop" ends the binding; a writer\'s comment re-opens it once GitHub verifies the PR open', async () => {
             // Re-openable ticket on PR #1000 (one fix used, cap not reached).
             const stop1000 = personComment('stop — for now, I will finish this myself');
             stop1000.subject = { type: 'pr', id: 'openvibers/openvibe.codes#1000' };
@@ -241,17 +243,10 @@ const merged = () => ghEvent('github.pr.updated', SUBJECT, { repo: 'openvibers/o
             let b = await db.maybe("SELECT * FROM pr_bindings WHERE repo = $1 AND pr_number = $2 AND state = 'active'", ['openvibers/openvibe.codes', 1000]);
             assert.strictEqual(b, null, 'stop must end the active binding');
             const before = submissions.length;
-            // Not re-opened while GitHub reports the PR closed (or merged), nor while its state cannot be read.
-            const again = () => { const e = personComment('actually the test still fails, please fix it'); e.subject = wake1000.subject; e.payload = { ...wake1000.payload, author_association: 'OWNER' }; return e; };
-            prState[1000] = { state: 'closed', merged: false };
-            r = await deliver(again());
-            assert.strictEqual(r.json().outcome, 'ignored:pr_not_open', r.text);
-            prState[1000] = { state: 'closed', merged: true, merged_at: '2026-12-21T00:00:00Z' };
-            r = await deliver(again());
-            assert.strictEqual(r.json().outcome, 'ignored:pr_not_open', r.text);
+            // Not re-opened while the PR's state cannot be read: kept stopped, and the same event is delivered again.
             delete prState[1000];
-            r = await deliver(again());
-            assert.strictEqual(r.json().outcome, 'ignored:pr_unverified', r.text);
+            r = await deliver(wake1000);
+            assert.strictEqual(r.status, 503, r.text);
             assert.strictEqual(submissions.length, before, 'nothing wakes on a PR not verified open');
             b = await db.maybe('SELECT * FROM pr_bindings WHERE repo = $1 AND pr_number = $2', ['openvibers/openvibe.codes', 1000]);
             assert.deepStrictEqual([b.state, b.ended_reason], ['ended', 'stopped_by_person']);

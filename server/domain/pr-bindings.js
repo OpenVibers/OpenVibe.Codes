@@ -8,20 +8,30 @@
  * a review comment on the PR wakes the SAME worker: a follow-up Run job on the PR branch, with the failing
  * evidence in its prompt. At most 3 automatic fixes per PR; a person's "stop" ends the binding; a merged or
  * closed PR ends it too. A bot's comment or a CI result never wakes an ended binding. A person's comment can
- * re-open one that was stopped, and wakes it once, but only after GitHub confirms the PR is open now. A merged or
- * closed binding stays ended, whichever order the events arrive in: a merge or close replaces a person's stop, a
- * stop never replaces a merge or close, and a wake or stop decided before a merge or close was written changes
- * nothing (each one is a guarded UPDATE on a binding that is still active).
+ * re-open one that was stopped, and wakes it once, but only after GitHub confirms the PR is open now; while GitHub's
+ * answer cannot be read the binding stays stopped and the event is retried (PrStateUnavailable), and a re-open that
+ * starts no worker is undone. A merged or closed binding stays ended, whichever order the events arrive in: a merge or
+ * close replaces a person's stop, a stop never replaces a merge or close, and a wake or stop decided before a merge or
+ * close was written changes nothing (each one is a guarded UPDATE on a binding that is still active).
+ *
+ * Terminal state wins before a bind and before a launch. A PR binds once: a task result recorded again, or late (after
+ * a stop, a merge or a close, or after the binding moved to a follow-up), never adds an active binding, and a PR that
+ * GitHub ended before any ticket was bound to it (table pr_ended) binds nothing. Every worker launch first reads the PR's
+ * state from GitHub: merged or closed ends the PR's bindings (as the webhook would have) and starts nothing; unreadable
+ * starts nothing and the event is retried.
  *
  * Only a person whom GitHub reports as able to write to the repository now steers or stops the worker
- * (github.writeAccess: the collaborator permission admin or write, read on every comment). The person is the
- * comment's stable numeric GitHub account id (payload.author_id), checked against GitHub's own record for the login,
- * so a renamed login claimed by someone else is not them. The comment's author_association is not trusted: it names
- * a relation, not write access. A comment without an account id, or from anyone who is not a verified writer, is
- * recorded as ignored:not_eligible, since its text would become the worker's prompt. When the permission cannot be
- * read now (no token, GitHub refused, rate-limited or did not answer) the event throws PermissionUnavailable: the
- * consumer rolls back its inbox claim and answers 503, so OpenVibe.Events delivers it again later; nothing was
- * written. The worker never merges its own PR: a follow-up pushes the
+ * (github.writeAccess: the collaborator permission admin or write, read on every comment). The producer contract: a
+ * github.pr.commented envelope names its author by the stable numeric GitHub account id (payload.author_id); GitHub is
+ * asked who that id is now and what that account may do, so a renamed login claimed by someone else is not them. The
+ * comment's author_association and its login are not trusted for this. Three answers stay apart:
+ *   - no account id in the envelope (OpenVibe.Events does not send one yet): the identity is unverified, recorded as
+ *     ignored:author_unverified; a redelivery carries the same envelope, so it is not retried;
+ *   - GitHub answered and the account is not a writer (or no longer exists, or is not a person): ignored:not_eligible;
+ *   - the evidence is unavailable now (no token, refused, rate-limited, hidden, malformed, no answer): the event
+ *     throws PermissionUnavailable; the consumer rolls back its inbox claim and answers 503, so OpenVibe.Events
+ *     delivers it again later; nothing was written.
+ * None of them steers or stops anything. The worker never merges its own PR: a follow-up pushes the
  * same branch again (push.update, never a force push) and opens no new pull request; the harness has no merge
  * step at all.
  *
@@ -54,6 +64,10 @@ const MAX_PROMPT = 16000;
 class PermissionUnavailable extends Error {
     constructor(message) { super(message); this.name = 'PermissionUnavailable'; this.code = 'codes.pr_permission_unavailable'; this.retry = true; }
 }
+/** The PR's state could not be read from GitHub now: no worker starts and nothing re-opens; the event is retried. */
+class PrStateUnavailable extends Error {
+    constructor(message) { super(message); this.name = 'PrStateUnavailable'; this.code = 'codes.pr_state_unavailable'; this.retry = true; }
+}
 const MAX_BODY = 4000;
 const MAX_EVIDENCE = 6000;
 
@@ -73,16 +87,20 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     if (!store) throw new TypeError('pr-bindings need a store');
     const db = store.db;
     const enabled = Boolean(config.prFollow && config.prFollow.enabled);
-    // A comment's author as a writer: true, false, or null when GitHub cannot say now (without a reader too).
-    // No account id is no stable identity: false, whatever the login.
+    // A comment's author as a writer: 'unverified' when the envelope names no stable account id; else true, false, or
+    // null when GitHub cannot say now (without a reader too).
     const writer = async (repo, payload) => {
         const id = payload.author_id;
-        if (!Number.isSafeInteger(id) || id <= 0 || typeof payload.author !== 'string') return false;
+        if (!Number.isSafeInteger(id) || id <= 0) return 'unverified';
         if (!github || typeof github.writeAccess !== 'function') return null;
-        const may = await github.writeAccess(repo, payload.author, { id });
+        const may = await github.writeAccess(repo, { id });
         return may === true ? true : (may === false ? false : null);
     };
-    const prOpen = async (repo, number) => (github && typeof github.pullRequestOpen === 'function' ? github.pullRequestOpen(repo, number) : null);
+    // The PR's state on GitHub now: 'open' | 'merged' | 'closed', or null when it cannot be read (without a reader too).
+    const prState = async (repo, number) => {
+        const s = github && typeof github.pullRequestState === 'function' ? await github.pullRequestState(repo, number) : null;
+        return ['open', 'merged', 'closed'].includes(s) ? s : null;
+    };
 
     const emit = async (topic, subject, payload) => {
         if (!outbox || typeof outbox.emitPr !== 'function' || !subject) return null;
@@ -90,8 +108,11 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     };
 
     /**
-     * Bind a finished task to the PR its result pushed (role fix, found when created). Idempotent: a task
-     * binds its PR once. Uses the ambient transaction when called from run-tasks' recordState.
+     * Bind a finished task to the PR its result pushed (role fix, found when created). A PR binds once: any binding it
+     * already has (active, stopped, merged or closed, on this task or on a follow-up the binding moved to) is returned
+     * as it is, so a result recorded again or late never re-opens an ended ticket nor adds a second one; a PR GitHub
+     * already merged or closed (pr_ended) binds nothing. Uses the ambient transaction when called from run-tasks'
+     * recordState.
      */
     async function maybeBind(row) {
         if (!row || !row.id || !row.result) return null;
@@ -102,11 +123,13 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         const pr = parsePrUrl(push.pull_request);
         if (!pr) return null;
         const branch = str(push.branch, 200);
-        const seen = await db.maybe(
-            'SELECT id FROM pr_bindings WHERE task_id = $1 AND repo = $2 AND pr_number = $3 AND state = $4',
-            [row.id, pr.repo, pr.number, 'active'],
-        );
+        const seen = await db.maybe('SELECT * FROM pr_bindings WHERE repo = $1 AND pr_number = $2 ORDER BY created_at DESC LIMIT 1', [pr.repo, pr.number]);
         if (seen) return seen;
+        const gone = await db.maybe('SELECT reason FROM pr_ended WHERE repo = $1 AND pr_number = $2', [pr.repo, pr.number]);
+        if (gone) {
+            log.info(`[Codes] pr-bind ${pr.repo}#${pr.number}: not bound, GitHub already ${gone.reason} it`);
+            return null;
+        }
         const now = store.now();
         const bound = await db.one(
             `INSERT INTO pr_bindings (id, task_id, repo, pr_number, role, how_found, branch, state, fix_count, created_at, updated_at)
@@ -145,6 +168,14 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                 { task_id: row.task_id, repo: row.repo, pr_number: row.pr_number, reason });
         }
         return changed;
+    }
+
+    /** GitHub merged or closed the PR: remember it (even with no binding yet) and end every binding it has. */
+    async function endPr(repo, number, reason) {
+        await db.exec(`INSERT INTO pr_ended (repo, pr_number, reason, ended_at) VALUES ($1, $2, $3, $4)
+            ON CONFLICT (repo, pr_number) DO UPDATE SET reason = 'merged', ended_at = EXCLUDED.ended_at
+            WHERE EXCLUDED.reason = 'merged' AND pr_ended.reason <> 'merged'`, [repo, number, reason, store.now()]);
+        return endAll(await forPr(repo, number), reason);
     }
 
     const fixesForPr = async (repo, number) => {
@@ -199,18 +230,37 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         return task;
     }
 
-    /** One wake across the PR's active bindings of the given roles. → { started, skipped, ended } of task ids. */
-    async function wake(rows, { roles, evidence, reason, eventId, automatic = true }) {
+    /** Whether the binding's current task has finished, so a follow-up may start (one worker per ticket at a time). */
+    const idleTask = async (b) => {
+        const current = await db.maybe('SELECT id, state FROM run_tasks WHERE id = $1', [b.task_id]);
+        return !current || ['succeeded', 'failed', 'cancelled', 'expired'].includes(current.state);
+    };
+
+    /**
+     * One wake across the PR's active bindings of the given roles. → { started, skipped, ended } of task ids, and
+     * terminal: 'merged'|'closed' when GitHub says the PR ended (its bindings are ended, nothing starts). Before any
+     * launch the PR's state is read from GitHub (`verified` when the caller has just read it): unreadable throws
+     * PrStateUnavailable, so nothing starts on a PR not verified open.
+     */
+    async function wake(rows, { roles, evidence, reason, eventId, automatic = true, verified = null }) {
         const started = [];
         const skipped = [];
         const ended = [];
         if (!enabled) return { started, skipped, ended, disabled: true };
         // The cap bounds automatic fixes only: a person's comment is a new instruction and may start a manual one.
         if (automatic && await fixesForPr(rows[0].repo, rows[0].pr_number) >= MAX_FIXES_PER_PR) return { started, skipped, ended, capped: true };
+        const ready = [];
         for (const b of rows) {
-            if (!roles.has(b.role)) { skipped.push(b.task_id); continue; }
-            const current = await db.maybe('SELECT id, state FROM run_tasks WHERE id = $1', [b.task_id]);
-            if (current && !['succeeded', 'failed', 'cancelled', 'expired'].includes(current.state)) { skipped.push(b.task_id); continue; }
+            if (!roles.has(b.role) || !await idleTask(b)) skipped.push(b.task_id); else ready.push(b);
+        }
+        if (!ready.length) return { started, skipped, ended };
+        const state = verified || await prState(rows[0].repo, rows[0].pr_number);
+        if (state === null) throw new PrStateUnavailable(`the state of ${rows[0].repo}#${rows[0].pr_number} cannot be read from GitHub now; retry later`);
+        if (state !== 'open') {
+            await endPr(rows[0].repo, rows[0].pr_number, state);
+            return { started, skipped, ended: ready.map((b) => b.task_id), terminal: state };
+        }
+        for (const b of ready) {
             try {
                 const task = await startFollowup(b, evidence, { automatic });
                 if (!task) { ended.push(b.task_id); continue; }
@@ -242,6 +292,15 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         // a payload that names another repo or PR is not ours.
         if (payload.repo !== undefined && slug(payload.repo) !== repo) return { outcome: 'ignored:payload', task_ids: [], followed_up: [] };
         if (payload.pr_number !== undefined && num(payload.pr_number) !== number) return { outcome: 'ignored:payload', task_ids: [], followed_up: [] };
+        // GitHub merged or closed it: recorded before anything else, even with no binding yet, so a task result that
+        // arrives later binds nothing (terminal state wins before a bind).
+        if (event.event_type === 'github.pr.updated' && payload.action === 'closed') {
+            const reason = payload.merged === true ? 'merged' : 'closed';
+            const before = await forPr(repo, number);
+            await endPr(repo, number, reason);
+            if (!before.length) return { outcome: 'ignored:no_binding', task_ids: [], followed_up: [] };
+            return { outcome: `ended:${reason}`, task_ids: before.map((b) => b.task_id), followed_up: [] };
+        }
         const rows = await forPr(repo, number);
         if (!rows.length) return { outcome: 'ignored:no_binding', task_ids: [], followed_up: [] };
         const active = rows.filter((b) => b.state === 'active');
@@ -263,15 +322,11 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             const r = await wake(active, { roles: new Set(['verify', 'fix']), evidence, reason: 'red-check', eventId: event.event_id });
             if (r.disabled) return { outcome: 'ignored:follow_disabled', task_ids: active.map((b) => b.task_id), followed_up: [] };
             if (r.capped) return { outcome: 'ignored:max_fixes', task_ids: active.map((b) => b.task_id), followed_up: [] };
+            if (r.terminal) return { outcome: `ended:${r.terminal}`, task_ids: active.map((b) => b.task_id), followed_up: [] };
             return { outcome: r.started.length ? 'woke' : idle(r), task_ids: active.map((b) => b.task_id), followed_up: r.started };
         }
 
         if (event.event_type === 'github.pr.updated') {
-            if (payload.action === 'closed') {
-                const reason = payload.merged === true ? 'merged' : 'closed';
-                await endAll(rows, reason);
-                return { outcome: `ended:${reason}`, task_ids: rows.map((b) => b.task_id), followed_up: [] };
-            }
             if (payload.mergeable_state === 'dirty' || payload.mergeable === false) {
                 if (!active.length) return { outcome: 'ignored:ended', task_ids: rows.map((b) => b.task_id), followed_up: [] };
                 const where = [payload.head_ref ? `branch ${payload.head_ref}` : null, payload.base ? `onto ${payload.base}` : null].filter(Boolean).join(' ');
@@ -285,6 +340,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                 const r = await wake(active, { roles: new Set(['fix']), evidence, reason: 'conflict', eventId: event.event_id });
                 if (r.disabled) return { outcome: 'ignored:follow_disabled', task_ids: active.map((b) => b.task_id), followed_up: [] };
                 if (r.capped) return { outcome: 'ignored:max_fixes', task_ids: active.map((b) => b.task_id), followed_up: [] };
+                if (r.terminal) return { outcome: `ended:${r.terminal}`, task_ids: active.map((b) => b.task_id), followed_up: [] };
                 return { outcome: r.started.length ? 'woke' : idle(r), task_ids: active.map((b) => b.task_id), followed_up: r.started };
             }
             return { outcome: 'ignored:no_conflict', task_ids: rows.map((b) => b.task_id), followed_up: [] };
@@ -301,8 +357,13 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             // GitHub merged or closed the PR: that is final, whoever comments afterwards.
             if (!stop && !active.length && rows.some((b) => FINAL_REASONS.has(b.ended_reason))) return { outcome: 'ignored:ended', task_ids: ids, followed_up: [] };
             // Only an account GitHub verifies as a writer now steers or stops the worker (author_association is not
-            // trusted). Unreadable permission is retried: throwing rolls the consumer's inbox claim back (503).
+            // trusted). No stable account id: unverified (final for this envelope). Unreadable permission is retried:
+            // throwing rolls the consumer's inbox claim back (503).
             const may = await writer(repo, payload);
+            if (may === 'unverified') {
+                log.warn(`[Codes] pr-follow ${repo}#${number}: a comment without the author's GitHub account id steers nothing (${event.event_id})`);
+                return { outcome: 'ignored:author_unverified', task_ids: ids, followed_up: [] };
+            }
             if (may === null) throw new PermissionUnavailable(`write access on ${repo}#${number} cannot be read from GitHub now; retry later`);
             if (may !== true) return { outcome: 'ignored:not_eligible', task_ids: ids, followed_up: [] };
             if (stop) {
@@ -314,10 +375,19 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             // confirms the PR is open now; otherwise it is review feedback for the active bindings. Never past the per-PR fix cap.
             let targets = active;
             let reopened = false;
+            let verified = null;
             if (!targets.length) {
-                const open = await prOpen(repo, number);
-                if (open !== true) return { outcome: open === false ? 'ignored:pr_not_open' : 'ignored:pr_unverified', task_ids: ids, followed_up: [] };
                 const last = rows[rows.length - 1];
+                // Its worker still runs: nothing to start, so the ticket stays stopped.
+                if (!await idleTask(last)) return { outcome: 'ignored:fix_running', task_ids: ids, followed_up: [] };
+                // GitHub's word on the PR now. Unreadable: the binding stays stopped and the event is retried (503), so
+                // the feedback is not lost; merged or closed: that ends the PR, as the webhook would have.
+                verified = await prState(repo, number);
+                if (verified === null) throw new PrStateUnavailable(`the state of ${repo}#${number} cannot be read from GitHub now; retry later`);
+                if (verified !== 'open') {
+                    await endPr(repo, number, verified);
+                    return { outcome: `ended:${verified}`, task_ids: ids, followed_up: [] };
+                }
                 const back = await db.maybe(`UPDATE pr_bindings SET state = 'active', ended_reason = NULL, updated_at = $2
                     WHERE id = $1 AND state = 'ended' AND (ended_reason IS NULL OR ended_reason NOT IN ('merged', 'closed')) RETURNING *`, [last.id, store.now()]);
                 if (!back) return { outcome: 'ignored:ended', task_ids: ids, followed_up: [] };
@@ -327,9 +397,15 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             const where = payload.path ? ` on ${payload.path}${payload.line ? `:${payload.line}` : ''}` : '';
             const evidence = `${payload.author || 'someone'} commented${where} on the pull request${payload.html_url ? ` (${payload.html_url})` : ''}:\n${body}\n— address it on the branch and push it again.`;
             // A person's comment is manual: it can start a fix past the automatic cap.
-            const r = await wake(targets, { roles: new Set(['review', 'fix']), evidence, reason: 'comment', eventId: event.event_id, automatic: false });
+            const r = await wake(targets, { roles: new Set(['review', 'fix']), evidence, reason: 'comment', eventId: event.event_id, automatic: false, verified });
+            if (reopened && !r.started.length) {
+                // The re-open started no worker (the follow-up could not be started): the ticket stays stopped.
+                await db.exec(`UPDATE pr_bindings SET state = 'ended', ended_reason = 'stopped_by_person', updated_at = $2 WHERE id = $1 AND state = 'active'`,
+                    [targets[0].id, store.now()]);
+            }
             if (r.disabled) return { outcome: 'ignored:follow_disabled', task_ids: targets.map((b) => b.task_id), followed_up: [] };
             if (r.capped) return { outcome: 'ignored:max_fixes', task_ids: targets.map((b) => b.task_id), followed_up: [] };
+            if (r.terminal) return { outcome: `ended:${r.terminal}`, task_ids: targets.map((b) => b.task_id), followed_up: [] };
             if (!r.started.length) return { outcome: idle(r), task_ids: targets.map((b) => b.task_id), followed_up: [] };
             return { outcome: reopened ? 'reopened' : 'woke', task_ids: targets.map((b) => b.task_id), followed_up: r.started };
         }
@@ -343,4 +419,4 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     return { maybeBind, handleGithubEvent, listForTask, startFollowup, forPr, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS };
 }
 
-module.exports = { createPrBindings, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS, STOP_RE, FINAL_REASONS, PermissionUnavailable };
+module.exports = { createPrBindings, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS, STOP_RE, FINAL_REASONS, PermissionUnavailable, PrStateUnavailable };
