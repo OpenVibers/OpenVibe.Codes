@@ -137,6 +137,12 @@ function create({ db, log = console }) {
             const rows = await t.many('SELECT id FROM run_tasks WHERE subject = ANY($1::text[])', [subjects]);
             if (rows.length) {
                 const ids = rows.map((r) => r.id);
+                // A pending PR wake can carry its parent's brief while waiting for Run. Erase that copy
+                // and its dispatch lease with the owner's task, without touching another owner's binding.
+                if (await exists(t, 'pr_bindings')) {
+                    add(erased, 'pr_wake_claims', await t.exec(
+                        "UPDATE pr_bindings SET wake_claim = NULL WHERE task_id = ANY($1::text[]) AND wake_claim IS NOT NULL", [ids]));
+                }
                 for (const k of TASK_KEYED) {
                     if (!(await exists(t, k.table))) continue;
                     add(erased, k.kind, await t.exec(`DELETE FROM ${k.table} WHERE task_id = ANY($1::text[])`, [ids]));

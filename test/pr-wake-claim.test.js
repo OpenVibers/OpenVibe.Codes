@@ -3,7 +3,7 @@
  * Item 53 (AL4): the async wake must claim its binding before starting the follow-up. Two red checks on the
  * same PR arrive as two envelopes; handled concurrently (as they are on Postgres, where each delivery runs in
  * its own transaction), both used to pass the "ticket finished" check and start two follow-ups for one ticket,
- * overshooting the per-PR fix count. The wake now claims the binding with a compare-and-swap on last_wake_at:
+ * overshooting the per-PR fix count. The wake now claims the binding with a separate claim, before it calls Run:
  * exactly one concurrent wake starts a follow-up, the other answers fix_running, and a failed start releases
  * the claim so the next red check can wake again.
  */
@@ -74,7 +74,7 @@ const redCheck = (name) => ({
     });
 
     await check('a failed start releases the claim, so the next red check wakes again', async () => {
-        // Finish the child task, then make the next start fail inside startFollowup (no branch to push).
+        // Finish the child task, then make the next start fail before dispatch (no branch to push).
         const row = await bindingRow();
         await db.exec("UPDATE run_tasks SET state = 'succeeded' WHERE id = $1", [row.task_id]);
         await db.exec("UPDATE pr_bindings SET branch = NULL WHERE id = $1", [row.id]);
