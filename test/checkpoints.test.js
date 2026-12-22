@@ -281,7 +281,10 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             assert.strictEqual(second.recovered.state, 'restored', JSON.stringify(second.recovered));
             assert.deepStrictEqual(second.files.map((f) => f.path).sort(), ['a.js', 'img.bin']);
             assert.strictEqual(second.ok, true);
-            assert.strictEqual(second.recovery, undefined, 'a finished run needs no receipt');
+            // Finished, but not published and with a binary file its patch cannot carry: the work is saved again, now
+            // with this attempt's turn on it, rather than lost with the clone.
+            assert.strictEqual(second.recovery && second.recovery.state, 'saved', 'a finished run its result cannot rebuild keeps a receipt');
+            assert.notStrictEqual(second.recovery.receipt.file, first.recovery.receipt.file);
 
             const stale = await job({ agent: 'claude-code', recovery: { ...first.recovery.receipt, bytes: 1 } });
             assert.deepStrictEqual(stale.recovered, { state: 'pending', reason: 'stale' });
@@ -643,6 +646,204 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'done', sessi
         } finally {
             process.env.PATH = pathWas;
             fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    /**
+     * A task whose first attempt (Codex) commits a dummy a.txt and fails while no receipt can be written, so its clone
+     * is held; Claude then carries on in the mode its marker files say: killed by its job, blocked until released, adding
+     * a binary b.bin, or with no edits of its own.
+     */
+    const heldWorld = (label) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), label));
+        const repo = path.join(dir, 'repo');
+        const bin = path.join(dir, 'bin');
+        const gitBin = path.join(dir, 'gitbin');
+        const tmp = path.join(dir, 'tmp');
+        [repo, bin, gitBin, tmp].forEach((p) => fs.mkdirSync(p));
+        fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n');
+        git(repo, ['init', '-q']);
+        git(repo, ['add', '-A']);
+        git(repo, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']);
+        const marks = { refuse: path.join(dir, 'refuse-bundles'), kill: path.join(dir, 'kill'), block: path.join(dir, 'block'), binary: path.join(dir, 'binary') };
+        bundleRefuser(gitBin, marks.refuse);
+        fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+const fs = require('fs');
+const { execFileSync } = require('child_process');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'cx-w' }));
+fs.writeFileSync('a.txt', 'a\\n');
+execFileSync('git', ['add', 'a.txt']);
+execFileSync('git', ['-c', 'user.name=a', '-c', 'user.email=a@a', 'commit', '-qm', 'dummy a.txt']);
+console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'You have hit your usage limit.' } }));
+process.exit(1);
+`, { mode: 0o755 });
+        fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
+const fs = require('fs');
+const out = (o) => console.log(JSON.stringify(o));
+out({ type: 'system', subtype: 'init', session_id: 'cl-w', model: 'fake-claude' });
+// The worker running this attempt ends here, as a Link job killed at its ttl does: no finally of its runs.
+if (fs.existsSync(${JSON.stringify(marks.kill)})) { process.kill(process.ppid, 'SIGKILL'); process.exit(1); }
+// Still at work until the test lets it go (opening the FIFO waits for its writer).
+if (fs.existsSync(${JSON.stringify(marks.block)})) fs.readFileSync(fs.readFileSync(${JSON.stringify(marks.block)}, 'utf8'));
+if (fs.existsSync(${JSON.stringify(marks.binary)})) fs.writeFileSync('b.bin', Buffer.from(${JSON.stringify([...BINARY])}));
+out({ type: 'result', subtype: 'success', is_error: false, result: 'done', session_id: 'cl-w' });
+`, { mode: 0o755 });
+        const store = path.join(dir, 'store');
+        const env = {
+            ...process.env, PATH: `${bin}:${path.dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim())}`,
+            OPENVIBE_CODES_HOME: path.join(dir, 'home'), OPENVIBE_CODES_ALLOW_FILE_REPO: '1', OPENVIBE_CODES_RECOVERY_DIR: store,
+            DEEPSEEK_API_KEY: '', OPENVIBE_AI_TOKEN: '', OPENVIBE_APP_ID: '', OPENVIBE_APP_SECRET: '', GITHUB_TOKEN: '',
+        };
+        delete env.OPENVIBE_JOB_ID;
+        delete env.OPENVIBE_SANDBOX;
+        const pathWas = process.env.PATH;
+        const inputOf = (args) => JSON.stringify({ kind: 'code', repo: pathToFileURL(repo).href, prompt: 'Work', task_id: TASK, ...args });
+        const job = async (args, emit = () => {}) => {
+            let doc = null;
+            process.env.PATH = `${gitBin}:${pathWas}`;
+            try {
+                await runJob({ input: inputOf(args), harness: createHarness({ env }), env, tmp, emit, writeResult: (d) => { doc = d; } });
+            } finally { process.env.PATH = pathWas; }
+            return doc;
+        };
+        const heldAfterFirst = async () => {
+            fs.writeFileSync(marks.refuse, '');
+            const first = await job({ agent: 'codex' });
+            fs.rmSync(marks.refuse);
+            assert.strictEqual(first.recovery.state, 'pending', JSON.stringify(first.recovery));
+            assert.deepStrictEqual(first.files.map((f) => f.path), ['a.txt']);
+            return first.recovery.held;
+        };
+        const list = (sub) => (fs.existsSync(path.join(store, sub)) ? fs.readdirSync(path.join(store, sub)).sort() : []);
+        const cleanup = () => { process.env.PATH = pathWas; fs.rmSync(dir, { recursive: true, force: true }); };
+        return { dir, repo, tmp, store, env, marks, gitBin, pathWas, inputOf, job, heldAfterFirst, list, cleanup };
+    };
+
+    await check('a held clone claimed by an attempt that ended unfinished is picked up; one still at work is waited for (W1-R01)', async () => {
+        const w = heldWorld('codes-held-claim-');
+        const claimsOf = (name) => w.list('taken').filter((e) => e.startsWith(`${name}.`) && fs.statSync(path.join(w.store, 'taken', e)).isDirectory());
+        try {
+            // The worker of the attempt that took the held clone over ends (killed, as a Link job at its ttl) before
+            // it could put the clone back or finish: the claim is left, and nothing answers for it any more.
+            const name = await w.heldAfterFirst();
+            fs.writeFileSync(w.marks.kill, '');
+            const input = path.join(w.dir, 'input.json');
+            const envFile = path.join(w.dir, 'env.json');
+            const runner = path.join(w.dir, 'runner.js');
+            fs.writeFileSync(input, w.inputOf({ agent: 'claude-code', recovery: { state: 'held', clone: name } }));
+            fs.writeFileSync(envFile, JSON.stringify(w.env));
+            fs.writeFileSync(runner, `const fs = require('fs');
+const { runJob } = require(${JSON.stringify(require.resolve('../harness/job'))});
+const { createHarness } = require(${JSON.stringify(require.resolve('../harness'))});
+const env = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+runJob({ input: fs.readFileSync(process.argv[2], 'utf8'), harness: createHarness({ env }), env, tmp: process.argv[4], emit: () => {}, writeResult: () => {} });
+`);
+            const killed = require('child_process').spawnSync(process.execPath, [runner, input, envFile, w.tmp], { cwd: w.dir, env: { ...w.env, PATH: `${w.gitBin}:${w.env.PATH}` }, stdio: 'ignore' });
+            fs.rmSync(w.marks.kill);
+            assert.strictEqual(killed.signal, 'SIGKILL', JSON.stringify({ status: killed.status, signal: killed.signal }));
+            assert.deepStrictEqual(w.list('held'), [], 'the held clone was claimed');
+            const left = w.list('taken').filter((e) => e.startsWith(name) && fs.statSync(path.join(w.store, 'taken', e)).isDirectory());
+            assert.strictEqual(left.length, 1, JSON.stringify(w.list('taken')));
+            assert.strictEqual(fs.readFileSync(path.join(w.store, 'taken', left[0], 'repo', 'a.txt'), 'utf8'), 'a\n', 'the work survives in the claim');
+            // The Link removes the killed job's own folder.
+            for (const e of fs.readdirSync(w.tmp)) fs.rmSync(path.join(w.tmp, e), { recursive: true, force: true });
+
+            // The owner's Continue names the same held clone: it is picked up from the abandoned claim, not waited for.
+            const carried = await w.job({ agent: 'claude-code', recovery: { state: 'held', clone: name } });
+            assert.deepStrictEqual(carried.recovered, { state: 'reused' }, JSON.stringify(carried.recovered));
+            assert.strictEqual(carried.ok, true, carried.error);
+            assert.deepStrictEqual(carried.files.map((f) => f.path), ['a.txt'], 'the earlier attempt\'s commit is the work');
+            assert.ok(carried.log.some((l) => /ended without putting it back/.test(l.text || '')));
+            assert.deepStrictEqual([w.list('held'), w.list('taken')], [[], []]);
+
+            // An attempt still at work in the held clone: the next one waits for it, and takes nothing from it.
+            const busy = await w.heldAfterFirst();
+            const fifo = path.join(w.dir, 'go');
+            execFileSync('mkfifo', [fifo]);
+            fs.writeFileSync(w.marks.block, fifo);
+            let claimedNow;
+            const claimedSaid = new Promise((resolve) => { claimedNow = resolve; });
+            const working = w.job({ agent: 'claude-code', recovery: { state: 'held', clone: busy } }, (line) => {
+                if (/Picked up the earlier attempt's clone/.test(JSON.parse(line).text || '')) claimedNow();
+            });
+            let finished = null;
+            try {
+                // Taken over, or the attempt ended without taking it (then the check fails here, never hangs).
+                const early = await Promise.race([claimedSaid.then(() => null), working]);
+                assert.strictEqual(early, null, JSON.stringify(early && { error: early.error, recovered: early.recovered }));
+                const claims = claimsOf(busy);
+                assert.strictEqual(claims.length, 1, JSON.stringify(w.list('taken')));
+                const waited = await w.job({ agent: 'claude-code', recovery: { state: 'held', clone: busy } });
+                assert.strictEqual(waited.ok, false);
+                assert.match(waited.error, /waits/);
+                assert.deepStrictEqual(waited.recovered, { state: 'pending', reason: 'another attempt of this task is working in the held clone' });
+                assert.deepStrictEqual(waited.recovery, { state: 'pending', reason: 'another attempt of this task is working in the held clone', held: busy });
+                assert.deepStrictEqual(claimsOf(busy), claims, 'the live claim is untouched');
+                assert.strictEqual(fs.readFileSync(path.join(w.store, 'taken', claims[0], 'repo', 'a.txt'), 'utf8'), 'a\n');
+            } finally {
+                // Let it go: the write waits for the agent to open the FIFO; if it never does, a reader of the test's
+                // own lets the write through once the attempt has ended, so nothing hangs.
+                const released = fs.promises.writeFile(fifo, 'go').catch(() => {});
+                finished = await working;
+                fs.rmSync(w.marks.block);
+                try { fs.closeSync(fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)); } catch { /* the agent read it */ }
+                await released;
+            }
+            assert.strictEqual(finished.ok, true, finished.error);
+            assert.deepStrictEqual(finished.files.map((f) => f.path), ['a.txt']);
+            assert.deepStrictEqual([w.list('held'), w.list('taken')], [[], []]);
+        } finally {
+            w.cleanup();
+        }
+    });
+
+    await check('a finished attempt\'s work is kept until it is published or its result can rebuild it (W1-R01)', async () => {
+        const w = heldWorld('codes-held-kept-');
+        try {
+            // The retry adds a binary b.bin to the earlier commit's a.txt and finishes; its push fails (this is no
+            // github.com repository). The patch cannot carry b.bin, so the work is saved as a receipt before the clones go.
+            const name = await w.heldAfterFirst();
+            fs.writeFileSync(w.marks.binary, '');
+            const pushed = await w.job({ agent: 'claude-code', recovery: { state: 'held', clone: name }, push: { pull_request: false } });
+            assert.strictEqual(pushed.ok, true, pushed.error);
+            assert.deepStrictEqual(pushed.push, { pushed: false, reason: 'push is for github.com repositories' });
+            assert.deepStrictEqual(pushed.files.map((f) => f.path).sort(), ['a.txt', 'b.bin']);
+            assert.match(pushed.patch, /Binary files .*b\.bin differ/, 'the result alone cannot rebuild b.bin');
+            assert.strictEqual(pushed.recovery && pushed.recovery.state, 'saved', JSON.stringify(pushed.recovery));
+            assert.deepStrictEqual([w.list('held'), w.list('taken')], [[], []]);
+            // Its receipt brings both files back, byte for byte, into a fresh clone.
+            const fresh = path.join(w.dir, 'fresh');
+            git(w.dir, ['clone', '-q', w.repo, fresh]);
+            assert.strictEqual(restoreReceipt({ cwd: fresh, store: w.store, receipt: pushed.recovery.receipt, task: TASK }).state, 'restored');
+            assert.ok(fs.readFileSync(path.join(fresh, 'b.bin')).equals(BINARY));
+            assert.strictEqual(fs.readFileSync(path.join(fresh, 'a.txt'), 'utf8'), 'a\n');
+
+            // No publication asked for, and no receipt can be written: the clone is held, b.bin and the commit in it.
+            const again = await w.heldAfterFirst();
+            fs.writeFileSync(w.marks.refuse, '');
+            const unpublished = await w.job({ agent: 'claude-code', recovery: { state: 'held', clone: again } });
+            fs.rmSync(w.marks.refuse);
+            assert.strictEqual(unpublished.ok, true, unpublished.error);
+            assert.strictEqual(unpublished.push, undefined);
+            const kept = unpublished.recovery && unpublished.recovery.held;
+            assert.deepStrictEqual(unpublished.recovery, { state: 'pending', reason: 'no durable receipt could be written', held: kept });
+            assert.ok(kept && kept !== again, JSON.stringify(unpublished.recovery));
+            assert.deepStrictEqual([w.list('held'), w.list('taken')], [[kept], []]);
+            const keptRepo = path.join(w.store, 'held', kept, 'repo');
+            assert.ok(fs.readFileSync(path.join(keptRepo, 'b.bin')).equals(BINARY));
+            assert.match(git(keptRepo, ['log', '--format=%s']), /dummy a\.txt/);
+            fs.rmSync(path.join(w.store, 'held', kept), { recursive: true, force: true });
+
+            // A finished attempt whose whole patch carries its work (text only) keeps nothing, as before.
+            fs.rmSync(w.marks.binary);
+            const text = await w.heldAfterFirst();
+            const plain = await w.job({ agent: 'claude-code', recovery: { state: 'held', clone: text } });
+            assert.strictEqual(plain.ok, true, plain.error);
+            assert.strictEqual(plain.patch_truncated, false);
+            assert.strictEqual(plain.recovery, undefined);
+            assert.deepStrictEqual([w.list('held'), w.list('taken')], [[], []]);
+        } finally {
+            w.cleanup();
         }
     });
 

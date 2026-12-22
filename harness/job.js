@@ -18,6 +18,8 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const net = require('net');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { collectProof } = require('../engine/proof');
 const { createCheckpoints, toolPaths, restoreReceipt, privateStore, safeName } = require('./checkpoints');
@@ -585,6 +587,79 @@ async function holdClone(work, store, name) {
     }
 }
 
+/**
+ * W1-R01: a held clone an attempt takes over is claimed as `taken/<name>.<id>`, and the attempt listens on a Unix
+ * socket `taken/<id>.sock` for as long as it runs. The kernel closes that socket when the process ends, however it ends
+ * (a Link job killed at its ttl never reaches its `finally`), so a claim whose socket answers is an attempt still at
+ * work, and one whose socket refuses or is gone was abandoned: its clone is still whole (attempts work in a copy) and
+ * the next attempt takes it over. Liveness is the kernel's, not a clock's: a slow attempt is never taken for a dead one,
+ * and it works across the Link's per-job PID and network namespaces, where a process id says nothing.
+ */
+const CLAIM_ID = /^[0-9a-f]{12}$/;
+const claimsOf = (root, name) => {
+    let entries = [];
+    try { entries = fs.readdirSync(root); } catch { return []; }
+    return entries.filter((e) => e.startsWith(`${name}.`) && CLAIM_ID.test(e.slice(name.length + 1)))
+        .map((e) => ({ id: e.slice(name.length + 1), path: path.join(root, e) }));
+};
+/**
+ * The socket's path, reached through a link in the job's own temporary folder: a socket path is limited to about 100
+ * bytes, and the recovery store may sit deeper than that.
+ */
+function claimSocket(dir, root, id) {
+    const link = path.join(dir, 'claims');
+    if (!fs.existsSync(link)) fs.symlinkSync(root, link, 'dir');
+    return path.join(link, `${id}.sock`);
+}
+async function listenClaim(dir, root, id) {
+    if (process.platform === 'win32') throw new Error('no claim socket on Windows');
+    const where = claimSocket(dir, root, id);
+    fs.rmSync(path.join(root, `${id}.sock`), { force: true });
+    const server = net.createServer((socket) => socket.destroy());
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(where, () => { server.off('error', reject); resolve(); });
+    });
+    server.unref();
+    return {
+        close() {
+            try { server.close(); } catch { /* already closed */ }
+            fs.rmSync(path.join(root, `${id}.sock`), { force: true });
+        },
+    };
+}
+/** Whether the attempt that made a claim still runs: only a refused or missing socket says it ended. */
+function claimAlive(dir, root, id) {
+    let where;
+    try { where = claimSocket(dir, root, id); } catch { return Promise.resolve(true); }
+    return new Promise((resolve) => {
+        const socket = net.connect(where);
+        const timer = setTimeout(() => { socket.destroy(); resolve(true); }, 5000);
+        timer.unref();
+        socket.once('connect', () => { clearTimeout(timer); socket.destroy(); resolve(true); });
+        socket.once('error', (e) => { clearTimeout(timer); resolve(!(e && (e.code === 'ECONNREFUSED' || e.code === 'ENOENT'))); });
+    });
+}
+/** A claim's clone goes in one rename first, so what is left under a claim's name is always whole. */
+function dropClaim(root, claimed) {
+    const gone = path.join(root, `.gone-${path.basename(claimed)}`);
+    try { fs.renameSync(claimed, gone); } catch { return; }
+    fs.rmSync(gone, { recursive: true, force: true });
+}
+
+/**
+ * W1-R01: whether a finished attempt's result alone can carry its work on: a patch that is whole and holds no binary
+ * file (`git diff` without --binary only says "Binary files … differ"), or no change at all. Anything else exists only
+ * in the clone until it is published.
+ */
+function reconstructible(result) {
+    if (!Array.isArray(result.files) || typeof result.patch !== 'string') return false;
+    if (!result.files.length) return true;
+    if (result.patch_truncated || !result.patch) return false;
+    if (result.files.some((f) => f.added === null || f.removed === null)) return false;
+    return !/^Binary files .* differ$/m.test(result.patch) && !/^GIT binary patch$/m.test(result.patch);
+}
+
 /** The commit a folder is at, or null (not a repository, or no commit yet). */
 async function headOf(dir) {
     try { return (await git(['rev-parse', '--verify', 'HEAD'], { cwd: dir })).trim() || null; } catch { return null; }
@@ -986,8 +1061,9 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
     const held = job.kind === 'code' && job.recovery && job.recovery.state === 'held' ? job.recovery : null;
     let heldBase = null;
     // The held clone this attempt took over: claimed (moved to the store's `taken/`), and removed only once this
-    // attempt's work is accounted for; otherwise put back under its name.
+    // attempt's work is accounted for; otherwise put back under its name. The claim's socket says it is still at work.
     let taken = null;
+    let claimLive = null;
     const recoveredWork = () => !!(result.recovered && (result.recovered.state === 'restored' || result.recovered.state === 'reused'));
     try {
         let adapterOptions = null;
@@ -1000,31 +1076,52 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
             if (!job.taskId) wait('no task');
             if (!name) wait('nothing names the clone the work is held in');
             if (!store) wait('recovery is off on this machine');
-            let from = null;
-            try { from = path.join(privateStore(path.join(store, 'held')), name); } catch { wait('the held clone is not on this machine'); }
-            if (!fs.existsSync(path.join(from, 'repo', '.git'))) wait('the held clone is not on this machine');
+            let heldRoot = null;
+            let takenRoot = null;
+            try {
+                heldRoot = privateStore(path.join(store, 'held'));
+                takenRoot = privateStore(path.join(store, 'taken'));
+            } catch { wait('the held clone is not on this machine'); }
+            const from = path.join(heldRoot, name);
+            // This attempt's claim is live before it exists: its socket listens first, so no other attempt ever finds
+            // the claim without an answer while this one runs.
+            const id = crypto.randomBytes(6).toString('hex');
+            try { claimLive = await listenClaim(dir, takenRoot, id); } catch { wait('this machine cannot mark the held clone as taken'); }
+            // The held clone, or else one an earlier attempt took over and abandoned (it ended without putting it back
+            // or finishing: killed, say). One still at work is never taken from it: this attempt waits.
+            let src = fs.existsSync(path.join(from, 'repo', '.git')) ? from : null;
+            let abandoned = null;
+            if (!src) {
+                let busy = false;
+                for (const c of claimsOf(takenRoot, name)) {
+                    if (c.id === id) continue;
+                    if (await claimAlive(dir, takenRoot, c.id)) { busy = true; continue; }
+                    if (fs.existsSync(path.join(c.path, 'repo', '.git'))) { src = c.path; abandoned = c; break; }
+                }
+                if (!src) wait(busy ? 'another attempt of this task is working in the held clone' : 'the held clone is not on this machine');
+            }
             // The task's own repository, as the clone was made for it: another one's clone is never worked in.
-            const origin = (await git(['remote', 'get-url', 'origin'], { cwd: path.join(from, 'repo') }).catch(() => '')).trim();
+            const origin = (await git(['remote', 'get-url', 'origin'], { cwd: path.join(src, 'repo') }).catch(() => '')).trim();
             if (origin !== job.repo) wait('the held clone is of another repository');
             // Where the task's work started: everything since it (the earlier attempts' commits too) is the work.
-            heldBase = (await git(['rev-parse', '--verify', '-q', HELD_BASE], { cwd: path.join(from, 'repo') }).catch(() => '')).trim() || null;
+            heldBase = (await git(['rev-parse', '--verify', '-q', HELD_BASE], { cwd: path.join(src, 'repo') }).catch(() => '')).trim() || null;
             if (!heldBase) wait('the held clone does not say where its work started');
             // Claimed in one rename, so two attempts can never both take it; then worked in as a copy, so the held
             // clone stays whole until this attempt's work is saved, held or finished.
-            let claimed = null;
-            try {
-                claimed = path.join(privateStore(path.join(store, 'taken')), name);
-                if (fs.existsSync(claimed)) throw new Error('already taken');
-                fs.renameSync(from, claimed);
-            } catch { wait('the held clone could not be taken over'); }
+            const claimed = path.join(takenRoot, `${name}.${id}`);
+            try { fs.renameSync(src, claimed); } catch { wait('the held clone could not be taken over'); }
+            if (abandoned) {
+                fs.rmSync(path.join(takenRoot, `${abandoned.id}.sock`), { force: true });
+                say({ t: 'note', level: 'info', text: 'An earlier attempt took the held clone over and ended without putting it back; its work is picked up from it' });
+            }
             try {
                 await copyClone(path.join(claimed, 'repo'), work);
             } catch {
                 fs.rmSync(work, { recursive: true, force: true });
-                try { fs.renameSync(claimed, from); } catch { /* it stays claimed, still whole */ }
+                try { fs.renameSync(claimed, from); } catch { /* it stays claimed, still whole, and abandoned once this attempt ends */ }
                 wait('the held clone could not be taken over');
             }
-            taken = { name, from, claimed };
+            taken = { name, from, claimed, root: takenRoot };
             result.recovered = { state: 'reused' };
             say({ t: 'step', text: 'Picked up the earlier attempt\'s clone, held on this machine' });
         }
@@ -1342,16 +1439,23 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         say({ t: 'note', text: result.error });
     } finally {
         putBack();
-        // Whether this attempt's work is accounted for (finished, saved or held anew): only then does a held clone it
-        // took over go; otherwise that clone is put back under its name, the earlier work whole.
-        let accounted = result.ok && !result.error;
+        // Work is kept (a receipt, or the clone held) until it is somewhere else for good: an unfinished attempt's
+        // always; a finished one's until it is published (the branch pushed) or its result can rebuild it (a whole
+        // patch, no binary file). A finished attempt whose push failed or was not asked for, with a binary file or a
+        // patch cut to fit, would otherwise leave its bytes nowhere once the clone goes.
+        const finished = !!(result.ok && !result.error);
+        const keep = job.kind === 'code' && (!finished || !((result.push && result.push.pushed === true) || reconstructible(result)));
+        const what = finished ? 'finished work (not published, and more than its diff can carry)' : 'unfinished work';
+        // Whether this attempt's work is accounted for (published or rebuilt from its result, saved or held anew): only
+        // then does a held clone it took over go; otherwise that clone is put back under its name, the earlier work whole.
+        let accounted = finished && !keep;
         if (job.recovery && !recoveredWork()) {
             // The earlier attempt's work was not picked up, so it still lives only in its receipt or its held clone:
             // that goes on to the next attempt as it came, and this attempt's empty clone never stands in for it.
             const reason = (result.recovered && result.recovered.reason) || 'not restored';
             const name = held ? heldNameOf(job.taskId, held.clone) : null;
             result.recovery = held ? { state: 'pending', reason, ...(name ? { held: name } : {}) } : { state: 'pending', reason, receipt: job.recovery };
-        } else if (store && !result.ok && fs.existsSync(path.join(work, '.git'))) {
+        } else if (store && keep && fs.existsSync(path.join(work, '.git'))) {
             if (!job.taskId) {
                 // Only a task's own work can be resumed: a job without a task id has nothing to save it for.
                 result.recovery = { state: 'off', reason: 'the job names no task, so its work could not be resumed' };
@@ -1364,7 +1468,7 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                     if (!checkpoints.capture('handoff')) throw new Error('no room for a last checkpoint');
                     result.recovery = { state: 'saved', receipt: checkpoints.saveReceipt(store) };
                     accounted = true;
-                    say({ t: 'note', level: 'info', text: `The unfinished work is saved for the next attempt (checkpoint ${result.recovery.receipt.n})` });
+                    say({ t: 'note', level: 'info', text: `The ${what} is saved for the next attempt (checkpoint ${result.recovery.receipt.n})` });
                 } catch {
                     // No receipt: the clone itself is held in the same store, under its task's name, so the next
                     // attempt of the task works in it rather than starting over; the result names it, the site passes
@@ -1376,23 +1480,25 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                         await holdClone(work, store, name);
                         result.recovery = { state: 'pending', reason: 'no durable receipt could be written', held: name };
                         accounted = true;
-                        say({ t: 'note', level: 'warning', text: 'No receipt could be written for the unfinished work; its clone is held on this machine for the next attempt' });
+                        say({ t: 'note', level: 'warning', text: `No receipt could be written for the ${what}; its clone is held on this machine for the next attempt` });
                     } catch {
                         result.recovery = taken
                             ? { state: 'pending', reason: 'this attempt\'s work could not be saved; the earlier attempt\'s is still held', held: taken.name }
-                            : { state: 'off', reason: 'the unfinished work could not be saved or held' };
+                            : { state: 'off', reason: `the ${what} could not be saved or held` };
                     }
                 }
             }
-        } else if (recovery.reason && !result.ok && job.kind === 'code') {
+        } else if (recovery.reason && keep) {
             result.recovery = { state: 'off', reason: recovery.reason };
         }
         // Said, never pretended: with recovery off only the bounded patch carries the work on, as without it.
-        if (result.recovery && result.recovery.state === 'off') say({ t: 'note', level: 'warning', text: `The unfinished work is not kept for the next attempt: ${result.recovery.reason}` });
+        if (result.recovery && result.recovery.state === 'off') say({ t: 'note', level: 'warning', text: `The ${what} is not kept for the next attempt: ${result.recovery.reason}` });
         if (taken) {
-            if (accounted) fs.rmSync(taken.claimed, { recursive: true, force: true });
-            else { try { fs.renameSync(taken.claimed, taken.from); } catch { /* it stays claimed, still whole */ } }
+            if (accounted) dropClaim(taken.root, taken.claimed);
+            else { try { fs.renameSync(taken.claimed, taken.from); } catch { /* it stays claimed, still whole, and abandoned once this attempt ends */ } }
         }
+        // Only now, with the claim gone or put back, does this attempt stop answering for it.
+        if (claimLive) claimLive.close();
         result.duration_ms = Date.now() - started;
         fs.rmSync(dir, { recursive: true, force: true });
     }

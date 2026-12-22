@@ -492,6 +492,15 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             assert.strictEqual((await call('POST', `/tasks/${finished}/continue`, { body: { note: 'Now the tests.' } })).status, 200);
             assert.strictEqual(lastArgs().recovery, undefined);
             assert.strictEqual(lastArgs().base_patch, patch);
+            // A finished attempt whose work its result cannot rebuild (a binary file, not published) kept a receipt
+            // (harness/job.js): the owner's next turn picks the work up from it, not from the diff that lacks it.
+            const binary = await startTask('A fifth one.');
+            const receipt = { version: 1, task: binary, run: 'job_5', n: 2, ref: `refs/codes/checkpoints/${binary}/job_5/2`, sha: 'a'.repeat(40), tree: 'b'.repeat(40), base: 'c'.repeat(40), file: `${binary}.job_5.2.bundle`, bytes: 900, sha256: 'd'.repeat(64) };
+            const binPatch = 'diff --git a/img.bin b/img.bin\nnew file mode 100644\nindex 0000000..1111111\nBinary files /dev/null and b/img.bin differ\n';
+            await endAttempt(binary, { state: 'succeeded', result: { ok: true, summary: 'I added the image.', files: [{ path: 'img.bin', added: null, removed: null }], patch: binPatch, recovery: { state: 'saved', receipt }, log: [{ t: 'done', ok: true, text: 'I added the image.' }] } });
+            assert.strictEqual((await call('POST', `/tasks/${binary}/continue`, { body: { note: 'Now the tests.' } })).status, 200);
+            assert.deepStrictEqual(lastArgs().recovery, receipt);
+            assert.strictEqual(lastArgs().base_patch, undefined);
         });
 
         await check('the owner needs no token: their own task reads, continues and stops', async () => {

@@ -59,7 +59,10 @@ authored, the failed run still carrying its diffs) runs in the same file against
 The clone and its refs go when a job ends, so an unfinished job's work would otherwise survive only as the bounded
 `patch` text, which cuts long diffs and cannot carry binary bytes. With `OPENVIBE_CODES_RECOVERY_DIR` set on the
 machine, a code job that ends without `ok` takes one more checkpoint (`handoff`) and writes it as a git bundle into that
-folder, on top of the commit the run started from.
+folder, on top of the commit the run started from. So does a job that ends `ok` whose work is neither published (its
+branch pushed) nor carried whole by its result: a binary file (the patch only says "Binary files … differ") or a patch
+cut to fit. Its bytes are kept, as a receipt or the clone held, until a later turn publishes them or finishes with a
+result that can rebuild them; a finished job with a whole text patch, no change, or a pushed branch keeps nothing.
 
 The folder must outlive the job and be its owner's alone, or recovery is off for that job. It is never in the job's
 temporary folder (followed through symlinks). In a Link job (`OPENVIBE_JOB_ID`), the Link removes the job's `/tmp`, home
@@ -86,14 +89,21 @@ owner's.
 
 The next attempt of a task whose work is held is told which clone (`recovery: { state: 'held', clone }`) and works in a
 copy of it, if the clone is in this machine's recovery store and of the task's repository: claimed first (one rename
-into the store's `taken/`, so two attempts can never both take it), and removed only once this attempt's work is
-finished, saved as a receipt or held anew; otherwise it is put back under its name. What the attempt changed is measured
+into the store's `taken/` as `<name>.<id>`, so two attempts can never both take it), and removed only once this
+attempt's work is published, carried whole by its result, saved as a receipt or held anew; otherwise it is put back
+under its name. While it works, the attempt listens on a Unix socket `taken/<id>.sock`, set up before the claim. The
+kernel closes it when the process ends, however it ends, so a claim whose socket refuses or is gone was abandoned (a
+Link job killed at its ttl never puts the clone back): the next attempt takes that clone over, still whole, since
+attempts work in a copy. A claim whose socket answers belongs to an attempt still at work: the next one waits for it and
+takes nothing. A Unix socket works across the Link's per-job PID and network namespaces, where a process id says
+nothing, and no clock decides it, so a slow attempt is never taken for a dead one. What the attempt changed is measured
 from `refs/codes/held/base`, so the earlier attempts' commits are part of the work: reported in `files` and `patch`,
 published with it, and saved with it, even when the attempt adds nothing of its own. Anywhere else (another machine,
 recovery off here, another task or repository) the attempt waits without running an agent and carries the same name on.
 The site sends `held` only for a result that names a held clone; a result that is `off`, or names neither a receipt nor
 a held clone, gives the next attempt, the engine's or the owner's Continue, the bounded diff as before, never a wait for
-work nothing can find. After an attempt that finished, nothing changes either.
+work nothing can find. After an attempt that finished with nothing kept, nothing changes either; one that kept its work
+(above) gives the owner's next turn the receipt or the held clone instead of a diff that lacks it.
 
 The next attempt of the same task passes the receipt back as the job's `recovery`: the site does this for every
 follow-up, the engine's own and the owner's (`server/domain/run-tasks.js`), with the task's `task_id`, and sends the
