@@ -7,10 +7,13 @@
  * (review|verify|fix) and how the PR was found (created|worktree|review). A red check, a merge conflict or
  * a review comment on the PR wakes the SAME worker: a follow-up Run job on the PR branch, with the failing
  * evidence in its prompt. At most 3 automatic fixes per PR; a person's "stop" ends the binding; a merged or
- * closed PR ends it too. A bot's comment or a CI result never wakes an ended binding; a person's comment can
- * (it re-opens the binding and wakes it once). Only a person with write access (GitHub's author_association
- * OWNER, MEMBER or COLLABORATOR) steers or stops the worker: anyone else's comment is recorded as
- * ignored:not_eligible, since its text would become the worker's prompt. The worker never merges its own PR: a follow-up pushes the
+ * closed PR ends it too. A bot's comment or a CI result never wakes an ended binding. A person's comment can
+ * re-open one that was stopped, and wakes it once, but only after GitHub confirms the PR is open now. A merged or
+ * closed binding stays ended. Only a person whom GitHub reports as able to write to the repository now
+ * (github.writeAccess: the collaborator permission admin or write, read on every comment) steers or stops the
+ * worker. The comment's author_association is not trusted: it names a relation, not write access, and
+ * OpenVibe.Events does not carry it. Anyone else's comment, or any comment when the permission cannot be read, is
+ * recorded as ignored:not_eligible, since its text would become the worker's prompt. The worker never merges its own PR: a follow-up pushes the
  * same branch again (push.update, never a force push) and opens no new pull request; the harness has no merge
  * step at all.
  *
@@ -23,7 +26,7 @@
  * The switch is default-off: with CODES_PR_FOLLOW_ENABLED unset, red checks are recorded (ignored:
  * follow_disabled), no follow-up starts and an ended binding is not re-opened.
  *
- *   const bindings = createPrBindings({ store, tasks, outbox, config, log });
+ *   const bindings = createPrBindings({ store, tasks, outbox, config, log, github });   // github: server/domain/github.js
  *   await bindings.maybeBind(taskRow);            // after a task ends with a PR: idempotent, in-tx safe
  *   await bindings.handleGithubEvent(envelope);   // → { outcome, task_ids, followed_up }
  */
@@ -36,8 +39,8 @@ const RED_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required']);
 /** A person's comment that is only "stop" (or starts "stop:" / "stop —") ends the binding instead of waking it.
  *  A sentence that happens to begin with the word ("stop the flaky retry loop") is a normal comment. */
 const STOP_RE = /^\s*stop\s*(?:[:—–-]\s*.*)?[.!]?\s*$/i;
-/** GitHub's author_association values that hold write access to the repository. */
-const ELIGIBLE_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+/** Ended reasons that are final: GitHub merged or closed the PR, so no comment re-opens the binding. */
+const FINAL_REASONS = new Set(['merged', 'closed']);
 const MAX_PROMPT = 16000;
 const MAX_BODY = 4000;
 const MAX_EVIDENCE = 6000;
@@ -54,10 +57,13 @@ function parsePrUrl(url) {
     return { repo: `${m[1]}/${m[2]}`.toLowerCase(), number: Number(m[3]) };
 }
 
-function createPrBindings({ store, tasks, outbox = null, config = {}, log = console } = {}) {
+function createPrBindings({ store, tasks, outbox = null, config = {}, log = console, github = null } = {}) {
     if (!store) throw new TypeError('pr-bindings need a store');
     const db = store.db;
     const enabled = Boolean(config.prFollow && config.prFollow.enabled);
+    // Without a GitHub reader nothing can be verified, so nobody is a writer and no PR is verified open.
+    const writer = async (repo, login) => Boolean(github && typeof github.writeAccess === 'function' && await github.writeAccess(repo, login) === true);
+    const prOpen = async (repo, number) => (github && typeof github.pullRequestOpen === 'function' ? github.pullRequestOpen(repo, number) : null);
 
     const emit = async (topic, subject, payload) => {
         if (!outbox || typeof outbox.emitPr !== 'function' || !subject) return null;
@@ -245,23 +251,32 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
 
         if (event.event_type === 'github.pr.commented') {
             const body = str(payload.body, MAX_BODY) || '';
-            if (!isPerson) return { outcome: active.length ? 'ignored:bot' : 'ignored:ended', task_ids: rows.map((b) => b.task_id), followed_up: [] };
-            if (!ELIGIBLE_ASSOCIATIONS.has(payload.author_association)) return { outcome: 'ignored:not_eligible', task_ids: rows.map((b) => b.task_id), followed_up: [] };
-            if (STOP_RE.test(body)) {
-                if (!active.length) return { outcome: 'ignored:ended', task_ids: rows.map((b) => b.task_id), followed_up: [] };
-                await endAll(active, 'stopped_by_person');
-                return { outcome: 'stopped', task_ids: rows.map((b) => b.task_id), followed_up: [] };
-            }
+            const ids = rows.map((b) => b.task_id);
+            if (!isPerson) return { outcome: active.length ? 'ignored:bot' : 'ignored:ended', task_ids: ids, followed_up: [] };
+            const stop = STOP_RE.test(body);
+            if (stop && !active.length) return { outcome: 'ignored:ended', task_ids: ids, followed_up: [] };
             // With the switch off nothing wakes, so an ended binding stays ended (the portal still shows it ended).
-            if (!enabled) return { outcome: 'ignored:follow_disabled', task_ids: rows.map((b) => b.task_id), followed_up: [] };
-            // A person's comment: on an ended binding it re-opens the ticket and wakes it once; otherwise it is
-            // review feedback for the active bindings. Never past the per-PR fix cap.
+            if (!stop && !enabled) return { outcome: 'ignored:follow_disabled', task_ids: ids, followed_up: [] };
+            // GitHub merged or closed the PR: that is final, whoever comments afterwards.
+            if (!stop && !active.length && rows.some((b) => FINAL_REASONS.has(b.ended_reason))) return { outcome: 'ignored:ended', task_ids: ids, followed_up: [] };
+            // Only someone GitHub reports as a writer now steers or stops the worker (author_association is not trusted).
+            if (!await writer(repo, payload.author)) return { outcome: 'ignored:not_eligible', task_ids: ids, followed_up: [] };
+            if (stop) {
+                await endAll(active, 'stopped_by_person');
+                return { outcome: 'stopped', task_ids: ids, followed_up: [] };
+            }
+            // A writer's comment: on a stopped binding it re-opens the ticket and wakes it once, but only when GitHub
+            // confirms the PR is open now; otherwise it is review feedback for the active bindings. Never past the per-PR fix cap.
             let targets = active;
             let reopened = false;
             if (!targets.length) {
+                const open = await prOpen(repo, number);
+                if (open !== true) return { outcome: open === false ? 'ignored:pr_not_open' : 'ignored:pr_unverified', task_ids: ids, followed_up: [] };
                 const last = rows[rows.length - 1];
-                await db.exec(`UPDATE pr_bindings SET state = 'active', ended_reason = NULL, updated_at = $2 WHERE id = $1`, [last.id, store.now()]);
-                targets = [{ ...last, state: 'active' }];
+                const back = await db.maybe(`UPDATE pr_bindings SET state = 'active', ended_reason = NULL, updated_at = $2
+                    WHERE id = $1 AND state = 'ended' AND (ended_reason IS NULL OR ended_reason NOT IN ('merged', 'closed')) RETURNING *`, [last.id, store.now()]);
+                if (!back) return { outcome: 'ignored:ended', task_ids: ids, followed_up: [] };
+                targets = [back];
                 reopened = true;
             }
             const where = payload.path ? ` on ${payload.path}${payload.line ? `:${payload.line}` : ''}` : '';
@@ -283,4 +298,4 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     return { maybeBind, handleGithubEvent, listForTask, startFollowup, forPr, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS };
 }
 
-module.exports = { createPrBindings, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS, STOP_RE, ELIGIBLE_ASSOCIATIONS };
+module.exports = { createPrBindings, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS, STOP_RE, FINAL_REASONS };

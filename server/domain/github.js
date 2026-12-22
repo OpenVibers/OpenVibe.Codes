@@ -15,8 +15,11 @@
  *     pullRequest(url)          → { url, state, ci, mergeable, checked_at } or { url, problem }
  *     publicRepo(owner, name)  → one public repository, or null
  *     userRepos(login, q)       → a linked account's public repositories, newest first
+ *     writeAccess(repo, login)  → whether that login can write to owner/name now (uncached; null: unread)
+ *     pullRequestOpen(repo, n)  → whether the pull request is open now (uncached; null: unread)
  *
- * The optional token (CODES_GITHUB_TOKEN) raises GitHub's limits; it is never logged, never in an answer and never sent
+ * The optional token (CODES_GITHUB_TOKEN) raises GitHub's limits, and writeAccess needs it (without one nobody is
+ * a writer, so no comment steers a bound worker); it is never logged, never in an answer and never sent
  * anywhere but api.github.com.
  */
 
@@ -235,7 +238,50 @@ function createGitHub({ config = {}, store = null, fetchImpl = globalThis.fetch,
         return value;
     }
 
-    return { search, pullRequest, recent, githubRepo, pullRequestParts, publicRepo, userRepos };
+    /** owner and name of an "owner/name" slug, or null. */
+    const repoParts = (repo) => {
+        const m = /^([^/]+)\/([^/]+)$/.exec(String(repo || ''));
+        return m && OWNER.test(m[1]) && NAME.test(m[2]) ? { owner: m[1], name: m[2] } : null;
+    };
+
+    /**
+     * Whether a GitHub login can write to the repository now (permission admin or write; GitHub reports maintain as
+     * write), read from GitHub on every call and never cached: a comment's author_association names a relation
+     * (an org member, a read-only collaborator), not current write access. → true | false | null when it could not
+     * be read (no token, GitHub refused or did not answer); a caller treats null as "no".
+     */
+    async function writeAccess(repo, login, { timeoutMs = 6000 } = {}) {
+        const parts = repoParts(repo);
+        if (!parts || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(String(login || ''))) return false;
+        if (!tokenOf()) return null;
+        try {
+            const out = await getJson(`/repos/${encodeURIComponent(parts.owner)}/${encodeURIComponent(parts.name)}/collaborators/${encodeURIComponent(login)}/permission`, timeoutMs);
+            if (!out.ok || !out.doc || typeof out.doc !== 'object') return null;
+            return out.doc.permission === 'admin' || out.doc.permission === 'write';
+        } catch (e) {
+            log.warn(`[Codes] write access on ${parts.owner}/${parts.name} could not be read: ${String(e && e.message).slice(0, 160)}`);
+            return null;
+        }
+    }
+
+    /**
+     * Whether a pull request is open now (not closed, not merged), read from GitHub uncached. → true | false | null
+     * when it could not be read; a caller treats null as "not verified".
+     */
+    async function pullRequestOpen(repo, number, { timeoutMs = 6000 } = {}) {
+        const parts = repoParts(repo);
+        if (!parts || !Number.isInteger(number) || number <= 0) return null;
+        try {
+            const out = await getJson(`/repos/${encodeURIComponent(parts.owner)}/${encodeURIComponent(parts.name)}/pulls/${number}`, timeoutMs);
+            if (!out.ok || !out.doc || typeof out.doc !== 'object' || typeof out.doc.state !== 'string') return null;
+            return out.doc.state === 'open' && out.doc.merged !== true && !out.doc.merged_at;
+        } catch (e) {
+            log.warn(`[Codes] pull request ${parts.owner}/${parts.name}#${number} could not be read: ${String(e && e.message).slice(0, 160)}`);
+            return null;
+        }
+    }
+
+    return { search, pullRequest, recent, githubRepo, pullRequestParts, publicRepo, userRepos, writeAccess, pullRequestOpen };
 }
 
 module.exports = { createGitHub, githubRepo, pullRequestParts, mergeWord, ciWord, MAX_FOUND };
