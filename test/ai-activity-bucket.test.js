@@ -62,6 +62,39 @@ const { boot, check, done } = require('./helpers/boot');
             const at = rows[rows.length - 1].payload.at;
             assert.ok(Math.abs(Date.parse(at) - Date.parse(new Date().toISOString())) < 60000, 'the minute the ending was written in');
         });
+
+        await check('a delivery without a finish time takes the one the job reported', async () => {
+            const before = (await activities()).length;
+            const finishedAt = ago(600);   // Run's job says it ended ten minutes ago; the event itself says nothing
+            const task = await publicTask('Fix a typo the event forgot to date');
+            const row = await rowOf(task.id);
+            await t.ctx.tasks.applyEvent(row, {
+                state: 'succeeded', timings: { started_at: ago(1200) },
+                job: { id: row.job_id, state: 'succeeded', result: null, timings: { started_at: ago(1200), finished_at: finishedAt } },
+            });
+            const rows = await activities();
+            assert.strictEqual(rows.length, before + 1, 'the finished task is counted');
+            assert.strictEqual(rows[rows.length - 1].payload.at, minuteOf(finishedAt), 'the minute the job ended in, not the minute it was read');
+            assert.strictEqual(rows[rows.length - 1].payload.counts.minutes, 10, 'and the ten minutes it ran');
+            const ended = await rowOf(task.id);
+            assert.strictEqual(new Date(ended.finished_at).toISOString(), new Date(finishedAt).toISOString(), 'the task keeps the job\u2019s own finish time');
+        });
+
+        await check('an ending nobody dated counts the action and no minutes', async () => {
+            const before = (await activities()).length;
+            const task = await publicTask('Fix a typo recovered hours later');
+            const row = await rowOf(task.id);
+            // Started three hours ago, the ending reaches Codes now with no finish time at all (the recovery read):
+            // the delay of the delivery is not work, so it is not counted as minutes.
+            await end(row, 'succeeded', { started_at: ago(3 * 3600) });
+            const rows = await activities();
+            assert.strictEqual(rows.length, before + 1, 'the task is still counted');
+            const counts = rows[rows.length - 1].payload.counts;
+            assert.strictEqual(counts.actions, 1);
+            assert.ok(!('minutes' in counts), 'no minutes are counted for a duration nobody measured: ' + JSON.stringify(counts));
+            const { validate } = require('openvibe-contracts');
+            assert.ok(validate('ai.activity@1', rows[rows.length - 1].payload).valid, 'the payload still matches the contract');
+        });
     } finally {
         await t.close();
     }

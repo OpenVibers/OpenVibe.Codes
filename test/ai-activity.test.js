@@ -92,7 +92,11 @@ const { boot, check, done } = require('./helpers/boot');
 
             // And the envelope the bus gets names nobody either: the subject is the service, and no account
             // travels with the event.
-            await t.ctx.publisher.runOnce();
+            // Published by a publisher whose pinned contracts name ai.activity (until the release that does, the
+            // app's own publisher holds it: test/ai-activity-held.test.js).
+            const { createPublisher } = require('../server/events/outbox');
+            const quiet = { warn() {}, log() {}, error() {}, info() {} };
+            await createPublisher({ config: t.config, store: t.ctx.store, fetchImpl: globalThis.fetch, log: quiet, activityDeclared: true }).runOnce();
             const sent = received.find((e) => e.event_type === 'ai.activity');
             assert.ok(sent, 'the activity was published');
             assert.deepStrictEqual(sent.subject, { type: 'service', id: 'codes' }, 'the subject is the service');

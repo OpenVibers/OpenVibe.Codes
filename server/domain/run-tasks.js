@@ -35,12 +35,18 @@ const { parseArgs } = require('../../harness/job');
 const childReport = require('./child-report');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
-/** The states a task that really ran can end in: the count is of work done, not of work refused. */
+/**
+ * The states a task that really ran can end in: the count is of work done, not of work refused. A task stopped by
+ * its owner is not counted even when it ran: it is work the person called off, not work that ended (a decision of
+ * plan-ai-activity-1217, docs/ai-activity.md).
+ */
 const COUNTED = new Set(['succeeded', 'failed']);
-/** The minutes a task took, rounded to whole minutes (0 when it never really ran). */
-function minutesOf(row) {
-    const started = row && row.started_at ? Date.parse(String(row.started_at)) : NaN;
-    const finished = row && row.finished_at ? Date.parse(String(row.finished_at)) : NaN;
+/** A time as epoch milliseconds, or NaN. */
+const msOf = (value) => (value instanceof Date ? value.getTime() : (value ? Date.parse(String(value)) : NaN));
+/** The minutes between a start and a finish, rounded to whole minutes (0 when the finish is not after the start). */
+function minutesBetween(startedAt, finishedAt) {
+    const started = msOf(startedAt);
+    const finished = msOf(finishedAt);
     if (!Number.isFinite(started) || !Number.isFinite(finished) || finished <= started) return 0;
     return Math.round((finished - started) / 60000);
 }
@@ -514,6 +520,30 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
     }
 
     /**
+     * AI at work (plan-ai-activity-1217): work that ran and ended is one anonymous count of what the network's AI did.
+     * Nobody is named (no consent switch exists here yet) and nothing about the task leaves Codes: the kind, the
+     * minutes it took and the minute it ended. Only work that is public is counted: the task's own share row has to
+     * say so, so a task that is private, unlisted, revoked or unknown never reaches the network's counters.
+     *
+     * The work of one task is counted once: a duplicate delivery, a continue that starts a new attempt and the
+     * recovery fallback all find the task's marker and leave it alone. (A conductor is never counted: it has no share
+     * row, so it is never public.)
+     *
+     * The minute is the finish time Run reported. When Run reported none, the ending is placed in the minute Codes
+     * learned of it and no minutes are counted: a duration up to that moment would count the delivery's delay as
+     * work. Runs in the caller's transaction, with the task row locked.
+     */
+    async function countActivity(updated, { finishedAt = null } = {}) {
+        if (!updated.started_at || updated.activity_counted_at) return;
+        if (!(await publiclyVisible(updated.id))) return;
+        const counts = { actions: 1 };
+        if (finishedAt) counts.minutes = minutesBetween(updated.started_at, finishedAt);
+        await taskOutbox.emitActivity(updated, { kind: 'coding_task', site: 'codes', counts, at: finishedAt || store.iso() });
+        // The marker is written in the same transaction as the count.
+        await db.exec('UPDATE run_tasks SET activity_counted_at = $2::timestamptz WHERE id = $1', [updated.id, store.iso()]);
+    }
+
+    /**
      * One state change: update the row, write its codes.task.* outbox row in the same transaction, and on a terminal
      * state reconcile the session with the result and mark it complete. A late or out-of-order state never moves a
      * task backwards, and a terminal state is final.
@@ -546,17 +576,11 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             );
             if (changed) {
                 await taskOutbox.emitTask(updated, current.state);
-                // AI at work (plan-ai-activity-1217): a task that ran and ended is one anonymous count of the
-                // work the network's AI did. Nobody is named (no consent switch exists here yet) and nothing about
-                // the task leaves Codes: the kind, the minutes it took and the minute it ended.
-                // Only work that is public is counted: the task's own share row has to say so, so a task that is
-                // private, unlisted, revoked or unknown never reaches the network's counters.
-                if (COUNTED.has(state) && updated.started_at && !updated.activity_counted_at && await publiclyVisible(updated.id)) {
-                    await taskOutbox.emitActivity(updated, { kind: 'coding_task', site: 'codes', counts: { actions: 1, minutes: minutesOf(updated) } });
-                    // The work of one task is counted once. The marker is written in the same transaction as the count,
-                    // so a duplicate delivery, a continue that starts a new attempt and the recovery fallback all find
-                    // it and leave the count alone.
-                    await db.one('UPDATE run_tasks SET activity_counted_at = $2 WHERE id = $1 RETURNING *', [updated.id, store.iso()]);
+                if (COUNTED.has(state)) {
+                    await countActivity(updated, {
+                        // Only a finish time Run reported dates the work; the time Codes wrote the ending down does not.
+                        finishedAt: next.finishedAt || (next.job && next.job.timings && next.job.timings.finished_at) || null,
+                    });
                 }
             }
             // Every Run job is one attempt: the attempt of this job follows the job.
@@ -841,12 +865,14 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         if (!STATES.has(state)) return row;
         const result = TERMINAL.has(state) ? (job && asObject(job.result)) || null : undefined;
         const why = error || errorOf(job);
+        // The event's own timings first; a terminal event reads the job once, and the job knows when it ran too.
+        const jobTimings = (job && job.timings && typeof job.timings === 'object') ? job.timings : {};
         return await recordState(row, {
             state,
             result,
             error: TERMINAL.has(state) ? why : undefined,
-            startedAt: timings && timings.started_at,
-            finishedAt: timings && timings.finished_at,
+            startedAt: (timings && timings.started_at) || jobTimings.started_at,
+            finishedAt: (timings && timings.finished_at) || jobTimings.finished_at,
         });
     }
 

@@ -79,11 +79,7 @@ async function localBrowser(p, t, { holdTrendingCss = false } = {}) {
 /** Read only the main session's prompt; keep safe state explaining a readiness failure. */
 async function readPrompt(p, width, phone, label, network) {
     const observed = await p.evaluate(`new Promise(resolve => {
-        // The prompt is animated and the page is slow on a loaded machine: measured at ~20 s before the
-        // composer was ready at 390 on a busy box, so a 15 s budget failed the run for the wrong reason.
-        // The budget stays under the harness's own 60 s limit for one evaluate, or the run dies with
-        // "no answer in 60000 ms" instead of the test's own message.
-        const deadline = Date.now() + 45000;
+        const deadline = Date.now() + 15000;
         let settled = 0;
         const measure = () => {
             const ta = document.querySelector(${JSON.stringify(COMPOSER + ' textarea')});
