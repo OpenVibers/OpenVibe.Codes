@@ -34,6 +34,15 @@ const TTL_MS = 2 * 60_000;
 const FAIL_MS = 20_000;
 const SEARCH_TTL_MS = 60_000;
 const MAX_FOUND = 8;
+/** The account kinds GitHub names (users/{id} and a permission record's user); any other value is not an answer. */
+const ACCOUNT_TYPES = new Set(['User', 'Bot', 'Organization', 'Mannequin', 'EnterpriseUserAccount']);
+/** The collaborator permissions GitHub's permission endpoint names (it reports maintain as write, triage as read):
+ *  these may write … */
+const WRITE_PERMISSIONS = new Set(['admin', 'write']);
+/** … and these may not. Anything else is a malformed answer, so the evidence is unavailable, not a refusal. */
+const BELOW_WRITE = new Set(['read', 'none']);
+/** GitHub's own error body ({ message: … }): a 404 without it (a proxy's page, an empty body) is not GitHub's word. */
+const gitHubSaid = (doc) => Boolean(doc && typeof doc === 'object' && !Array.isArray(doc) && typeof doc.message === 'string');
 
 /** A repository URL as Codes stores it (https, no .git), or null when it is not a GitHub one. */
 function githubRepo(url) {
@@ -255,10 +264,12 @@ function createGitHub({ config = {}, store = null, fetchImpl = globalThis.fetch,
      * account's current login, whose record must carry the same id again.
      *
      * → true: a person (type User) with admin or write. false only when GitHub answered and that is final: no such
-     * account (404 on the id), not a person, or a permission below write. null when the evidence is unavailable now: no
-     * token, a refused or rate-limited request (401/403/429), a server error, no answer, a malformed answer, the
-     * permission hidden from the token (404 for an account that exists), or a login that changed between the two
-     * reads. A caller retries null later and never reads it as "yes" or as "no".
+     * account (GitHub's own 404 on the id), another kind of account (Bot, Organization), or a permission GitHub names
+     * below write (read, none). null when the evidence is unavailable now: no token, a refused or rate-limited
+     * request (401/403/429), a server error, no answer, a malformed answer (a 404 without GitHub's error body, an account
+     * or record without its type, a permission GitHub does not name), the permission hidden from the token (404 for an
+     * account that exists), or a login that changed between the two reads. A caller retries null later and never reads
+     * it as "yes" or as "no": only an answer GitHub gave, in full, is a refusal.
      */
     async function writeAccess(repo, { id, timeoutMs = 6000 } = {}) {
         const parts = repoParts(repo);
@@ -266,16 +277,18 @@ function createGitHub({ config = {}, store = null, fetchImpl = globalThis.fetch,
         if (!tokenOf()) return null;
         try {
             const who = await getJson(`/user/${id}`, timeoutMs);
-            if (who.status === 404) return false;
+            if (who.status === 404) return gitHubSaid(who.doc) ? false : null;
             const user = who.ok && who.doc && typeof who.doc === 'object' ? who.doc : null;
             if (!user || user.id !== id || typeof user.login !== 'string' || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(user.login)) return null;
+            if (!ACCOUNT_TYPES.has(user.type)) return null;
             if (user.type !== 'User') return false;
             const out = await getJson(`/repos/${encodeURIComponent(parts.owner)}/${encodeURIComponent(parts.name)}/collaborators/${encodeURIComponent(user.login)}/permission`, timeoutMs);
             if (!out.ok || !out.doc || typeof out.doc !== 'object' || typeof out.doc.permission !== 'string') return null;
             const named = out.doc.user && typeof out.doc.user === 'object' ? out.doc.user : null;
-            if (!named || named.id !== id) return null;
+            if (!named || named.id !== id || !ACCOUNT_TYPES.has(named.type)) return null;
             if (named.type !== 'User') return false;
-            return out.doc.permission === 'admin' || out.doc.permission === 'write';
+            if (WRITE_PERMISSIONS.has(out.doc.permission)) return true;
+            return BELOW_WRITE.has(out.doc.permission) ? false : null;
         } catch (e) {
             log.warn(`[Codes] write access on ${parts.owner}/${parts.name} could not be read: ${String(e && e.message).slice(0, 160)}`);
             return null;

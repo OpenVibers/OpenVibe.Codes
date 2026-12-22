@@ -16,6 +16,7 @@
  * wakes anything. Only Run jobs are "remote mutations" here: each one is counted.
  */
 const assert = require('assert');
+const { AsyncResource } = require('node:async_hooks');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
 const { ids } = require('openvibe-contracts');
 const { parseArgs } = require('../harness/job');
@@ -55,12 +56,13 @@ function fakeGitHub() {
     const permissions = { 'wake-owner': 'admin', 'wake-maintainer': 'write', 'org-member': 'read', 'read-collab': 'read', outsider: 'none', 'former-owner': 'none' };
     const prs = { 7: { state: 'open', merged: false } };
     const reads = [];
-    const gh = { prs, reads, fault: null, prFault: null, during: null };
+    const gh = { prs, reads, fault: null, prFault: null, during: null, untyped: false };
     const fetchImpl = async (url, opts) => {
         const path = new URL(url).pathname;
         reads.push({ path, token: Boolean(opts && opts.headers && opts.headers.Authorization) });
         const reply = (status, doc) => new Response(JSON.stringify(doc), { status, headers: { 'content-type': 'application/json' } });
         let m = /^\/user\/(\d+)$/.exec(path);
+        if (m && gh.untyped && USERS[m[1]]) return reply(200, { login: USERS[m[1]], id: Number(m[1]) });
         if (m) return USERS[m[1]] ? reply(200, { login: USERS[m[1]], id: Number(m[1]), type: 'User' }) : reply(404, { message: 'Not Found' });
         m = /^\/repos\/openvibers\/openvibe\.wake\/collaborators\/([^/]+)\/permission$/.exec(path);
         if (m) {
@@ -86,7 +88,7 @@ async function mount(enabled) {
     const jobs = [];
     const run = {
         enabled: true,
-        async submit({ args }) { jobs.push(args); return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J${jobs.length}`, state: 'queued' }; },
+        async submit({ args, key }) { jobs.push(args); return { id: `job_${ids.ulid()}`, state: 'queued', idempotency_key: key }; },
         async read() { throw new Error('not used'); }, async cancel() { return { state: 'cancelled' }; }, async streamUrl() { throw new Error('not used'); },
     };
     const t = await boot({ run, github: gh.github, env: { CODES_EVENTS_SECRET: SECRET, ...(enabled ? { CODES_PR_FOLLOW_ENABLED: '1' } : {}) } });
@@ -213,6 +215,16 @@ async function mount(enabled) {
                 [ok, { status: 500, doc: {} }, null], [ok, { status: 502, doc: {} }, null], [ok, 'throw', null],
                 [account({ id: 5 }), admin, null], [account({ login: null }), admin, null],
                 [{ status: 403, doc: {} }, admin, null], [{ status: 429, doc: {} }, admin, null], [{ status: 500, doc: {} }, admin, null], ['throw', admin, null],
+                // A malformed answer is unavailable evidence too, never a refusal: a 404 that is not GitHub's own error
+                // body, an account or a permission record without its type, a permission GitHub does not name.
+                [{ status: 404, doc: null }, admin, null], [{ status: 404, doc: 'Not Found' }, admin, null],
+                [account({ type: undefined }), admin, null], [account({ type: 7 }), admin, null], [account({ type: 'Robot' }), admin, null],
+                [ok, { status: 200, doc: { permission: 'admin', user: user({ type: undefined }) } }, null],
+                [ok, { status: 200, doc: { permission: 'write', user: user({ type: 'Robot' }) } }, null],
+                [ok, { status: 200, doc: { permission: 'maintain', user: user() } }, null],
+                [ok, { status: 200, doc: { permission: 'owner', user: user() } }, null],
+                [ok, { status: 200, doc: { permission: '', user: user() } }, null],
+                [account({ type: 'Mannequin' }), admin, false],
             ];
             for (const [a, b, want] of cases) {
                 who = a; perm = b;
@@ -303,7 +315,7 @@ async function mount(enabled) {
                     on.gh.fault = fault;
                     const r = await on.deliver(stop);
                     assert.strictEqual(r.status, 503, `${fault}: ${r.text}`);
-                    assert.strictEqual(await on.inbox(stop), null, 'the inbox claim is rolled back, so the redelivery is not a duplicate');
+                    assert.deepStrictEqual(await on.inbox(stop), { outcome: 'wake_unknown' }, 'the inbox claim stays unsettled, so the redelivery is not a duplicate');
                     assert.deepStrictEqual(await on.ended(8), ['active', null]);
                 }
                 on.gh.fault = 500;
@@ -426,7 +438,7 @@ async function mount(enabled) {
             await on.send(closed(false, 32));
             await on.send(closed(true, 32));
             await on.send(closed(false, 32));
-            assert.strictEqual(await on.db.value('SELECT reason FROM pr_ended WHERE repo = $1 AND pr_number = 32', [REPO]), 'merged');
+            assert.strictEqual(await on.db.value('SELECT ended_reason FROM pr_lifecycle WHERE repo = $1 AND pr_number = 32', [REPO]), 'merged');
         });
 
         await check('every launch reads GitHub first: a PR merged or closed before its webhook arrived ends the ticket and starts nothing', async () => {
@@ -453,7 +465,7 @@ async function mount(enabled) {
                     on.gh.prFault = fault;
                     const r = await on.deliver(red);
                     assert.strictEqual(r.status, 503, `${fault}: ${r.text}`);
-                    assert.strictEqual(await on.inbox(red), null);
+                    assert.deepStrictEqual(await on.inbox(red), { outcome: 'wake_unknown' });
                     assert.deepStrictEqual(await on.ended(25), ['active', null]);
                     assert.strictEqual(on.jobs.length, jobs);
                 }
@@ -473,7 +485,7 @@ async function mount(enabled) {
                     on.gh.prFault = fault;
                     const r = await on.deliver(feedback);
                     assert.strictEqual(r.status, 503, `${fault}: ${r.text}`);
-                    assert.strictEqual(await on.inbox(feedback), null, 'not recorded, so it is delivered again');
+                    assert.deepStrictEqual(await on.inbox(feedback), { outcome: 'wake_unknown' }, 'not settled, so it is delivered again');
                     assert.deepStrictEqual(await on.ended(26), ['ended', 'stopped_by_person'], 'kept stopped');
                     assert.strictEqual(on.jobs.length, jobs);
                 }
@@ -513,6 +525,100 @@ async function mount(enabled) {
             // The comment carries the login of its day; account 101 is wake-owner now, and can write.
             assert.strictEqual((await on.send(comment('stop', 'old-name-of-owner', { id: 101, pr: 14 }))).outcome, 'stopped');
             assert.deepStrictEqual(await on.ended(14), ['ended', 'stopped_by_person']);
+        });
+
+        await check('a writer whose GitHub account record is malformed is unavailable evidence: 503 and retried, never a refusal', async () => {
+            await on.bindPr(40);
+            const jobs = on.jobs.length;
+            const stop = comment('stop', 'wake-owner', { pr: 40 });
+            on.gh.untyped = true;
+            try {
+                const r = await on.deliver(stop);
+                assert.strictEqual(r.status, 503, r.text);
+                assert.deepStrictEqual(await on.inbox(stop), { outcome: 'wake_unknown' }, 'not settled as not_eligible');
+                assert.deepStrictEqual(await on.ended(40), ['active', null]);
+            } finally { on.gh.untyped = false; }
+            assert.strictEqual((await on.send(stop)).outcome, 'stopped', 'the same event, once GitHub answers in full');
+            assert.strictEqual(on.jobs.length, jobs);
+        });
+
+        await check('the terminal reason reported is the one persisted: a close after a merge answers ended:merged, whatever the order', async () => {
+            await on.bindPr(41);
+            assert.strictEqual((await on.send(closed(true, 41))).outcome, 'ended:merged');
+            assert.strictEqual((await on.send(closed(false, 41))).outcome, 'ended:merged', 'GitHub merged it; a late close does not report closed');
+            assert.deepStrictEqual(await on.ended(41), ['ended', 'merged']);
+            // A merge whose envelope is older than a stop that already ended the ticket still replaces the stop.
+            await on.bindPr(42);
+            const early = closed(true, 42);
+            early.timestamp = new Date(Date.now() - 60_000).toISOString();
+            assert.strictEqual((await on.send(comment('stop', 'wake-owner', { pr: 42 }))).outcome, 'stopped');
+            assert.strictEqual((await on.send(early)).outcome, 'ended:merged');
+            assert.deepStrictEqual(await on.ended(42), ['ended', 'merged']);
+            // GitHub reads closed on a wake after the merge was kept: the persisted merge is what is reported and kept.
+            await on.bindPr(43);
+            await on.db.exec(`UPDATE pr_lifecycle SET ended_reason = 'merged' WHERE repo = $1 AND pr_number = 43`, [REPO]);
+            on.gh.prs[43] = { state: 'closed', merged: false };
+            assert.strictEqual((await on.send(check_('failure', `${REPO}#43`))).outcome, 'ended:merged');
+            assert.deepStrictEqual(await on.ended(43), ['ended', 'merged']);
+            const ends = await on.db.many(`SELECT payload->>'reason' AS reason FROM codes_outbox WHERE topic = 'codes.pr.ended' AND payload->>'pr_number' = '41'`);
+            assert.deepStrictEqual(ends.map((e) => e.reason), ['merged'], 'one end, as merged');
+        });
+
+        // A bind and another lifecycle update of the same PR arriving together. The bind is held right before it writes
+        // its binding while the other update is delivered: an update that can interleave there runs to its end first;
+        // one that must wait for the bind (its lock, or PGlite's one connection) runs right after it. Either way the
+        // outcome must be the one a serial order gives. The other update starts outside the bind's own transaction.
+        const detached = AsyncResource.bind((fn) => fn());
+        const racedBind = async (pr, during) => {
+            const db = on.db;
+            const one = db.one;
+            let racing = null;
+            db.one = async function (text, values) {
+                if (!racing && /^\s*INSERT INTO pr_bindings/.test(text) && values && values[3] === pr) {
+                    racing = detached(during);
+                    if (!db.inTransaction()) await racing;
+                }
+                return one.call(this, text, values);
+            };
+            try {
+                const id = await on.startPr(pr);
+                const row = await on.db.one('SELECT * FROM run_tasks WHERE id = $1', [id]);
+                const bound = await on.t.ctx.prBindings.maybeBind({ ...row, result: { ok: true, push: { pushed: true, branch: `wake-${pr}`, pull_request: `https://github.com/OpenVibers/OpenVibe.Wake/pull/${pr}` } } });
+                assert.ok(racing, 'the other update was delivered during the bind');
+                return { bound, other: await racing };
+            } finally { db.one = one; }
+        };
+
+        await check('a close racing a bind wins: the PR keeps no active binding, and the close reports it ended', async () => {
+            const { other } = await racedBind(44, () => on.send(closed(false, 44)));
+            assert.strictEqual(other.outcome, 'ended:closed');
+            const rows = await on.bindings(44);
+            assert.deepStrictEqual(rows.map((b) => [b.state, b.ended_reason]), [['ended', 'closed']], 'terminal state wins over a concurrent bind');
+            assert.strictEqual(await on.db.value('SELECT ended_reason FROM pr_lifecycle WHERE repo = $1 AND pr_number = 44', [REPO]), 'closed');
+            assert.strictEqual((await on.send(check_('failure', `${REPO}#44`))).outcome, 'ignored:ended');
+        });
+
+        await check('two results binding the same PR together leave one binding', async () => {
+            const second = await on.startPr(45);
+            const secondRow = await on.db.one('SELECT * FROM run_tasks WHERE id = $1', [second]);
+            const { bound, other } = await racedBind(45, () => on.t.ctx.prBindings.maybeBind({ ...secondRow,
+                result: { ok: true, push: { pushed: true, branch: 'wake-45', pull_request: 'https://github.com/OpenVibers/OpenVibe.Wake/pull/45' } } }));
+            const rows = await on.bindings(45);
+            assert.strictEqual(rows.length, 1, 'one binding per PR, also when two binds run at once');
+            assert.strictEqual(other.id, bound.id, 'the second bind answers the first one\'s binding');
+            assert.strictEqual(await on.db.value('SELECT binding_id FROM pr_lifecycle WHERE repo = $1 AND pr_number = 45', [REPO]), bound.id);
+        });
+
+        await check('a merge and a bind sent at once, many times over: every PR ends merged with one binding', async () => {
+            // Truly concurrent (on PostgreSQL, CODES_TEST_STORE=pg, the lifecycle row lock orders them; PGlite takes turns).
+            const prs = [50, 51, 52, 53, 54, 55];
+            const ids = await Promise.all(prs.map((pr) => on.startPr(pr)));
+            await Promise.all(prs.flatMap((pr, i) => [on.finishPr(ids[i], pr), on.finishPr(ids[i], pr), on.send(closed(true, pr))]));
+            for (const pr of prs) {
+                const rows = await on.bindings(pr);
+                assert.ok(rows.length <= 1, `#${pr}: ${rows.length} bindings`);
+                assert.ok(rows.every((b) => b.state === 'ended' && b.ended_reason === 'merged'), `#${pr}: ${JSON.stringify(rows.map((b) => [b.state, b.ended_reason]))}`);
+            }
         });
     } finally {
         await on.t.close();

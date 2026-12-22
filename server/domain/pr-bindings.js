@@ -6,19 +6,24 @@
  * A binding is one row per ticket (task): the repo, the PR number, the role this ticket plays there
  * (review|verify|fix) and how the PR was found (created|worktree|review). A red check, a merge conflict or
  * a review comment on the PR wakes the SAME worker: a follow-up Run job on the PR branch, with the failing
- * evidence in its prompt. At most 3 automatic fixes per PR; a person's "stop" ends the binding; a merged or
+ * evidence in its prompt. A wake keeps a separate durable claim, so racing red checks do not replace the ticket or start
+ * the same work twice. At most 3 automatic fixes per PR; a person's "stop" ends the binding; a merged or
  * closed PR ends it too. A bot's comment or a CI result never wakes an ended binding. A person's comment can
  * re-open one that was stopped, and wakes it once, but only after GitHub confirms the PR is open now; while GitHub's
  * answer cannot be read the binding stays stopped and the event is retried (PrStateUnavailable), and a re-open that
- * starts no worker is undone. A merged or closed binding stays ended, whichever order the events arrive in: a merge or
- * close replaces a person's stop, a stop never replaces a merge or close, and a wake or stop decided before a merge or
- * close was written changes nothing (each one is a guarded UPDATE on a binding that is still active).
+ * starts no worker is undone.
  *
- * Terminal state wins before a bind and before a launch. A PR binds once: a task result recorded again, or late (after
- * a stop, a merge or a close, or after the binding moved to a follow-up), never adds an active binding, and a PR that
- * GitHub ended before any ticket was bound to it (table pr_ended) binds nothing. Every worker launch first reads the PR's
- * state from GitHub: merged or closed ends the PR's bindings (as the webhook would have) and starts nothing; unreadable
- * starts nothing and the event is retried.
+ * Terminal state wins, whatever order or concurrency the lifecycle updates arrive in. Every one of them (bind, merge,
+ * close, stop, re-open, wake claim) first locks the PR's one pr_lifecycle row, so they run one at a time per PR, even
+ * before any binding exists. That row keeps GitHub's final word (merged replaces closed, never the other way round) and
+ * the PR's one binding:
+ *   - a PR binds once: a task result recorded again, late or concurrently (after a stop, a merge or a close, or after
+ *     the binding moved to a follow-up) never adds a second binding nor re-opens an ended one;
+ *   - a PR GitHub merged or closed binds nothing afterwards, and its bindings end with the reason kept there: a merge
+ *     or close replaces a person's stop, a stop never replaces a merge or close, a close never replaces a merge, and
+ *     the outcome reported is the reason persisted (a late close of a merged PR answers ended:merged);
+ *   - every worker launch first reads the PR's state from GitHub: merged or closed ends the PR's bindings (as the
+ *     webhook would have) and starts nothing; unreadable starts nothing and the event is retried.
  *
  * Only a person whom GitHub reports as able to write to the repository now steers or stops the worker
  * (github.writeAccess: the collaborator permission admin or write, read on every comment). The producer contract: a
@@ -29,8 +34,8 @@
  *     ignored:author_unverified; a redelivery carries the same envelope, so it is not retried;
  *   - GitHub answered and the account is not a writer (or no longer exists, or is not a person): ignored:not_eligible;
  *   - the evidence is unavailable now (no token, refused, rate-limited, hidden, malformed, no answer): the event
- *     throws PermissionUnavailable; the consumer rolls back its inbox claim and answers 503, so OpenVibe.Events
- *     delivers it again later; nothing was written.
+ *     throws PermissionUnavailable; the consumer answers 503, so OpenVibe.Events delivers it again later; nothing
+ *     was written.
  * None of them steers or stops anything. The worker never merges its own PR: a follow-up pushes the
  * same branch again (push.update, never a force push) and opens no new pull request; the harness has no merge
  * step at all.
@@ -48,6 +53,7 @@
  *   await bindings.maybeBind(taskRow);            // after a task ends with a PR: idempotent, in-tx safe
  *   await bindings.handleGithubEvent(envelope);   // → { outcome, task_ids, followed_up }
  */
+const { TERMINAL } = require('./run-tasks');
 const { parseArgs } = require('../../harness/job');
 
 const ROLES = new Set(['review', 'verify', 'fix']);
@@ -74,6 +80,9 @@ const MAX_EVIDENCE = 6000;
 const slug = (v) => (typeof v === 'string' ? v.toLowerCase() : null);
 const num = (v) => (Number.isInteger(v) && v > 0 ? v : null);
 const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : null);
+const actorOf = (v) => {
+    try { return typeof v === 'string' ? JSON.parse(v) : v; } catch { return null; }
+};
 
 /** owner/name and the PR number of a github.com pull URL, or null. */
 function parsePrUrl(url) {
@@ -108,11 +117,19 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     };
 
     /**
+     * The PR's lifecycle row, created on first use and locked until the transaction ends: every lifecycle update of
+     * one PR (bind, merge, close, stop, re-open, wake claim) takes it first, so they never interleave, even when no
+     * binding exists yet. Always taken before the PR's binding rows (lockPr), never after one.
+     */
+    const lockHead = (repo, number) => db.one(`INSERT INTO pr_lifecycle (repo, pr_number) VALUES ($1, $2)
+        ON CONFLICT (repo, pr_number) DO UPDATE SET repo = EXCLUDED.repo RETURNING *`, [repo, number]);
+
+    /**
      * Bind a finished task to the PR its result pushed (role fix, found when created). A PR binds once: any binding it
      * already has (active, stopped, merged or closed, on this task or on a follow-up the binding moved to) is returned
-     * as it is, so a result recorded again or late never re-opens an ended ticket nor adds a second one; a PR GitHub
-     * already merged or closed (pr_ended) binds nothing. Uses the ambient transaction when called from run-tasks'
-     * recordState.
+     * as it is, so a result recorded again, late or concurrently never re-opens an ended ticket nor adds a second one; a
+     * PR GitHub already merged or closed binds nothing. Uses the ambient transaction when called from run-tasks'
+     * recordState (a savepoint in it).
      */
     async function maybeBind(row) {
         if (!row || !row.id || !row.result) return null;
@@ -123,22 +140,31 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         const pr = parsePrUrl(push.pull_request);
         if (!pr) return null;
         const branch = str(push.branch, 200);
-        const seen = await db.maybe('SELECT * FROM pr_bindings WHERE repo = $1 AND pr_number = $2 ORDER BY created_at DESC LIMIT 1', [pr.repo, pr.number]);
-        if (seen) return seen;
-        const gone = await db.maybe('SELECT reason FROM pr_ended WHERE repo = $1 AND pr_number = $2', [pr.repo, pr.number]);
-        if (gone) {
-            log.info(`[Codes] pr-bind ${pr.repo}#${pr.number}: not bound, GitHub already ${gone.reason} it`);
-            return null;
-        }
-        const now = store.now();
-        const bound = await db.one(
-            `INSERT INTO pr_bindings (id, task_id, repo, pr_number, role, how_found, branch, state, fix_count, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, 'fix', 'created', $5, 'active', 0, $6, $6) RETURNING *`,
-            [store.newId('prb'), row.id, pr.repo, pr.number, branch, now],
-        );
-        await emit('codes.pr.bound',
-            row.subject, { task_id: row.id, repo: pr.repo, pr_number: pr.number, role: 'fix', branch });
-        return bound;
+        return store.tx(async () => {
+            const head = await lockHead(pr.repo, pr.number);
+            const own = head.binding_id ? await db.maybe('SELECT * FROM pr_bindings WHERE id = $1', [head.binding_id]) : null;
+            if (own) return own;
+            // A PR bound before its lifecycle row existed: its newest binding is the one, as it is.
+            const seen = await db.maybe('SELECT * FROM pr_bindings WHERE repo = $1 AND pr_number = $2 ORDER BY created_at DESC, id DESC LIMIT 1', [pr.repo, pr.number]);
+            if (seen) {
+                await db.exec('UPDATE pr_lifecycle SET binding_id = $3 WHERE repo = $1 AND pr_number = $2', [pr.repo, pr.number, seen.id]);
+                return seen;
+            }
+            if (head.ended_reason) {
+                log.info(`[Codes] pr-bind ${pr.repo}#${pr.number}: not bound, GitHub already ${head.ended_reason} it`);
+                return null;
+            }
+            const now = store.now();
+            const bound = await db.one(
+                `INSERT INTO pr_bindings (id, task_id, repo, pr_number, role, how_found, branch, state, fix_count, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, 'fix', 'created', $5, 'active', 0, $6, $6) RETURNING *`,
+                [store.newId('prb'), row.id, pr.repo, pr.number, branch, now],
+            );
+            await db.exec('UPDATE pr_lifecycle SET binding_id = $3 WHERE repo = $1 AND pr_number = $2', [pr.repo, pr.number, bound.id]);
+            await emit('codes.pr.bound',
+                row.subject, { task_id: row.id, repo: pr.repo, pr_number: pr.number, role: 'fix', branch });
+            return bound;
+        });
     }
 
     const forPr = (repo, number, { activeOnly = false } = {}) => db.many(
@@ -146,42 +172,60 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         [repo, number],
     );
 
+    // Lock in one order for the short claim and lifecycle transactions, never over the Run request: the PR's lifecycle
+    // row, then its bindings. → the lifecycle row.
+    const lockPr = async (repo, number) => {
+        const head = await lockHead(repo, number);
+        await db.many('SELECT id FROM pr_bindings WHERE repo = $1 AND pr_number = $2 ORDER BY id FOR UPDATE', [repo, number]);
+        return head;
+    };
+
     /**
-     * End bindings, guarded in the UPDATE itself so a stale read never decides: a person's stop ends only a binding
-     * that is still active; GitHub's close also replaces a stop; a merge replaces anything but a merge. → the rows
-     * that changed (each with its codes.pr.ended).
+     * End the PR's bindings, under the PR's lock and guarded in each UPDATE: a person's stop ends only a binding that is
+     * still active (and not one re-opened by a later event); GitHub's close also replaces a stop; a merge replaces
+     * anything but a merge. GitHub's merge or close is kept on the lifecycle row first (merged replaces closed), and
+     * once kept it is the reason every binding of the PR ends with, whatever the event says: a terminal state wins.
+     * → { rows: the PR's bindings, changed: those this ended (each with its codes.pr.ended), reason: the one persisted }.
      */
     const END_GUARD = {
         merged: `ended_reason IS DISTINCT FROM 'merged'`,
         closed: `(ended_reason IS NULL OR ended_reason NOT IN ('merged', 'closed'))`,
+        stopped_by_person: `state = 'active'`,
     };
-    async function endAll(rows, reason) {
-        const guard = END_GUARD[reason] || `state = 'active'`;
-        const changed = [];
-        for (const b of rows) {
-            const row = await db.maybe(`UPDATE pr_bindings SET state = 'ended', ended_reason = $2, updated_at = $3 WHERE id = $1 AND ${guard} RETURNING *`,
-                [b.id, reason, store.now()]);
-            if (!row) continue;
-            changed.push(row);
-            const owner = await db.maybe('SELECT subject FROM run_tasks WHERE id = $1', [row.task_id]);
-            await emit('codes.pr.ended', owner && owner.subject,
-                { task_id: row.task_id, repo: row.repo, pr_number: row.pr_number, reason });
-        }
-        return changed;
+    async function endAll(repo, number, reason, at) {
+        return store.tx(async () => {
+            let head = await lockPr(repo, number);
+            if (FINAL_REASONS.has(reason)) {
+                head = (await db.maybe(`UPDATE pr_lifecycle SET ended_reason = $3, ended_at = $4 WHERE repo = $1 AND pr_number = $2
+                    AND (ended_reason IS NULL OR ($3 = 'merged' AND ended_reason <> 'merged')) RETURNING *`,
+                [repo, number, reason, store.now()])) || head;
+            }
+            const persisted = FINAL_REASONS.has(head.ended_reason) ? head.ended_reason : reason;
+            const final = FINAL_REASONS.has(persisted);
+            const rows = await forPr(repo, number);
+            const changed = [];
+            for (const b of rows) {
+                // A stop older than the binding's last control (a later re-open) changes nothing; GitHub's end always applies.
+                if (!final && b.last_control_at != null && at < Number(b.last_control_at)) continue;
+                const row = await db.maybe(`UPDATE pr_bindings SET state = 'ended', ended_reason = $2, updated_at = $3,
+                    last_control_at = GREATEST(last_control_at, $4) WHERE id = $1 AND ${END_GUARD[persisted]} RETURNING *`,
+                [b.id, persisted, store.now(), at]);
+                if (!row) continue;
+                changed.push(row);
+                const owner = await db.maybe('SELECT subject FROM run_tasks WHERE id = $1', [row.task_id]);
+                await emit('codes.pr.ended', owner && owner.subject,
+                    { task_id: row.task_id, repo: row.repo, pr_number: row.pr_number, reason: persisted });
+            }
+            return { rows, changed, reason: persisted };
+        });
     }
 
-    /** GitHub merged or closed the PR: remember it (even with no binding yet) and end every binding it has. */
-    async function endPr(repo, number, reason) {
-        await db.exec(`INSERT INTO pr_ended (repo, pr_number, reason, ended_at) VALUES ($1, $2, $3, $4)
-            ON CONFLICT (repo, pr_number) DO UPDATE SET reason = 'merged', ended_at = EXCLUDED.ended_at
-            WHERE EXCLUDED.reason = 'merged' AND pr_ended.reason <> 'merged'`, [repo, number, reason, store.now()]);
-        return endAll(await forPr(repo, number), reason);
-    }
-
-    const fixesForPr = async (repo, number) => {
-        const r = await db.maybe('SELECT COALESCE(SUM(fix_count), 0) AS n FROM pr_bindings WHERE repo = $1 AND pr_number = $2', [repo, number]);
-        return Number((r && r.n) || 0);
+    /** Whether the binding's current task has finished, so a follow-up may start (one worker per ticket at a time). */
+    const idleTask = async (b) => {
+        const current = await db.maybe('SELECT id, state FROM run_tasks WHERE id = $1', [b.task_id]);
+        return !current || TERMINAL.has(current.state);
     };
+
 
     /** The follow-up prompt: the failing evidence first, the original task after, the no-merge rule in both. */
     function followupPrompt({ binding, parent, evidence, fixN, automatic = true }) {
@@ -193,88 +237,214 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         return (head + tail).slice(0, MAX_PROMPT);
     }
 
-    /**
-     * Start one follow-up Run job for the binding's ticket: same repo, the PR branch checked out and pushed
-     * again (update, non-force), no new PR. The binding moves to the new task. Throws when Run refuses. → null when
-     * the binding is no longer active on that ticket (a merge, close or stop was written since it was read): the
-     * claim is a guarded UPDATE, which in the consumer's transaction also holds the row until the wake is recorded.
-     */
-    async function startFollowup(read, evidence, { automatic = true } = {}) {
-        const binding = await db.maybe(`UPDATE pr_bindings SET updated_at = $2 WHERE id = $1 AND state = 'active' AND task_id = $3 RETURNING *`,
-            [read.id, store.now(), read.task_id]);
-        if (!binding) return null;
-        const parent = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [binding.task_id]);
-        if (!parent) throw new Error(`ticket task ${binding.task_id} is gone`);
-        if (!binding.branch) throw new Error('the binding names no branch to push again');
-        const fixes = await fixesForPr(binding.repo, binding.pr_number);
-        const prompt = followupPrompt({ binding, parent, evidence, fixN: fixes + 1, automatic });
-        // The worker's own harness session, when the task's last attempt recorded one: the follow-up continues the
-        // same conversation instead of re-reading the repository from nothing. A machine without it falls back to
-        // the prompt (harness/job.js treats an unknown resume as the agent's own error and hands off normally).
+    // A reclaimed lease reuses the task and the Run key, even after a restart. Never release a possibly
+    // accepted job just because a later request was refused (e.g. credentials changed in the meantime).
+    const LEASE_MS = 30_000; // Run's submit timeout is 15 seconds; admission refreshes this clock after preparation.
+    async function claimWake(b, { evidence, automatic, eventId, eventAt }) {
+        return store.tx(async () => {
+            const head = await lockPr(b.repo, b.pr_number);
+            // GitHub's merge or close, written by any event before this claim, wins: nothing is reserved.
+            if (FINAL_REASONS.has(head.ended_reason)) return { ended: true };
+            const rows = await forPr(b.repo, b.pr_number);
+            const current = rows.find((r) => r.id === b.id);
+            if (current && current.state !== 'active') return { ended: true };
+            if (!current || current.task_id !== b.task_id
+                || (current.last_control_at != null && eventAt < Number(current.last_control_at))) return {};
+            const old = current.wake_claim;
+            const prior = await db.maybe('SELECT wake_id, settled FROM pr_wake_deliveries WHERE binding_id = $1 AND event_id = $2', [b.id, eventId]);
+            if (prior?.settled || (prior && prior.wake_id !== old?.id)) return {};
+            const sameDelivery = old && (old.eventId === eventId || prior?.wake_id === old.id);
+            // A distinct manual comment must not submit or be consumed by an old wake. Another automatic
+            // event may recover only an existing automatic slot, preserving that slot's original input.
+            if (old && !sameDelivery && (!automatic || !old.automatic)) return { waiting: !automatic };
+            const now = store.now();
+            if (old && old.phase !== 'unknown' && now - old.at < LEASE_MS) return { waiting: Boolean(sameDelivery) };
+            const fixes = rows.reduce((n, r) => n + Number(r.fix_count), 0);
+            if (!old && automatic && fixes >= MAX_FIXES_PER_PR) return { capped: true };
+            // One unresolved automatic slot per PR. This also keeps its "N of 3" stable over a refusal/retry.
+            if (!old && automatic && rows.some((r) => r.wake_claim?.automatic)) return {};
+            const parent = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [b.task_id]);
+            if (!parent || !current.branch) return {};
+            if (!TERMINAL.has(parent.state)) return { waiting: !automatic };
+            const claim = old ? { ...old, uncertain: old.uncertain || old.phase !== 'reserved' } : {
+                id: store.newId('tsk'), eventId, automatic, fixN: fixes + 1, reason: evidence.slice(0, 120),
+                args: await followupArgs(current, parent, evidence, { automatic, fixN: fixes + 1 }),
+            };
+            claim.lease = store.newId('wc');
+            claim.at = now;
+            claim.phase = 'reserved';
+            await db.exec('UPDATE pr_bindings SET wake_claim = $2::jsonb WHERE id = $1', [b.id, JSON.stringify(claim)]);
+            for (const delivery of new Set([claim.eventId, eventId])) {
+                await db.exec('INSERT INTO pr_wake_deliveries (binding_id, event_id, wake_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+                    [b.id, delivery, claim.id]);
+            }
+            return { claim, parent, binding: current };
+        });
+    }
+
+    async function followupArgs(binding, parent, evidence, { automatic, fixN }) {
         const last = await db.maybe('SELECT agent, session FROM codes_attempts WHERE task_id = $1 ORDER BY n DESC LIMIT 1', [parent.id]);
         const agent = (last && last.agent) || parent.agent || null;
         const resume = last && typeof last.session === 'string' && last.session ? last.session : null;
-        const args = parseArgs(JSON.stringify({
-            repo: parent.repo, ref: binding.branch, prompt, agent,
-            permission: 'edit',
-            push: { branch: binding.branch, pull_request: false, update: true },
-            ...(resume ? { resume } : {}),
+        return parseArgs(JSON.stringify({
+            repo: parent.repo, ref: binding.branch,
+            prompt: followupPrompt({ binding, parent, evidence, fixN, automatic }), agent, permission: 'edit',
+            push: { branch: binding.branch, pull_request: false, update: true }, ...(resume ? { resume } : {}),
         }));
-        let actorRef = null;
-        if (parent.actor_ref) { try { const p = typeof parent.actor_ref === 'string' ? JSON.parse(parent.actor_ref) : parent.actor_ref; if (p && typeof p === 'object') actorRef = p; } catch { actorRef = null; } }
-        const task = await tasks.start({ subject: parent.subject, project: parent.project_id, args, via: parent.via, key: null, actorRef });
-        await db.exec(`UPDATE pr_bindings SET task_id = $2, fix_count = fix_count + $5, last_wake_at = $3, last_wake_reason = $4, updated_at = $3 WHERE id = $1`,
-            [binding.id, task.id, store.now(), evidence.slice(0, 120), automatic ? 1 : 0]);
-        await emit('codes.pr.followup', parent.subject,
-            { task_id: task.id, parent_task_id: parent.id, repo: binding.repo, pr_number: binding.pr_number, fix_n: fixes + 1, automatic });
-        return task;
     }
 
-    /** Whether the binding's current task has finished, so a follow-up may start (one worker per ticket at a time). */
-    const idleTask = async (b) => {
-        const current = await db.maybe('SELECT id, state FROM run_tasks WHERE id = $1', [b.task_id]);
-        return !current || ['succeeded', 'failed', 'cancelled', 'expired'].includes(current.state);
-    };
+    async function endStoppedWake(binding, owner) {
+        if (!binding || binding.state !== 'active') return;
+        const now = store.now();
+        const ended = await db.maybe("UPDATE pr_bindings SET state = 'ended', ended_reason = 'stopped_by_person', updated_at = $2, last_control_at = GREATEST(last_control_at, $2) WHERE id = $1 AND state = 'active' RETURNING id",
+            [binding.id, now]);
+        if (ended) await emit('codes.pr.ended', owner, { task_id: binding.task_id, repo: binding.repo, pr_number: binding.pr_number, reason: 'stopped_by_person' });
+    }
+
+    async function stopWake(taskId) {
+        return store.tx(async () => {
+            const binding = await db.maybe(`SELECT b.* FROM pr_bindings b WHERE b.wake_claim->>'id' = $1 OR
+                (b.task_id = $1 AND EXISTS (SELECT 1 FROM pr_wake_deliveries d WHERE d.binding_id = b.id AND d.wake_id = $1))
+                FOR UPDATE OF b`, [taskId]);
+            if (!binding) return;
+            const task = await db.maybe('SELECT subject, outcome FROM run_tasks WHERE id = $1 FOR UPDATE', [taskId]);
+            if (task?.outcome === 'stopped') await endStoppedWake(binding, task.subject);
+        });
+    }
+
+    async function admit(binding, claim) {
+        // The same binding -> task lock order as acceptance. Local Stop, close or merge wins before admission.
+        return store.tx(async () => {
+            const current = await db.maybe('SELECT * FROM pr_bindings WHERE id = $1 FOR UPDATE', [binding.id]);
+            if (!current || current.state !== 'active' || current.task_id !== binding.task_id ||
+                current.wake_claim?.lease !== claim.lease || current.wake_claim.phase !== 'reserved') return false;
+            // GitHub's merge or close is final even where a binding row was missed (read only: the lifecycle row is never
+            // locked after a binding row).
+            const head = await db.maybe('SELECT ended_reason FROM pr_lifecycle WHERE repo = $1 AND pr_number = $2', [current.repo, current.pr_number]);
+            if (FINAL_REASONS.has(head?.ended_reason)) return false;
+            const task = await db.maybe('SELECT state, outcome, subject FROM run_tasks WHERE id = $1 FOR UPDATE', [claim.id]);
+            if (task?.outcome === 'stopped') await endStoppedWake(current, task.subject);
+            if (!task || task.state !== 'queued' || task.outcome) return false;
+            const sent = { ...claim, phase: 'sent', at: store.now() };
+            await db.exec('UPDATE pr_bindings SET wake_claim = $2::jsonb WHERE id = $1', [binding.id, JSON.stringify(sent)]);
+            return true;
+        });
+    }
+
+    async function accept(taskId, jobId) {
+        return store.tx(async () => {
+            const b = await db.maybe("SELECT * FROM pr_bindings WHERE wake_claim->>'id' = $1 FOR UPDATE", [taskId]);
+            const attached = await tasks.attachWakeJob(taskId, jobId);
+            if (!attached || !b) return attached; // an earlier receipt may already have settled this claim
+            const w = b.wake_claim;
+            if (attached.outcome === 'stopped') await endStoppedWake(b, attached.subject);
+            await db.exec('UPDATE pr_wake_deliveries SET settled = true WHERE wake_id = $1', [taskId]);
+            await db.exec(`UPDATE pr_bindings SET task_id = $2, fix_count = fix_count + $3, last_wake_at = $4,
+                last_wake_reason = $5, updated_at = $4, wake_claim = NULL WHERE id = $1`,
+            [b.id, taskId, w.automatic ? 1 : 0, store.now(), w.reason]);
+            // Acceptance after the end is still counted, but never emits a new active binding after its end.
+            if (b.state === 'active' && attached.outcome !== 'stopped') await emit('codes.pr.followup', attached.subject,
+                { task_id: taskId, parent_task_id: b.task_id, repo: b.repo, pr_number: b.pr_number, fix_n: w.fixN, automatic: w.automatic });
+            return attached;
+        });
+    }
+
+    /** Events arriving before the submit reply must prove the exact scoped Run key, not just the owner/project. */
+    async function recoverRunJob(jobId, subject, project, run) {
+        if (!subject || !project) return null;
+        const pending = await db.maybe(`SELECT t.id FROM pr_bindings b JOIN run_tasks t ON t.id = b.wake_claim->>'id'
+            WHERE t.subject = $1 AND t.project_id = $2 AND t.job_id IS NULL LIMIT 1`, [subject, project]);
+        if (!pending) return null;
+        let job;
+        try { job = await run.read(jobId, { subject, project }); }
+        catch (e) {
+            if ([403, 404].includes(e.status)) return null; // unrelated delegated job
+            throw e;
+        }
+        if (job?.id !== jobId || job.requester?.id !== subject || job.project_id !== project || typeof job.idempotency_key !== 'string') return null;
+        const matched = await db.maybe(`SELECT t.id FROM pr_bindings b JOIN run_tasks t ON t.id = b.wake_claim->>'id'
+            WHERE t.id = $1 AND t.subject = $2 AND t.project_id = $3
+                AND (b.wake_claim->>'phase' <> 'reserved' OR b.wake_claim->>'uncertain' = 'true')`, [job.idempotency_key, subject, project]);
+        const row = matched ? await accept(matched.id, jobId)
+            : await db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND job_id = $2 AND subject = $3 AND project_id = $4',
+                [job.idempotency_key, jobId, subject, project]);
+        return row ? { row, job } : null;
+    }
+
+    async function settleUnaccepted(binding, claim, outcome, error) {
+        if (outcome === 'unknown' || claim.uncertain) {
+            await db.exec(`UPDATE pr_bindings SET wake_claim = wake_claim || '{"phase":"unknown","uncertain":true}'::jsonb
+                WHERE id = $1 AND wake_claim->>'lease' = $2`, [binding.id, claim.lease]);
+        } else {
+            await store.tx(async () => {
+                const released = await db.maybe("UPDATE pr_bindings SET wake_claim = NULL WHERE id = $1 AND wake_claim->>'lease' = $2 RETURNING id",
+                    [binding.id, claim.lease]);
+                if (released) {
+                    await db.exec('UPDATE pr_wake_deliveries SET settled = true WHERE wake_id = $1', [claim.id]);
+                    await tasks.rejectWake(claim.id, outcome, error);
+                }
+            });
+        }
+    }
 
     /**
-     * One wake across the PR's active bindings of the given roles. → { started, skipped, ended } of task ids, and
-     * terminal: 'merged'|'closed' when GitHub says the PR ended (its bindings are ended, nothing starts). Before any
-     * launch the PR's state is read from GitHub (`verified` when the caller has just read it): unreadable throws
-     * PrStateUnavailable, so nothing starts on a PR not verified open.
+     * One wake across the PR's bindings of the given roles; each claim is rechecked immediately before send. Before any
+     * claim the PR's state is read from GitHub (`verified` when the caller has just read it): unreadable throws
+     * PrStateUnavailable, so nothing starts on a PR not verified open; merged or closed ends the PR's bindings and
+     * starts nothing (→ terminal: the reason persisted). A merge or close written after that read still wins: the claim
+     * and the admission right before Run's request both run under the PR's lock and check it.
      */
-    async function wake(rows, { roles, evidence, reason, eventId, automatic = true, verified = null }) {
+    async function wake(rows, { roles, evidence, reason, eventId, eventAt, automatic = true, verified = null }) {
         const started = [];
-        const skipped = [];
-        const ended = [];
-        if (!enabled) return { started, skipped, ended, disabled: true };
-        // The cap bounds automatic fixes only: a person's comment is a new instruction and may start a manual one.
-        if (automatic && await fixesForPr(rows[0].repo, rows[0].pr_number) >= MAX_FIXES_PER_PR) return { started, skipped, ended, capped: true };
-        const ready = [];
-        for (const b of rows) {
-            if (!roles.has(b.role) || !await idleTask(b)) skipped.push(b.task_id); else ready.push(b);
-        }
-        if (!ready.length) return { started, skipped, ended };
+        if (!enabled) return { started, disabled: true };
+        if (!rows.some((b) => roles.has(b.role))) return { started };
         const state = verified || await prState(rows[0].repo, rows[0].pr_number);
         if (state === null) throw new PrStateUnavailable(`the state of ${rows[0].repo}#${rows[0].pr_number} cannot be read from GitHub now; retry later`);
         if (state !== 'open') {
-            await endPr(rows[0].repo, rows[0].pr_number, state);
-            return { started, skipped, ended: ready.map((b) => b.task_id), terminal: state };
+            const out = await endAll(rows[0].repo, rows[0].pr_number, state, store.now());
+            return { started, terminal: out.reason };
         }
-        for (const b of ready) {
+        let ended = false;
+        let capped = false;
+        let unknown = false;
+        let refused = false;
+        let waiting = false;
+        // When resuming, settle the outstanding slot before considering any other binding.
+        for (const b of [...rows].sort((a, b) => Number(!!b.wake_claim) - Number(!!a.wake_claim))) {
+            if (!roles.has(b.role)) continue;
+            const picked = await claimWake(b, { evidence, automatic, eventId, eventAt });
+            if (picked.capped) capped = true;
+            if (picked.waiting) waiting = true;
+            if (picked.ended) ended = true;
+            if (!picked.claim) continue;
+            const { claim, parent, binding } = picked;
             try {
-                const task = await startFollowup(b, evidence, { automatic });
-                if (!task) { ended.push(b.task_id); continue; }
-                started.push(task.id);
-                log.info(`[Codes] pr-follow ${b.repo}#${b.pr_number} woke ${task.id} (${reason}, ${eventId})`);
+                const task = await tasks.start({
+                    subject: parent.subject, project: parent.project_id, args: claim.args, via: parent.via,
+                    actorRef: actorOf(parent.actor_ref),
+                    prWake: { id: claim.id, uncertain: claim.uncertain, admit: () => admit(binding, claim), accept: (job) => accept(claim.id, job.id) },
+                });
+                if (task.job_id) {
+                    if (task.outcome !== 'stopped') started.push(task.id);
+                    log.info(`[Codes] pr-follow ${b.repo}#${b.pr_number} woke ${task.id} (${reason}, ${eventId})`);
+                } else {
+                    await settleUnaccepted(binding, claim, task.wakeOutcome, task.wakeError);
+                    if (task.wakeOutcome === 'unknown' || claim.uncertain) unknown = true;
+                    else if (task.wakeOutcome === 'refused') refused = true;
+                    else if (task.wakeOutcome === 'stopped') ended = true;
+                }
             } catch (e) {
-                log.warn(`[Codes] pr-follow ${b.repo}#${b.pr_number} failed to wake: ${e.message}`);
-                skipped.push(b.task_id);
+                // A local unexpected failure may be after dispatch. Keep the key until Run proves the outcome.
+                await settleUnaccepted(binding, claim, 'unknown');
+                unknown = true;
+                log.warn(`[Codes] pr-follow ${b.repo}#${b.pr_number} could not confirm a wake`);
             }
         }
-        return { started, skipped, ended };
+        return { started, capped, unknown, refused, waiting, ended };
     }
-    /** What a wake that started nothing records: ended when the binding ended under it, else a fix is running. */
-    const idle = (r) => (r.ended.length && !r.skipped.length ? 'ignored:ended' : 'ignored:fix_running');
+
+    const wakeOutcome = (r) => r.unknown ? 'ignored:fix_unknown' : r.waiting ? 'ignored:fix_waiting' : r.refused ? 'ignored:fix_refused'
+        : r.capped ? 'ignored:max_fixes' : r.ended ? 'ignored:ended' : 'ignored:fix_running';
 
     /**
      * A github.* envelope (already inbox-deduped by the consumer). → { outcome, task_ids, followed_up }.
@@ -287,19 +457,19 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         if (!m) return { outcome: 'ignored:payload', task_ids: [], followed_up: [] };
         const repo = m[1];
         const number = Number(m[2]);
+        const at = Date.parse(event.timestamp);
+        const eventAt = Number.isFinite(at) ? at : store.now();
         const payload = event.payload && typeof event.payload === 'object' ? event.payload : {};
         // The subject is the routing key (a check fans out one envelope per PR, so its payload names no number);
         // a payload that names another repo or PR is not ours.
         if (payload.repo !== undefined && slug(payload.repo) !== repo) return { outcome: 'ignored:payload', task_ids: [], followed_up: [] };
         if (payload.pr_number !== undefined && num(payload.pr_number) !== number) return { outcome: 'ignored:payload', task_ids: [], followed_up: [] };
-        // GitHub merged or closed it: recorded before anything else, even with no binding yet, so a task result that
-        // arrives later binds nothing (terminal state wins before a bind).
+        // GitHub merged or closed it: kept before anything else, even with no binding yet, so a task result that
+        // arrives later binds nothing (terminal state wins before a bind). The outcome is the reason persisted.
         if (event.event_type === 'github.pr.updated' && payload.action === 'closed') {
-            const reason = payload.merged === true ? 'merged' : 'closed';
-            const before = await forPr(repo, number);
-            await endPr(repo, number, reason);
-            if (!before.length) return { outcome: 'ignored:no_binding', task_ids: [], followed_up: [] };
-            return { outcome: `ended:${reason}`, task_ids: before.map((b) => b.task_id), followed_up: [] };
+            const out = await endAll(repo, number, payload.merged === true ? 'merged' : 'closed', eventAt);
+            if (!out.rows.length) return { outcome: 'ignored:no_binding', task_ids: [], followed_up: [] };
+            return { outcome: `ended:${out.reason}`, task_ids: out.rows.map((b) => b.task_id), followed_up: [] };
         }
         const rows = await forPr(repo, number);
         if (!rows.length) return { outcome: 'ignored:no_binding', task_ids: [], followed_up: [] };
@@ -319,11 +489,10 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             if (payload.details_url) parts.push(`details: ${String(payload.details_url).slice(0, 500)}`);
             parts.push('— find why it failed on this branch and fix it.');
             const evidence = parts.join('\n').slice(0, MAX_EVIDENCE);
-            const r = await wake(active, { roles: new Set(['verify', 'fix']), evidence, reason: 'red-check', eventId: event.event_id });
+            const r = await wake(active, { roles: new Set(['verify', 'fix']), evidence, reason: 'red-check', eventId: event.event_id, eventAt });
             if (r.disabled) return { outcome: 'ignored:follow_disabled', task_ids: active.map((b) => b.task_id), followed_up: [] };
-            if (r.capped) return { outcome: 'ignored:max_fixes', task_ids: active.map((b) => b.task_id), followed_up: [] };
             if (r.terminal) return { outcome: `ended:${r.terminal}`, task_ids: active.map((b) => b.task_id), followed_up: [] };
-            return { outcome: r.started.length ? 'woke' : idle(r), task_ids: active.map((b) => b.task_id), followed_up: r.started };
+            return { outcome: r.started.length ? 'woke' : wakeOutcome(r), task_ids: active.map((b) => b.task_id), followed_up: r.started, retry: r.unknown || r.waiting };
         }
 
         if (event.event_type === 'github.pr.updated') {
@@ -337,11 +506,10 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                     payload.files_url ? `the changed files: ${payload.files_url}` : null,
                     '— fetch the base branch, run `git merge-tree` (or a local merge) to list the conflicted files, resolve them on this branch, and push it again.']
                     .filter(Boolean).join('\n').slice(0, MAX_EVIDENCE);
-                const r = await wake(active, { roles: new Set(['fix']), evidence, reason: 'conflict', eventId: event.event_id });
+                const r = await wake(active, { roles: new Set(['fix']), evidence, reason: 'conflict', eventId: event.event_id, eventAt });
                 if (r.disabled) return { outcome: 'ignored:follow_disabled', task_ids: active.map((b) => b.task_id), followed_up: [] };
-                if (r.capped) return { outcome: 'ignored:max_fixes', task_ids: active.map((b) => b.task_id), followed_up: [] };
                 if (r.terminal) return { outcome: `ended:${r.terminal}`, task_ids: active.map((b) => b.task_id), followed_up: [] };
-                return { outcome: r.started.length ? 'woke' : idle(r), task_ids: active.map((b) => b.task_id), followed_up: r.started };
+                return { outcome: r.started.length ? 'woke' : wakeOutcome(r), task_ids: active.map((b) => b.task_id), followed_up: r.started, retry: r.unknown || r.waiting };
             }
             return { outcome: 'ignored:no_conflict', task_ids: rows.map((b) => b.task_id), followed_up: [] };
         }
@@ -357,8 +525,8 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             // GitHub merged or closed the PR: that is final, whoever comments afterwards.
             if (!stop && !active.length && rows.some((b) => FINAL_REASONS.has(b.ended_reason))) return { outcome: 'ignored:ended', task_ids: ids, followed_up: [] };
             // Only an account GitHub verifies as a writer now steers or stops the worker (author_association is not
-            // trusted). No stable account id: unverified (final for this envelope). Unreadable permission is retried:
-            // throwing rolls the consumer's inbox claim back (503).
+            // trusted). No stable account id: unverified (final for this envelope). Unavailable permission is retried:
+            // the throw makes the consumer answer 503.
             const may = await writer(repo, payload);
             if (may === 'unverified') {
                 log.warn(`[Codes] pr-follow ${repo}#${number}: a comment without the author's GitHub account id steers nothing (${event.event_id})`);
@@ -367,12 +535,14 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             if (may === null) throw new PermissionUnavailable(`write access on ${repo}#${number} cannot be read from GitHub now; retry later`);
             if (may !== true) return { outcome: 'ignored:not_eligible', task_ids: ids, followed_up: [] };
             if (stop) {
-                // Guarded: a merge or close written while the permission was read stays.
-                const stopped = await endAll(active, 'stopped_by_person');
-                return { outcome: stopped.length ? 'stopped' : 'ignored:ended', task_ids: ids, followed_up: [] };
+                // Under the PR's lock: a merge or close written while the permission was read stays, and is reported.
+                const out = await endAll(repo, number, 'stopped_by_person', eventAt);
+                if (!out.changed.length) return { outcome: 'ignored:ended', task_ids: ids, followed_up: [] };
+                return { outcome: out.reason === 'stopped_by_person' ? 'stopped' : `ended:${out.reason}`, task_ids: ids, followed_up: [] };
             }
             // A writer's comment: on a stopped binding it re-opens the ticket and wakes it once, but only when GitHub
-            // confirms the PR is open now; otherwise it is review feedback for the active bindings. Never past the per-PR fix cap.
+            // confirms the PR is open now; otherwise it is review feedback for the active bindings. The automatic cap
+            // does not apply.
             let targets = active;
             let reopened = false;
             let verified = null;
@@ -385,29 +555,43 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                 verified = await prState(repo, number);
                 if (verified === null) throw new PrStateUnavailable(`the state of ${repo}#${number} cannot be read from GitHub now; retry later`);
                 if (verified !== 'open') {
-                    await endPr(repo, number, verified);
-                    return { outcome: `ended:${verified}`, task_ids: ids, followed_up: [] };
+                    const out = await endAll(repo, number, verified, store.now());
+                    return { outcome: `ended:${out.reason}`, task_ids: ids, followed_up: [] };
                 }
-                const back = await db.maybe(`UPDATE pr_bindings SET state = 'active', ended_reason = NULL, updated_at = $2
-                    WHERE id = $1 AND state = 'ended' AND (ended_reason IS NULL OR ended_reason NOT IN ('merged', 'closed')) RETURNING *`, [last.id, store.now()]);
-                if (!back) return { outcome: 'ignored:ended', task_ids: ids, followed_up: [] };
-                targets = [back];
-                reopened = true;
+                const revived = await store.tx(async () => {
+                    const head = await lockPr(repo, number);
+                    if (FINAL_REASONS.has(head.ended_reason)) return { targets: [], reopened: false };
+                    const current = await forPr(repo, number);
+                    const activeNow = current.filter((b) => b.state === 'active');
+                    if (activeNow.length) return { targets: activeNow, reopened: false };
+                    const lastNow = current[current.length - 1];
+                    if (lastNow?.ended_reason !== 'stopped_by_person' || eventAt < Number(lastNow.last_control_at || 0)) return { targets: [], reopened: false };
+                    // A delivery that already owned a reservation cannot undo a later Stop on replay.
+                    if (await db.maybe('SELECT wake_id FROM pr_wake_deliveries WHERE binding_id = $1 AND event_id = $2', [lastNow.id, event.event_id])) {
+                        return { targets: [], reopened: false };
+                    }
+                    if (lastNow.wake_claim) return { targets: [], reopened: false, waiting: true };
+                    const b = await db.one("UPDATE pr_bindings SET state = 'active', ended_reason = NULL, updated_at = $2, last_control_at = $3 WHERE id = $1 RETURNING *", [lastNow.id, store.now(), eventAt]);
+                    return { targets: [b], reopened: true };
+                });
+                ({ targets, reopened } = revived);
+                if (revived.waiting) return { outcome: 'ignored:fix_waiting', task_ids: [], followed_up: [], retry: true };
+                if (!targets.length) return { outcome: 'ignored:ended', task_ids: ids, followed_up: [] };
             }
             const where = payload.path ? ` on ${payload.path}${payload.line ? `:${payload.line}` : ''}` : '';
             const evidence = `${payload.author || 'someone'} commented${where} on the pull request${payload.html_url ? ` (${payload.html_url})` : ''}:\n${body}\n— address it on the branch and push it again.`;
             // A person's comment is manual: it can start a fix past the automatic cap.
-            const r = await wake(targets, { roles: new Set(['review', 'fix']), evidence, reason: 'comment', eventId: event.event_id, automatic: false, verified });
-            if (reopened && !r.started.length) {
-                // The re-open started no worker (the follow-up could not be started): the ticket stays stopped.
-                await db.exec(`UPDATE pr_bindings SET state = 'ended', ended_reason = 'stopped_by_person', updated_at = $2 WHERE id = $1 AND state = 'active'`,
-                    [targets[0].id, store.now()]);
+            const r = await wake(targets, { roles: new Set(['review', 'fix']), evidence, reason: 'comment', eventId: event.event_id, eventAt, automatic: false, verified });
+            if (reopened && !r.started.length && !r.unknown && !r.waiting) {
+                // The re-open started no worker and none is pending: the ticket stays stopped (a merge or close written
+                // meanwhile is kept: the UPDATE only touches a binding still active with no claim).
+                await db.exec(`UPDATE pr_bindings SET state = 'ended', ended_reason = 'stopped_by_person', updated_at = $2
+                    WHERE id = $1 AND state = 'active' AND wake_claim IS NULL`, [targets[0].id, store.now()]);
             }
             if (r.disabled) return { outcome: 'ignored:follow_disabled', task_ids: targets.map((b) => b.task_id), followed_up: [] };
-            if (r.capped) return { outcome: 'ignored:max_fixes', task_ids: targets.map((b) => b.task_id), followed_up: [] };
             if (r.terminal) return { outcome: `ended:${r.terminal}`, task_ids: targets.map((b) => b.task_id), followed_up: [] };
-            if (!r.started.length) return { outcome: idle(r), task_ids: targets.map((b) => b.task_id), followed_up: [] };
-            return { outcome: reopened ? 'reopened' : 'woke', task_ids: targets.map((b) => b.task_id), followed_up: r.started };
+            if (!r.started.length) return { outcome: wakeOutcome(r), task_ids: targets.map((b) => b.task_id), followed_up: [], retry: r.unknown || r.waiting };
+            return { outcome: reopened ? 'reopened' : 'woke', task_ids: targets.map((b) => b.task_id), followed_up: r.started, retry: r.unknown || r.waiting };
         }
 
         return { outcome: 'ignored:type', task_ids: rows.map((b) => b.task_id), followed_up: [] };
@@ -416,7 +600,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     /** This ticket's bindings, newest first (for pages and the portal). */
     const listForTask = (taskId) => db.many('SELECT * FROM pr_bindings WHERE task_id = $1 ORDER BY created_at DESC', [taskId]);
 
-    return { maybeBind, handleGithubEvent, listForTask, startFollowup, forPr, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS };
+    return { maybeBind, handleGithubEvent, recoverRunJob, stopWake, listForTask, forPr, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS };
 }
 
 module.exports = { createPrBindings, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS, STOP_RE, FINAL_REASONS, PermissionUnavailable, PrStateUnavailable };

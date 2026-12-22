@@ -28,14 +28,18 @@ function createRunClient({ config, fetchImpl = globalThis.fetch, now = () => Dat
         ? createServiceTokenClient({ tokenUrl: `${config.networkInternalUrl}/oauth/token`, clientId, clientSecret, audience: 'openvibe.run', scope: SCOPE, fetch: fetchImpl, now })
         : null;
     const base = config.run.url;
-    async function call(method, path, { subject, project, body, key } = {}) {
+    async function call(method, path, { subject, project, body, key, beforeSend } = {}) {
         if (!tokens) throw new RunError(503, 'run.unconfigured', 'Codes has no Network client secret, so it cannot start a job');
         let res;
+        let auth;
+        try { auth = await tokens.authHeaders(); }
+        catch (e) { throw new RunError(503, 'run.unavailable', `OpenVibe.Run did not answer: ${e.message}`); }
+        if (beforeSend && !await beforeSend()) throw new RunError(409, 'run.submit_not_admitted', 'the pull request wake ended before submission');
         try {
             res = await fetchImpl(`${base}${path}`, {
                 method,
                 headers: {
-                    ...(await tokens.authHeaders()), Accept: 'application/json', 'X-OV-Subject': subject, 'X-OV-Project': project,
+                    ...auth, Accept: 'application/json', 'X-OV-Subject': subject, 'X-OV-Project': project,
                     ...(body ? { 'Content-Type': 'application/json' } : {}), ...(key ? { 'Idempotency-Key': key } : {}),
                 },
                 ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(15_000),
@@ -54,7 +58,7 @@ function createRunClient({ config, fetchImpl = globalThis.fetch, now = () => Dat
      * machine is known (`node`, the OpenVibe.Bot device id `dev_…`), the job is pinned to it (contracts 0.250.0): Run
      * runs it nowhere else, and refuses it `409 run.job.node_offline` when the machine is away.
      */
-    async function submit({ subject, project, args, key, limits = null, ttlMs = null, node = null }) {
+    async function submit({ subject, project, args, key, limits = null, ttlMs = null, node = null, beforeSend = null }) {
         const wall = Math.max(1000, Math.min(90 * 60_000, Number(limits && limits.wall_ms) || Number(args && args.limits && args.limits.ms) || 30 * 60_000));
         const body = {
             class: 'code', artifact: { name: 'openvibe-codes', version: JOB_PROTOCOL }, args,
@@ -70,7 +74,7 @@ function createRunClient({ config, fetchImpl = globalThis.fetch, now = () => Dat
             // places the job where it fits, as before.
             ...(node ? { node: String(node).slice(0, 64) } : {}),
         };
-        const out = await call('POST', '/api/v1/jobs', { subject, project, body, key });
+        const out = await call('POST', '/api/v1/jobs', { subject, project, body, key, beforeSend });
         return out.job;
     }
     const read = (jobId, who) => call('GET', `/api/v1/jobs/${encodeURIComponent(jobId)}`, who);
@@ -81,7 +85,7 @@ function createRunClient({ config, fetchImpl = globalThis.fetch, now = () => Dat
         const t = await call('POST', `/api/v1/jobs/${encodeURIComponent(jobId)}/stream/ticket`, who);
         return `${base}/api/v1/jobs/${encodeURIComponent(jobId)}/stream?ticket=${encodeURIComponent(t.ticket)}`;
     }
-    return { submit, read, cancel, stdin, streamUrl, enabled: !!tokens };
+    return { submit, read, cancel, stdin, streamUrl, admitsBeforeSubmit: true, enabled: !!tokens };
 }
 
 module.exports = { createRunClient, RunError, SCOPE };
