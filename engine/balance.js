@@ -12,6 +12,11 @@
  * back. A key that is not there, a call that does not answer, or an answer that says nothing about a balance, is
  * "unknown" (null) — never a number of zero, which would read as "spent".
  *
+ * In a test (NODE_ENV=test) the DEFAULT home is no home: a caller that passes no `home` reads no key file and
+ * makes no call, so a test boot can never send a workstation's real key to DeepSeek (on CI there is no key file,
+ * so the leak was invisible there). A caller that passes `home` and `fetchImpl` explicitly — the testable seam —
+ * is honoured in every environment.
+ *
  *   readBalances({ home, fetchImpl, endpoint }) → { deepseek: { usd, at } } (a harness with no key is absent)
  */
 
@@ -27,11 +32,22 @@ const DEEPSEEK_KEY_FILE = path.join('.config', 'deepseek', 'api_key');
 const ACCOUNTS = { deepseek: { endpoint: DEEPSEEK_ENDPOINT, keyFile: DEEPSEEK_KEY_FILE } };
 
 /**
+ * The home a caller with no `home` reads its key from: the real home outside a test, and no home at all in one —
+ * a test must never read (let alone send) the workstation's real key. An explicit `home` always wins.
+ *
+ * @returns {string|null} the home directory, or null when there is none to read
+ */
+function defaultHome() {
+    return process.env.NODE_ENV === 'test' ? null : os.homedir();
+}
+
+/**
  * The key of an account, read from the file the CLI keeps it in. Nothing else: no key file, no key.
  *
  * @returns {string|null} the trimmed key, or null when there is none
  */
-function keyOf(account, { home = os.homedir() } = {}) {
+function keyOf(account, { home = defaultHome() } = {}) {
+    if (!home) return null;
     try {
         const key = fs.readFileSync(path.join(home, account.keyFile), 'utf8').trim();
         return key || null;
@@ -50,7 +66,7 @@ function keyOf(account, { home = os.homedir() } = {}) {
  * @param {string} [opts.endpoint] the endpoint to call
  * @returns {Promise<{usd: number, at: string}|null>} the balance, or null when it is unknown
  */
-async function readBalance(name, { home = os.homedir(), fetchImpl = globalThis.fetch, endpoint = null } = {}) {
+async function readBalance(name, { home = defaultHome(), fetchImpl = globalThis.fetch, endpoint = null } = {}) {
     const account = ACCOUNTS[name];
     if (!account) return null;
     const key = keyOf(account, { home });
@@ -82,7 +98,7 @@ async function readBalance(name, { home = os.homedir(), fetchImpl = globalThis.f
  * @param {object} opts
  * @returns {Promise<object>} the balances
  */
-async function readBalances({ home = os.homedir(), fetchImpl = globalThis.fetch, endpoint = null, names = Object.keys(ACCOUNTS) } = {}) {
+async function readBalances({ home = defaultHome(), fetchImpl = globalThis.fetch, endpoint = null, names = Object.keys(ACCOUNTS) } = {}) {
     const out = {};
     for (const name of names) {
         const one = await readBalance(name, { home, fetchImpl, endpoint });
