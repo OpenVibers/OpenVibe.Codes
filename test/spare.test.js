@@ -10,11 +10,19 @@ const { check, done } = require('./helpers/boot');
 const { createStore } = require('../server/db');
 const { testDb } = require('./helpers/db');
 const { plan, createSpare, taskFields } = require('../server/domain/spare');
+const { createFleet } = require('../server/domain/fleet');
 
 const SUBJECT = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AB';
 const NOW = Date.parse('2026-11-21T01:00:00Z');
 const inH = (h) => new Date(NOW + h * 3600e3).toISOString();
-const agent = (id, windows, extra = {}) => ({ agent: id, name: id, state: 'ok', signed_in: true, windows, read_at: new Date(NOW - 60e3).toISOString(), ...extra });
+const FRESH = new Date(NOW - 60e3).toISOString();
+const ago = (h) => new Date(NOW - h * 3600e3).toISOString();
+/** A fleet.agents() row: each window read a minute ago unless it says otherwise; the signed-in machines read the same. The
+ *  row-level read_at is the heartbeat's time (what this branch's first try trusted): a reading's age is its windows' own. */
+const agent = (id, windows, extra = {}) => {
+    const read = windows.map((w) => (w && !('read_at' in w) ? { ...w, read_at: FRESH } : w));
+    return { agent: id, name: id, state: 'ok', signed_in: true, windows: read, signed_in_windows: read, read_at: FRESH, ...extra };
+};
 const task = (id, extra = {}) => ({ id, state: 'queued', priority: 3, agent: 'any', created_at: `2026-11-20T00:0${id.slice(-1)}:00Z`, ...extra });
 
 (async () => {
@@ -46,11 +54,19 @@ const task = (id, extra = {}) => ({ id, state: 'queued', priority: 3, agent: 'an
     await check('only a known, fresh reading starts anything: stale, malformed, late resets and unknown times are refused, each said', () => {
         const settings = { enabled: true, reset_within_hours: 12, min_left_pct: 15, keep_pct: 5, max_running: 4 };
         const ok = [{ name: '5h', pct: 20, resets_at: inH(2) }, { name: 'week', pct: 30, resets_at: inH(10) }];
+        const at = (when) => ok.map((w) => ({ ...w, read_at: when }));
         const cases = {
             fresh: [agent('fresh', ok), null],
+            notstarted: [agent('notstarted', [{ name: '5h', pct: 0, resets_at: null }, ok[1]]), null],
             exhausted: [agent('exhausted', [{ name: '5h', pct: 100, resets_at: inH(1) }, ok[1]]), /window of its plan is full/],
-            stale: [agent('stale', ok, { read_at: new Date(NOW - 2 * 3600e3).toISOString() }), /last reading is 2 h old: waiting for a fresh one/],
-            undated: [agent('undated', ok, { read_at: null }), /have not said when they read its plan/],
+            stale: [agent('stale', at(ago(2))), /5h window was read 2 h ago: waiting for a fresh reading/],
+            resent: [agent('resent', [ok[0], { ...ok[1], read_at: ago(3) }], { read_at: FRESH }), /week window was read 3 h ago/],
+            undated: [agent('undated', at(null)), /have not said when they read its 5h window/],
+            malformed: [agent('malformed', at('yesterday')), /have not said when they read its 5h window/],
+            future: [agent('future', at(inH(1))), /5h window has a reading time in the future/],
+            noreset: [agent('noreset', [{ name: '5h', pct: 62 }, ok[1]]), /5h window is 62% used and reports no reset time/],
+            negative: [agent('negative', [{ name: '5h', pct: -5, resets_at: inH(2) }, ok[1]]), /5h window reports no usable number/],
+            nopct: [agent('nopct', [{ name: '5h', pct: null, used: null, limit: 100, resets_at: inH(2) }, ok[1]]), /5h window reports no usable number/],
             nan: [agent('nan', [{ name: '5h', pct: 'abc', resets_at: inH(2) }]), /5h window reports no usable number/],
             empty: [agent('empty', [{ name: '5h', used: null, limit: 100, resets_at: inH(2) }]), /5h window reports no usable number/],
             badtime: [agent('badtime', [{ name: 'week', pct: 10, resets_at: 'soon' }]), /no readable reset time/],
@@ -58,7 +74,7 @@ const task = (id, extra = {}) => ({ id, state: 'queued', priority: 3, agent: 'an
         };
         const tasks = Object.keys(cases).map((k, i) => task(`t${i}`, { agent: k }));
         const out = plan({ settings, tasks, agents: Object.values(cases).map(([a]) => a), now: NOW });
-        assert.deepEqual(out.picks.map((p) => p.agent), ['fresh'], 'one start, for the one eligible agent');
+        assert.deepEqual(out.picks.map((p) => p.agent), ['fresh', 'notstarted'], 'a start only where every window is known and fresh; a window not started yet (a genuine 0, no reset) is known');
         for (const [id, [, why]] of Object.entries(cases)) if (why) assert.match(out.agents.find((a) => a.agent === id).why, why, id);
     });
 
@@ -128,28 +144,72 @@ const task = (id, extra = {}) => ({ id, state: 'queued', priority: 3, agent: 'an
 
     await check('a stale fleet starts nothing and tells nothing; the same list starts once when the reading is fresh', async () => {
         const MEMBER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AD';
-        let readAt = new Date(NOW - 3 * 3600e3).toISOString();
+        let readAt = ago(3);
         const told = [];
-        const s3 = createSpare({ store, fleet: { async agents(subject) { return subject === MEMBER ? [agent('opencode', [{ name: 'week', pct: 10, resets_at: inH(4) }], { read_at: readAt })] : []; } }, tasks: fakeTasks, notify: { async push(n) { told.push(n); return { sent: true }; } }, log: { warn() {}, info() {} }, now: () => NOW });
+        const s3 = createSpare({ store, fleet: { async agents(subject) { return subject === MEMBER ? [agent('opencode', [{ name: 'week', pct: 10, resets_at: inH(4), read_at: readAt }])] : []; } }, tasks: fakeTasks, notify: { async push(n) { told.push(n); return { sent: true }; } }, log: { warn() {}, info() {} }, now: () => NOW });
         await s3.saveSettings(MEMBER, { enabled: true }, { project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2AB' });
         await s3.add(MEMBER, { prompt: 'Tidy the docs', repo: 'OpenVibers/OpenVibe.Codes' });
         const before = started.length;
         await s3.tick();
         assert.equal(started.filter((s) => s.subject === MEMBER).length, 0, 'no start on a 3 h old reading');
         assert.equal(told.filter((n) => n.subject === MEMBER).length, 0, 'no nudge on a 3 h old reading');
-        assert.match((await s3.view(MEMBER)).agents[0].why, /last reading is 3 h old/);
-        readAt = new Date(NOW - 60e3).toISOString();
+        assert.match((await s3.view(MEMBER)).agents[0].why, /week window was read 3 h ago/);
+        readAt = FRESH;
         await s3.tick();
         await s3.tick();
         const mine = started.slice(before).filter((s) => s.subject === MEMBER);
         assert.deepEqual(mine.map((s) => [s.agent, s.via]), [['opencode', 'spare']], 'one attributable start, not repeated by a second wake');
     });
 
+    await check('only a machine that could take the job speaks for the plan: a newer signed-out machine never makes an old reading fresh', async () => {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AE';
+        // The laptop is signed in and last read its plan 3 h ago (its Link keeps sending that reading); the desk, signed
+        // out, read its login file a minute ago. The heartbeat times are both recent.
+        const bot = async () => ({ ok: true, status: 200, json: async () => ({ machines: [
+            { id: 'dev_laptop', node_id: 'lnk_laptop', name: 'laptop', online: true, fleet_at: ago(0.01), fleet: [
+                { agent: 'codex', installed: true, signed_in: true, windows: [{ name: 'week', used: 10, limit: 100, resets_at: inH(4), read_at: ago(3) }] },
+            ] },
+            { id: 'dev_desk', node_id: 'lnk_desk', name: 'desk', online: true, fleet_at: FRESH, fleet: [
+                { agent: 'codex', installed: true, signed_in: false, windows: [{ name: 'week', used: 5, limit: 100, resets_at: inH(4), read_at: FRESH }] },
+            ] },
+        ] }) });
+        const fleet2 = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log: { warn() {} }, now: () => NOW, fetchImpl: bot, balance: async () => ({}) });
+        await fleet2.refresh(PERSON, 'tok');
+        const s4 = createSpare({ store, fleet: fleet2, tasks: fakeTasks, log: { warn() {}, info() {} }, now: () => NOW });
+        await s4.saveSettings(PERSON, { enabled: true }, { project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2AB' });
+        await s4.add(PERSON, { prompt: 'Tidy the docs', repo: 'OpenVibers/OpenVibe.Codes' });
+        await s4.tick();
+        assert.equal(started.filter((s) => s.subject === PERSON).length, 0, 'no start on the laptop\'s 3 h old reading');
+        const why = (await s4.view(PERSON)).agents[0].why;
+        assert.match(why, /week window was read 3 h ago/, 'the signed-out desk\'s fresh reading does not stand in');
+    });
+
+    await check('each start is checked at its own moment: a window that resets while an earlier start is accepted starts nothing', async () => {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AF';
+        let t = NOW;
+        const rows = [
+            agent('claude-code', [{ name: '5h', pct: 10, resets_at: inH(10 / 60) }]),
+            agent('codex', [{ name: '5h', pct: 10, resets_at: inH(15 / 60) }]),
+        ];
+        // Accepting a task takes 20 minutes here: past codex's reset, while its reading is still within its age.
+        const slow = { async start(x) { const r = await fakeTasks.start(x); t += 20 * 60e3; return r; }, async latestProject() { return null; } };
+        const s5 = createSpare({ store, fleet: { async agents(subject) { return subject === PERSON ? rows : []; } }, tasks: slow, log: { warn() {}, info() {} }, now: () => t });
+        await s5.saveSettings(PERSON, { enabled: true, max_running: 2 }, { project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2AB' });
+        await s5.add(PERSON, { prompt: 'First', repo: 'OpenVibers/OpenVibe.Codes', agent: 'claude-code' });
+        await s5.add(PERSON, { prompt: 'Second', repo: 'OpenVibers/OpenVibe.Codes', agent: 'codex' });
+        const before = started.length;
+        await s5.tick();
+        assert.deepEqual(started.slice(before).filter((s) => s.subject === PERSON).map((s) => s.agent), ['claude-code'], 'only the start whose window still held');
+        const second = (await s5.list(PERSON)).find((x) => x.agent === 'codex');
+        assert.equal(second.state, 'queued');
+        assert.match(second.note, /not started: its 5h window was due to reset 5 min ago/);
+    });
+
     await check('the view says per agent what it has left and why it would or would not take a task', async () => {
             const v = await spare.view(SUBJECT);
             assert.equal(v.settings.enabled, true);
             assert.ok(!('project_id' in v.settings), 'the project stays inside');
-            assert.deepEqual(v.agents[0].windows, [{ name: 'week', used_pct: 30, resets_at: inH(5) }]);
+            assert.deepEqual(v.agents[0].windows, [{ name: 'week', used_pct: 30, resets_at: inH(5), read_at: FRESH }]);
             assert.match(v.agents[0].why, /working on something of yours/);
             await assert.rejects(spare.saveSettings(SUBJECT, { reset_within_hours: 'soon' }), /reset_within_hours/);
             const s = await spare.saveSettings(SUBJECT, { min_left_pct: 10, keep_pct: 20 });

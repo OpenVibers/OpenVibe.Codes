@@ -67,7 +67,27 @@ const answer = (doc) => ({ ok: true, status: 200, json: async () => doc });
             assert.equal(by.deepseek.state, 'absent');
             assert.equal(rows[0].agent, 'minimax-code', 'the one with the most room comes first');
             assert.equal(by['minimax-code'].machines[0].machine, 'dev_ada_laptop');
-            assert.equal(by['minimax-code'].read_at, new Date(NOW).toISOString(), 'when its machines last read its plan');
+        });
+
+        await check('each window keeps when it was read; only an online, signed-in machine\'s windows are what the plan has left for a job', async () => {
+            const READ = new Date(NOW - 3 * 3600e3).toISOString();
+            const fleet = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log, now: () => NOW, fetchImpl: async () => machines([
+                { id: 'dev_ada_laptop', node_id: 'lnk_ada', name: 'ada-laptop', online: true, fleet_at: new Date(NOW - 60e3).toISOString(), fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: 'week', used: 10, limit: 100, resets_at: RESET, read_at: READ }, { name: '5h', used: 0, limit: 100, read_at: 'not a time' }] },
+                ] },
+                { id: 'dev_ada_desk', node_id: 'lnk_desk', name: 'ada-desk', online: true, fleet_at: new Date(NOW).toISOString(), fleet: [
+                    { agent: 'codex', installed: true, signed_in: false, windows: [{ name: 'week', used: 20, limit: 100, resets_at: RESET, read_at: new Date(NOW).toISOString() }] },
+                ] },
+                { id: 'dev_ada_old', node_id: 'lnk_old', name: 'ada-old', online: false, fleet_at: new Date(NOW).toISOString(), fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: 'day', used: 50, limit: 100, resets_at: RESET, read_at: new Date(NOW).toISOString() }] },
+                ] },
+            ]) });
+            await fleet.refresh(SUBJECT, 'tok');
+            const codex = (await fleet.agents(SUBJECT, null)).find((r) => r.agent === 'codex');
+            assert.deepEqual(codex.windows.map((w) => [w.name, w.pct]).sort(), [['5h', 0], ['day', 50], ['week', 20]], 'the page still shows the fullest reading of every machine');
+            assert.deepEqual(codex.signed_in_windows.map((w) => [w.name, w.pct, w.read_at]).sort(), [['5h', 0, null], ['week', 10, READ]],
+                'the plan\'s windows: the signed-in, online laptop\'s only, each with its own reading time (a malformed one is none)');
+            assert.ok(!('read_at' in codex), 'no row-wide reading time from the heartbeat');
         });
 
         await check('roadFacts: the fleet as the coding ladder\'s facts; roads picks the agent with room, signed in, online', async () => {

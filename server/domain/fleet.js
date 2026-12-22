@@ -41,7 +41,8 @@ const num = (value) => {
 };
 const str = (value, max) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null);
 
-/** One reported window, with only the four things a person may see (a label, two numbers, a time). */
+/** One reported window, with only what a person may see: a label, two numbers, when it resets and when it was read (the
+ *  provider's answer, engine/usage.js; null when the machine did not say, and then the reading's age is unknown). */
 function windowOf(w) {
     if (!w || typeof w !== 'object' || Array.isArray(w)) return null;
     const used = num(w.used ?? w.used_percent ?? w.percent_used);
@@ -50,7 +51,7 @@ function windowOf(w) {
     if (pct == null && used != null && limit != null && limit > 0) pct = Math.round((used / limit) * 100);
     const name = str(w.name ?? w.label ?? w.id ?? w.window, 40);
     if (name == null && used == null && limit == null && pct == null) return null;
-    return { name: name || 'window', used, limit, pct: pct == null ? null : Math.round(pct), resets_at: iso(w.resets_at ?? w.reset_at ?? w.resets) };
+    return { name: name || 'window', used, limit, pct: pct == null ? null : Math.round(pct), resets_at: iso(w.resets_at ?? w.reset_at ?? w.resets), read_at: iso(w.read_at) };
 }
 
 /** The windows of one agent, merged across machines by name: the fullest reading wins (a stale machine never hides one). */
@@ -224,25 +225,28 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         for (const machine of machines) {
             for (const a of machine.agents) {
                 const cur = out[a.agent] || (out[a.agent] = {
-                    installed: false, signed_in: false, windows: [], machines: [], _lists: [], _room: false, _best: null,
+                    installed: false, signed_in: false, windows: [], machines: [], _lists: [], _ready: [], _room: false, _best: null,
                 });
                 cur.installed = cur.installed || a.installed;
                 cur.signed_in = cur.signed_in || a.signed_in;
                 cur._lists.push(a.windows);
+                // Only a machine that could take a job for it now says what its plan has left for one.
+                if (a.installed && a.signed_in && machine.online) cur._ready.push(a.windows);
                 const room = a.installed && a.signed_in && !a.windows.some((w) => windowFull(w, now()));
                 cur._room = cur._room || room;
-                cur.machines.push({ machine: machine.id, node_id: machine.node_id, name: machine.name, online: machine.online, room, reported_at: machine.reported_at });
+                cur.machines.push({ machine: machine.id, node_id: machine.node_id, name: machine.name, online: machine.online, room });
                 if (room && !cur._best) cur._best = machine.id;
             }
         }
         for (const [agent, row] of Object.entries(out)) {
             row.windows = mergeWindows(row._lists);
+            row.signed_in_windows = mergeWindows(row._ready);
             row.machine = row._best || (row.machines[0] && row.machines[0].machine) || null;
             const account = money[agent];
             row.balance_usd = account ? account.usd : null;
             row.balance_at = account ? account.at : null;
             row.room = row._room || roomFor({ [agent]: row }, agent, now());
-            delete row._lists; delete row._best;
+            delete row._lists; delete row._ready; delete row._best;
         }
         return out;
     }
@@ -270,12 +274,13 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             const offer = harnesses && harnesses.get ? harnesses.get(agent) : null;
             const state = stateOf(row);
             const used = row.windows.reduce((max, w) => Math.max(max, w.pct == null ? 0 : w.pct), 0);
-            // When the newest of its machines last read its plan: the spare planner trusts no older reading.
-            const read_at = row.machines.map((m) => m.reported_at).filter(Boolean).sort().pop() || null;
             return {
                 agent, name: (offer && offer.name) || agent, state, installed: row.installed, signed_in: row.signed_in,
                 windows: row.windows, machines: row.machines, machine: row.machine, used,
-                balance_usd: row.balance_usd ?? null, balance_at: row.balance_at ?? null, read_at,
+                // What the spare planner reads: only the windows of its online machines where it is installed and signed
+                // in, each with when it was read (a signed-out or offline machine's reading never stands in for them).
+                signed_in_windows: row.signed_in_windows,
+                balance_usd: row.balance_usd ?? null, balance_at: row.balance_at ?? null,
             };
         });
         return rows.sort((a, b) => (STATE[a.state] ?? 9) - (STATE[b.state] ?? 9) || a.used - b.used || a.name.localeCompare(b.name));
