@@ -107,6 +107,19 @@ const answer = (doc) => async () => ({ status: 200, ok: true, json: async () => 
             assert.strictEqual(out.line, 'Verified: 1 stand, 1 refuted');
         });
 
+        await check('resolved ledger history is never verified, so a refutal cannot delete it', async () => {
+            const history = { ...ledger('a.js', 'fixed claim', 'high'), state: 'RESOLVED', disposition: { by: 'the author', note: '', at: '2026-12-20T00:00:00.000Z' } };
+            assert.strictEqual(isConfirmed(history), false, 'a RESOLVED record is not a standing claim');
+            let calls = 0;
+            const refuteAll = async () => { calls++; return answer({ stands: false, reason: 'no longer in the diff', counter: 'a.js:1' })(); };
+            const out = await verifyConfirmed({
+                token: 't', models: ['claude-sonnet-4'], reviewerFamily: 'deepseek',
+                findings: [history, ledger('b.js', 'open claim', 'high')], patch: '+x', fetchImpl: refuteAll,
+            });
+            assert.strictEqual(calls, 1, 'only the ACTIVE record is verified');
+            assert.deepStrictEqual(out.findings, [history], 'the resolved record and its acknowledgement stay; the refuted active one goes');
+        });
+
         await check('each record gets its own verifier while the pool lasts', async () => {
             const seen = [];
             const fetchImpl = async (_url, options) => {

@@ -152,6 +152,82 @@ const OK = async () => ({ status: 200, ok: true, json: async () => ({ choices: [
             assert.strictEqual(restored.findings.filter((f) => f.finding_id === base.finding_id).length, 1);
         });
 
+        await check('an explicit non-approval or a partly read change list resolves nothing, hosted and local', async () => {
+            const { record, acknowledge } = require('../engine/findings');
+            const base = record({ file: 'a.js', line: 1, text: 'the cache never expires' });
+            const prior = acknowledge([{ ...base, axis: 'standards', state: 'ACTIVE' }], base.finding_id, { by: 'the author' }, '2026-12-20T00:00:00Z');
+            const replies = {
+                'not approved': { verdict: 'not approved', summary: 'still broken', findings: [] },
+                'disapproved': { verdict: 'disapproved', summary: 'still broken' },
+                'partly malformed': { verdict: 'changes_requested', summary: 'two issues', findings: [{ file: 'b.js', line: 2, text: 'the retry debits twice' }, { file: '', text: 'the cache never expires' }] },
+                'past the cap': { verdict: 'changes_requested', summary: 'four issues', findings: [1, 2, 3, 4].map((n) => ({ file: `f${n}.js`, text: `claim ${n}` })) },
+            };
+            assert.strictEqual(readReview('I would not approve this yet').verdict, 'changes_requested');
+            assert.strictEqual(readReview('{"verdict":"not approved","summary":"x"}').verdict, 'changes_requested');
+            for (const [name, doc] of Object.entries(replies)) {
+                const content = JSON.stringify(doc);
+                const fetchImpl = async () => ({ status: 200, ok: true, json: async () => ({ choices: [{ message: { content } }] }) });
+                const hosted = await reviewTwoAxes({ token: 't', model: 'deepseek-chat', patch: '+x', standards: 'rule', prior, fetchImpl });
+                const local = await reviewTwoAxes({ model: 'deepseek-chat', patch: '+x', standards: 'rule', prior, ask: async () => ({ text: content, model: 'gpt-5' }) });
+                const single = await reviewWithAi({ token: 't', model: 'deepseek-chat', patch: '+x', prior, fetchImpl });
+                for (const [where, out] of [['hosted', hosted], ['local', local], ['single axis', single]]) {
+                    const kept = out.findings.find((f) => f.finding_id === base.finding_id);
+                    assert.strictEqual(out.verdict, 'changes_requested', `${name} (${where}) is no approval`);
+                    assert.ok(kept && kept.state === 'ACTIVE', `${name} (${where}) did not resolve the prior finding`);
+                    assert.deepEqual(kept.disposition, prior[0].disposition, `${name} (${where}) kept the acknowledgement`);
+                    assert.strictEqual(out.lifecycle.addressed, 0, `${name} (${where}) addressed nothing`);
+                }
+            }
+        });
+
+        await check('with Spec skipped, Standards neither inherits a stale acknowledgement nor relabels an active Spec finding', async () => {
+            const { record } = require('../engine/findings');
+            const base = record({ file: 'a.js', line: 1, text: 'the cache never expires' });
+            const ack = { by: 'the author', note: 'old answer', at: '2026-12-20T00:00:00.000Z' };
+            const reply = (doc) => async () => ({ status: 200, ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(doc) } }] }) });
+            const raise = reply({ verdict: 'changes_requested', summary: 'still there', findings: [{ file: 'a.js', line: 1, text: 'the cache never expires' }] });
+            const clean = reply({ verdict: 'approved', summary: 'fine', findings: [] });
+            const opts = { token: 't', model: 'deepseek-chat', patch: '+x', standards: 'rule', summary: '' };
+
+            const reopened = await reviewTwoAxes({ ...opts, fetchImpl: raise, prior: [{ ...base, axis: 'spec', state: 'RESOLVED', disposition: ack }] });
+            assert.deepEqual(reopened.lifecycle, { addressed: 0, reappeared: 1, still_open: 0, new: 0 }, 'a reopened finding is not new');
+            assert.strictEqual(reopened.findings.length, 1);
+            assert.strictEqual(reopened.findings[0].disposition, undefined, 'the stale acknowledgement is not inherited');
+
+            const active = await reviewTwoAxes({ ...opts, fetchImpl: raise, prior: [{ ...base, axis: 'spec', state: 'ACTIVE', disposition: ack }] });
+            assert.deepEqual(active.lifecycle, { addressed: 0, reappeared: 0, still_open: 1, new: 0 });
+            assert.deepEqual([active.findings[0].axis, active.findings[0].disposition], ['spec', ack], 'still a Spec finding, acknowledged');
+            const skippedAgain = await reviewTwoAxes({ ...opts, fetchImpl: clean, prior: active.findings });
+            assert.strictEqual(skippedAgain.findings[0].state, 'ACTIVE', 'a later skip of Spec does not resolve the Spec finding');
+            assert.deepEqual(skippedAgain.findings[0].disposition, ack);
+        });
+
+        await check('a silent reviewer passes on a deduplicated, capped ledger; an incomplete 21-active round keeps the acknowledgement', async () => {
+            const legacy = Array.from({ length: 26 }, (_, i) => ({ finding_id: `r${i % 23}`, file: `f${i}.js`, text: `t${i}`, state: 'RESOLVED' }));
+            const silent = async () => ({ status: 200, ok: true, json: async () => ({ choices: [{ message: { content: '' } }] }) });
+            for (const out of [
+                await reviewTwoAxes({ token: 't', model: 'deepseek-chat', patch: '+x', summary: 'ticket', prior: legacy, fetchImpl: silent }),
+                await reviewWithAi({ token: 't', model: 'deepseek-chat', patch: '+x', prior: legacy, fetchImpl: silent }),
+            ]) {
+                assert.strictEqual(out.findings.length, 20, 'never above the schema limit');
+                assert.strictEqual(new Set(out.findings.map((f) => f.finding_id)).size, 20, 'no duplicate history');
+            }
+
+            const { acknowledge } = require('../engine/findings');
+            const active = Array.from({ length: 20 }, (_, i) => ({ finding_id: `a${i}`, file: `a${i}.js`, text: `t${i}`, state: 'ACTIVE', axis: 'standards' }));
+            const prior = acknowledge(active, 'a19', { by: 'the author' }, '2026-12-20T00:00:00Z');
+            const fetchImpl = async (_url, options) => {
+                const isSpec = JSON.parse(options.body).messages[0].content.includes('Spec axis only');
+                const doc = isSpec ? { verdict: 'changes_requested', summary: 'unsure' } : { verdict: 'changes_requested', summary: 'one more', findings: [{ file: 'n.js', line: 1, text: 'a new issue' }] };
+                return { status: 200, ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(doc) } }] }) };
+            };
+            const out = await reviewTwoAxes({ token: 't', model: 'deepseek-chat', patch: '+x', summary: 'ticket', standards: 'rule', prior, fetchImpl });
+            assert.strictEqual(out.findings.length, 20);
+            const kept = out.findings.find((f) => f.finding_id === 'a19');
+            assert.ok(kept && kept.disposition && kept.disposition.by === 'the author', 'the existing acknowledgement survives the cap');
+            assert.strictEqual(out.lifecycle.addressed, 0);
+        });
+
         await check('the review is one chat completion, with the token, read as a verdict', async () => {
             const calls = [];
             const fetchImpl = async (url, options) => { calls.push({ url, options }); return OK(); };

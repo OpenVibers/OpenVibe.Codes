@@ -24,7 +24,7 @@
  * finding is addressed, reappeared, still open or new rather than lost in a fresh paragraph.
  */
 
-const { MAX_FINDINGS, priorBrief, fromReview, lifecycleLine, parse: parseFindings } = require('./findings');
+const { MAX_FINDINGS, priorBrief, fromReview, lifecycleLine, read: readFindings, normalize } = require('./findings');
 
 /** The families this knows, by the model's own name. */
 const FAMILIES = [
@@ -120,28 +120,40 @@ function reviewPrompt({ patch = '', summary = '', tests = null, prior = [], revi
     ].filter(Boolean).join('\n');
 }
 
-/** The answer as JSON, or as the words in it, with the findings it raised (an empty list on approval). */
+/** An approval the reviewer itself negates ("not approved", "can't approve", "disapproved"): never an approval. */
+const NOT_APPROVED = /\b(?:dis|un)approv|\bno\s+approv|\b(?:not|never|cannot|can't|can not|won't|wouldn't|don't|doesn't|do not|does not|isn't|is not|unable to)\s+(?:(?:yet|be|been|i|we|really|fully|quite|ready to|able to)\s+){0,2}(?:approv|lgtm|looks? (?:good|fine))/i;
+const APPROVED_WORDS = /\bapprov|looks good|looks fine|lgtm|no changes\b/i;
+
+/**
+ * The answer as JSON, or as the words in it, with the findings it raised (an empty list on approval).
+ *
+ * `complete` says whether this reply may resolve prior findings: an approval, or a change request whose findings
+ * list was read whole (engine/findings.js read: every entry a finding, none past the cap). The findings are the
+ * same records the ledger is built from, so what counts as read here is what the merge sees.
+ */
 function readReview(text) {
     const raw = String(text || '').trim();
-    if (!raw) return { verdict: 'changes_requested', summary: 'the reviewer said nothing', findings: [] };
+    if (!raw) return { verdict: 'changes_requested', summary: 'the reviewer said nothing', findings: [], complete: false };
+    const { records, intact } = readFindings(raw);
+    const findings = records.map((r) => ({ file: r.file, line: r.line, text: r.text, severity: r.severity }));
+    const out = (verdict, summary) => ({
+        verdict, summary: String(summary).slice(0, 4000), findings,
+        complete: intact && (verdict === 'approved' || findings.length > 0),
+    });
     const start = raw.indexOf('{');
     const end = raw.lastIndexOf('}');
     if (start >= 0 && end > start) {
-        try {
-            const doc = JSON.parse(raw.slice(start, end + 1));
-            const findings = Array.isArray(doc.findings) ? doc.findings.map((f) => ({
-                file: String(f.file || '').trim(), line: Number.isInteger(f.line) ? f.line : null,
-                text: String(f.text || f.description || '').trim(), severity: f.severity || null,
-            })).filter((f) => f.file && f.text).slice(0, MAX_FINDINGS) : [];
-            const verdict = String(doc.verdict || '').toLowerCase();
-            if (/approv|looks good|lgtm/.test(verdict)) return { verdict: 'approved', summary: String(doc.summary || raw).slice(0, 4000), findings };
-            if (/change|reject|not good/.test(verdict)) return { verdict: 'changes_requested', summary: String(doc.summary || raw).slice(0, 4000), findings };
-            if (doc.summary) return { verdict: 'changes_requested', summary: String(doc.summary).slice(0, 4000), findings };
-        } catch { /* not JSON: read the words */ }
+        let doc = null;
+        try { doc = JSON.parse(raw.slice(start, end + 1)); } catch { /* not JSON: read the words */ }
+        if (doc && typeof doc === 'object') {
+            const verdict = String(doc.verdict || '').toLowerCase().trim();
+            // A verdict the reviewer wrote is read as written: only an un-negated approval approves; any other
+            // verdict ("not approved", "needs work", "rejected") is a change request.
+            if (verdict) return out(!NOT_APPROVED.test(verdict) && /approv|looks good|lgtm|^ship$/.test(verdict) ? 'approved' : 'changes_requested', doc.summary || raw);
+            if (doc.summary) return out('changes_requested', doc.summary);
+        }
     }
-    const findings = parseFindings(raw);
-    if (/\bapprov|looks good|looks fine|lgtm|no changes\b/i.test(raw)) return { verdict: 'approved', summary: raw.slice(0, 4000), findings };
-    return { verdict: 'changes_requested', summary: raw.slice(0, 4000), findings };
+    return out(!NOT_APPROVED.test(raw) && APPROVED_WORDS.test(raw) ? 'approved' : 'changes_requested', raw);
 }
 
 /** The verdict alone (the older callers). */
@@ -216,10 +228,9 @@ async function reviewWithAi({
         : (body && body.content && Array.isArray(body.content) ? body.content.map((c) => c && c.text).filter(Boolean).join(' ') : '');
     const read = readReview(text);
     // A reviewer that said nothing reviewed nothing: its prior findings are kept, never silently marked addressed.
-    // The same holds for an inconclusive reply (changes requested but no findings could be read): only an
-    // approval, or a reply whose findings were read, may resolve missing priors.
-    const complete = read.verdict === 'approved' || read.findings.length > 0;
-    const ledger = String(text || '').trim() ? fromReview(text, prior, { complete }) : { findings: Array.isArray(prior) ? prior : [], lifecycle: null, line: null };
+    // The same holds for an inconclusive reply (a change request whose findings could not all be read): only an
+    // approval, or a reply whose findings were read whole, may resolve missing priors (readReview's complete).
+    const ledger = String(text || '').trim() ? fromReview(text, prior, { complete: read.complete }) : { findings: normalize(prior), lifecycle: null, line: null };
     // The route disclosure (D3'): the model that actually ran, the deployment and the cost, inside x_openvibe.
     const x = body && body.x_openvibe && typeof body.x_openvibe === 'object' ? body.x_openvibe : null;
     const resolved = x && x.resolved_model ? String(x.resolved_model) : (body && body.model ? String(body.model) : model);
@@ -234,6 +245,7 @@ async function reviewWithAi({
         verdict: read.verdict,
         summary: read.summary.trim().split(/\s+/).slice(0, 400).join(' '),
         raw_findings: read.findings,
+        complete: read.complete,
         reviewed: !!String(text || '').trim(),
         // The persisted lifecycle: ACTIVE/RESOLVED records and the addressed/reappeared/still open/new line.
         findings: ledger.findings,
@@ -247,8 +259,7 @@ async function reviewLocally({ ask, prompt, model, family, prior = [], reviewedH
     const answer = await ask(prompt);
     const text = String((answer && answer.text) || '');
     const read = readReview(text);
-    const complete = read.verdict === 'approved' || read.findings.length > 0;
-    const ledger = text.trim() ? fromReview(text, prior, { complete }) : { findings: Array.isArray(prior) ? prior : [], lifecycle: null, line: null };
+    const ledger = text.trim() ? fromReview(text, prior, { complete: read.complete }) : { findings: normalize(prior), lifecycle: null, line: null };
     const ran = (answer && answer.model) || model || null;
     return {
         family: (answer && answer.family) || familyOf(ran) || family || null,
@@ -261,6 +272,7 @@ async function reviewLocally({ ask, prompt, model, family, prior = [], reviewedH
         verdict: read.verdict,
         summary: read.summary.trim().split(/\s+/).slice(0, 400).join(' '),
         raw_findings: read.findings,
+        complete: read.complete,
         reviewed: !!text.trim(),
         findings: ledger.findings,
         lifecycle: ledger.lifecycle,
@@ -274,11 +286,11 @@ async function reviewTwoAxes(options = {}) {
     const prior = Array.isArray(options.prior) ? options.prior : [];
     const standards = await reviewWithAi({ ...options, axis: 'standards', summary: '', prior: prior.filter((f) => !f.axis || f.axis === 'standards') });
     const specification = spec ? await reviewWithAi({ ...options, axis: 'spec', prior: prior.filter((f) => !f.axis || f.axis === 'spec') }) : null;
-    const { merge, lifecycleLine, parse, capFindings } = require('./findings');
+    const { merge, lifecycleLine, parse } = require('./findings');
     if (!standards.reviewed || (specification && !specification.reviewed)) return {
         ...standards, verdict: 'changes_requested', summary: 'a reviewer said nothing',
         axes: { standards: { verdict: standards.reviewed ? standards.verdict : 'not_run' }, spec: { verdict: specification ? (specification.reviewed ? specification.verdict : 'not_run') : 'not_run' } },
-        findings: prior, lifecycle: null, lifecycle_line: null,
+        complete: false, findings: normalize(prior), lifecycle: null, lifecycle_line: null,
     };
     const standardFindings = parse(JSON.stringify({ findings: standards.raw_findings.map((f) => ({ ...f, axis: 'standards' })) }));
     const specFindings = specification ? parse(JSON.stringify({ findings: specification.raw_findings.map((f) => ({ ...f, axis: 'spec' })) })) : [];
@@ -287,26 +299,18 @@ async function reviewTwoAxes(options = {}) {
         if (standardFindings[i]) current.push(standardFindings[i]);
         if (specFindings[i]) current.push(specFindings[i]);
     }
-    // Either axis inconclusive (changes requested, nothing read) resolves nothing this round.
-    const axisComplete = (r) => r.verdict === 'approved' || (Array.isArray(r.raw_findings) && r.raw_findings.length > 0);
-    const complete = axisComplete(standards) && (!specification || axisComplete(specification));
-    const merged = merge(spec ? prior : prior.filter((f) => f.axis !== 'spec'), current, { complete });
-    if (!spec) {
-        // The spec axis did not run: its priors ride along untouched — but an id the standards axis just
-        // raised (the id ignores axis) must not duplicate, and its author's acknowledgement carries over.
-        const byId = new Map(merged.findings.map((f) => [f.finding_id, f]));
-        for (const f of prior.filter((x) => x.axis === 'spec')) {
-            const existing = byId.get(f.finding_id);
-            if (!existing) { merged.findings.push({ ...f }); byId.set(f.finding_id, merged.findings[merged.findings.length - 1]); }
-            else if (existing.state === 'ACTIVE' && !existing.disposition && f.disposition) existing.disposition = f.disposition;
-        }
-        merged.findings = capFindings(merged.findings);
-    }
+    // Either axis inconclusive (a change request whose findings were not all read) resolves nothing this round.
+    const complete = standards.complete === true && (!specification || specification.complete === true);
+    // Without a ticket spec the spec axis did not run: its priors are out of scope — never resolved by their
+    // absence, and one Standards raises again is matched against them (still open or reappeared, never new)
+    // while an ACTIVE one keeps its spec axis and acknowledgement.
+    const merged = merge(prior, current, { complete, inScope: spec ? null : (f) => f.axis !== 'spec' });
     const failed = standards.verdict !== 'approved' || (specification && specification.verdict !== 'approved');
     return {
         ...standards,
         ...(specification ? { cost_usd: (standards.cost_usd || 0) + (specification.cost_usd || 0) } : {}),
         verdict: failed ? 'changes_requested' : 'approved',
+        complete,
         summary: `Standards: ${standards.summary}; Spec: ${specification ? specification.summary : 'not run (no ticket spec)'}`.slice(0, 4000),
         axes: {
             standards: { verdict: standards.verdict, summary: standards.summary },

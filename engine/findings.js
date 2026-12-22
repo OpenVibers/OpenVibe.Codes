@@ -63,32 +63,49 @@ const BULLET_FILE = /^([\w./-]+\.[A-Za-z0-9]+):(\d+)\s*(.*)$/;
 const BULLET_FILE_NO_LINE = /^([\w./-]+\.[A-Za-z0-9]+)\s*(?:[—:-]\s*)?(.*)$/;
 
 /**
- * The findings in a review answer: the JSON `findings` array when the reviewer wrote one, else the numbered bullets
- * of the older `VERDICT: FIX` protocol ("1. server/x.js:31 the cache never expires").
+ * The findings in a review answer and whether the list was read whole: the JSON `findings` array when the reviewer
+ * wrote one, else the numbered bullets of the older `VERDICT: FIX` protocol ("1. server/x.js:31 the cache never
+ * expires"). `intact` is false when any entry could not be read as a finding (no file or no words, a bullet without
+ * a file) or the list ran past MAX_FINDINGS: an entry that was dropped may be a prior finding raised again, so such
+ * a round must not resolve anything.
  *
  * @param {string} text the review
- * @returns {object[]} the records, capped at MAX_FINDINGS
+ * @returns {{ records: object[], intact: boolean }} the records (capped at MAX_FINDINGS) and whether none was lost
  */
-function parse(text) {
+function read(text) {
     const doc = jsonOf(text);
-    if (doc && Array.isArray(doc.findings)) {
-        return doc.findings.map(record).filter(Boolean).slice(0, MAX_FINDINGS);
+    if (doc && typeof doc === 'object' && Object.prototype.hasOwnProperty.call(doc, 'findings')) {
+        if (!Array.isArray(doc.findings)) return { records: [], intact: false };
+        const all = doc.findings.map(record);
+        const records = all.filter(Boolean);
+        return { records: records.slice(0, MAX_FINDINGS), intact: records.length === all.length && all.length <= MAX_FINDINGS };
     }
     const out = [];
+    let bullets = 0;
     const lines = String(text || '').split('\n');
     const start = lines.findIndex((l) => /^\W*VERDICT:\s*(SHIP|FIX)/i.test(l));
     for (const line of lines.slice(start < 0 ? 0 : start + 1)) {
         const m = /^\s*\d+[.)]\s+(.*)$/.exec(line);
         if (!m) continue;
+        bullets++;
         const body = m[1].trim();
         const withLine = BULLET_FILE.exec(body), withoutLine = BULLET_FILE_NO_LINE.exec(body);
         const hit = withLine || withoutLine;
         if (!hit) continue;
         const rec = record({ file: hit[1], line: withLine ? +hit[2] : null, text: withLine ? hit[3] : hit[2] });
         if (rec) out.push(rec);
-        if (out.length >= MAX_FINDINGS) break;
     }
-    return out;
+    return { records: out.slice(0, MAX_FINDINGS), intact: out.length === bullets && bullets <= MAX_FINDINGS };
+}
+
+/**
+ * The findings in a review answer (see read): the records alone, capped at MAX_FINDINGS.
+ *
+ * @param {string} text the review
+ * @returns {object[]} the records
+ */
+function parse(text) {
+    return read(text).records;
 }
 
 /** The line a person reads at the top of a re-review, or null when there is nothing to say. */
@@ -99,23 +116,41 @@ function lifecycleLine(lifecycle) {
     return `Findings: ${addressed} addressed, ${reappeared} reappeared, ${still_open} still open, ${fresh} new`;
 }
 
+/** The ledger with a legacy duplicate id collapsed: the first record stands, later copies are dropped. */
+function dedupe(records) {
+    const out = [];
+    const seen = new Set();
+    for (const r of Array.isArray(records) ? records : []) {
+        if (!r || !r.finding_id || seen.has(r.finding_id)) continue;
+        seen.add(r.finding_id);
+        out.push(r);
+    }
+    return out;
+}
+
+/**
+ * A ledger passed on without a review (a reviewer said nothing): the same records, duplicates collapsed and capped
+ * like every merged ledger, so a legacy history never persists above the schema limit.
+ */
+function normalize(records) {
+    return capFindings(dedupe(records).map((r) => ({ ...r })));
+}
+
 /**
  * Reconcile this review's findings with the prior ledger.
  *
  * @param {object[]} prior the earlier records (ACTIVE and RESOLVED)
  * @param {object[]} current this review's records
+ * @param {object} [options]
+ * @param {boolean} [options.complete] false = the reply was inconclusive: nothing is resolved
+ * @param {function} [options.inScope] which priors this round reviewed (default all). A prior out of scope (its
+ *   axis did not run) is never resolved by its absence; raised again while ACTIVE it keeps its own axis, so a later
+ *   round that again skips that axis still leaves it standing.
  * @returns {{ findings: object[], lifecycle: object, line: string|null }} the merged ledger and its line
  */
-function merge(prior = [], current = [], { complete = true } = {}) {
-    // A legacy ledger may hold an id twice; the first record stands, later copies never reach the output.
-    const prevAll = Array.isArray(prior) ? prior.filter((p) => p && p.finding_id) : [];
-    const prev = [];
-    const prevSeen = new Set();
-    for (const p of prevAll) {
-        if (prevSeen.has(p.finding_id)) continue;
-        prevSeen.add(p.finding_id);
-        prev.push(p);
-    }
+function merge(prior = [], current = [], { complete = true, inScope = null } = {}) {
+    const prev = dedupe(prior);
+    const reviewed = (p) => typeof inScope !== 'function' || inScope(p);
     const cur = Array.isArray(current) ? current.filter((c) => c && c.finding_id) : [];
     const byId = new Map(prev.map((p) => [p.finding_id, p]));
     const seen = new Set();
@@ -130,8 +165,10 @@ function merge(prior = [], current = [], { complete = true } = {}) {
         else lifecycle.still_open++;
         // The author's acknowledgement (see acknowledge) rides with a finding that still stands; a finding
         // that reappears reopens unacknowledged — its old disposition answered the old raising, not this one.
-        const carried = p && p.state !== STATE.RESOLVED && p.disposition ? { disposition: p.disposition } : {};
-        findings.push({ ...c, state: STATE.ACTIVE, ...carried });
+        const active = p && p.state !== STATE.RESOLVED;
+        const carried = active && p.disposition ? { disposition: p.disposition } : {};
+        const owner = active && !reviewed(p) && p.axis ? { axis: p.axis } : {};
+        findings.push({ ...c, state: STATE.ACTIVE, ...owner, ...carried });
     }
     // Already-resolved priors first, then this round's outcomes, both in prior order: the ledger's RESOLVED
     // subsequence is oldest-resolved first, which is the order capFindings evicts in.
@@ -141,7 +178,10 @@ function merge(prior = [], current = [], { complete = true } = {}) {
     }
     for (const p of prev) {
         if (p.state === STATE.RESOLVED || seen.has(p.finding_id)) continue;
-        if (!complete) {
+        if (!reviewed(p)) {
+            // Its axis did not run this round: it rides along untouched and uncounted.
+            findings.push({ ...p });
+        } else if (!complete) {
             // An inconclusive reply (no verdict to approve, no findings read) resolves nothing: the prior
             // finding stays ACTIVE with its acknowledgement, counted still open, never addressed.
             lifecycle.still_open++;
@@ -159,7 +199,8 @@ function merge(prior = [], current = [], { complete = true } = {}) {
 /**
  * Cap the ledger at LEDGER_CAP records total (the schema's findings limit), evicting the oldest RESOLVED
  * records first (ledger order: just-addressed findings are last, never the pick). Only when no RESOLVED
- * record remains to evict are ACTIVE records themselves trimmed, from the end.
+ * record remains to evict are ACTIVE records themselves trimmed, from the end — unacknowledged ones first,
+ * so the author's say-so on a standing finding is the last thing the cap drops.
  */
 function capFindings(findings) {
     const list = Array.isArray(findings) ? findings : [];
@@ -169,9 +210,13 @@ function capFindings(findings) {
     for (let i = 0; i < list.length && excess > 0; i++) {
         if (list[i].state === STATE.RESOLVED) { drop.add(i); excess--; }
     }
-    let out = list.filter((_, i) => !drop.has(i));
-    if (out.length > LEDGER_CAP) out = out.slice(0, LEDGER_CAP);
-    return out;
+    for (let i = list.length - 1; i >= 0 && excess > 0; i--) {
+        if (!drop.has(i) && !list[i].disposition) { drop.add(i); excess--; }
+    }
+    for (let i = list.length - 1; i >= 0 && excess > 0; i--) {
+        if (!drop.has(i)) { drop.add(i); excess--; }
+    }
+    return list.filter((_, i) => !drop.has(i));
 }
 
 /** Parse this review and reconcile it with the prior ledger. `complete` false = the reply was inconclusive. */
@@ -179,24 +224,38 @@ function fromReview(text, prior = [], { complete = true } = {}) {
     return merge(prior, parse(text), { complete });
 }
 
+/** At most `max` characters, counted in code points so a cut never leaves half a surrogate pair. */
+const clip = (value, max) => Array.from(String(value || '').trim()).slice(0, max).join('').trim();
+
+/** An RFC 3339 date-time (the schema's `format: date-time`): a full date, a time and a zone. */
+const DATE_TIME = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
+
+/** When the acknowledgement happened, as an ISO date-time; null when `at` was given and is not a moment. */
+function momentOf(at) {
+    if (at === null || at === undefined) return new Date().toISOString();
+    let when = null;
+    if (at instanceof Date) when = at;
+    else if (typeof at === 'number' && Number.isFinite(at)) when = new Date(at);
+    else if (typeof at === 'string' && DATE_TIME.test(at.trim())) when = new Date(at.trim());
+    return when && Number.isFinite(when.getTime()) ? when.toISOString() : null;
+}
+
 /**
  * The author acknowledges a finding directly (item 103): their disposition — who, an optional note, when —
  * is recorded on the ACTIVE record and carried by merge() while the finding stands. It is the one path that
  * sets a disposition: record() ignores any the model writes into its answer. Returns a new ledger, or null
- * when there is nothing to acknowledge (unknown id, already resolved, or no usable `by`). The prior ledger
- * is never mutated.
+ * when there is nothing to acknowledge (unknown id, already resolved, no usable `by`, or an `at` that is not
+ * a date-time — the schema's `at` is always an ISO date-time). The prior ledger is never mutated.
  */
 function acknowledge(records, findingId, { by = '', note = '' } = {}, at = null) {
-    const who = String(by || '').trim().slice(0, 80);
+    const who = clip(by, 80);
     if (!who) return null;
+    const when = momentOf(at);
+    if (!when) return null;
     const list = Array.isArray(records) ? records : [];
     const i = list.findIndex((r) => r && r.finding_id === findingId);
     if (i < 0 || list[i].state !== STATE.ACTIVE) return null;
-    const disposition = {
-        by: who,
-        note: String(note || '').trim().slice(0, 500),
-        at: typeof at === 'string' && at ? at : new Date().toISOString(),
-    };
+    const disposition = { by: who, note: clip(note, 500), at: when };
     return list.map((r, j) => (j === i ? { ...r, disposition } : r));
 }
 
@@ -210,5 +269,5 @@ function priorBrief(records, limit = 8000) {
 
 module.exports = {
     STATE, MAX_FINDINGS, RESOLVED_CAP, LEDGER_CAP,
-    record, parse, merge, fromReview, capFindings, acknowledge, priorBrief, lifecycleLine,
+    record, read, parse, merge, fromReview, capFindings, normalize, acknowledge, priorBrief, lifecycleLine,
 };
