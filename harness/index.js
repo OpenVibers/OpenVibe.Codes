@@ -26,6 +26,7 @@ const { apiAgent } = require('./adapters/api');
 const acp = require('./adapters/acp');
 const ev = require('./events');
 const { createStore } = require('./sessions');
+const { onIteratorClose, within, cleanupError, CLEANUP_TIMEOUT_MS } = require('./process');
 
 /**
  * OpenVibe.AI's token: a five-minute Network token for your app (client credentials, audience openvibe.ai), fetched when
@@ -33,12 +34,12 @@ const { createStore } = require('./sessions');
  */
 function networkToken() {
     let cached = null;
-    return async (env, doFetch) => {
+    return async (env, doFetch, signal) => {
         if (env.OPENVIBE_AI_TOKEN) return env.OPENVIBE_AI_TOKEN;
         if (cached && cached.until > Date.now()) return cached.token;
         const network = String(env.OPENVIBE_NETWORK_URL || 'https://openvibe.network').replace(/\/+$/, '');
         const res = await doFetch(`${network}/oauth/token`, {
-            method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            method: 'POST', signal, headers: { 'content-type': 'application/x-www-form-urlencoded' },
             body: new URLSearchParams({ grant_type: 'client_credentials', client_id: env.OPENVIBE_APP_ID || '', client_secret: env.OPENVIBE_APP_SECRET || '', audience: 'openvibe.ai' }).toString(),
         });
         const body = await res.json().catch(() => null);
@@ -296,98 +297,142 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
         if (!['read', 'edit', 'full'].includes(permission)) throw new Error('permission is read, edit or full');
         const runId = store.newRunId();
         const attempts = [];
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        if (signal?.aborted) cancel();
+        else signal?.addEventListener('abort', cancel, { once: true });
+        const stopResult = () => ev.result({ ok: false, text: 'The run was stopped' });
+        const failedCleanup = () => ev.result({ ok: false, text: cleanupError().message, tree_stopped: false });
         let final = null;
-        let current = null;
-
         const summary = () => ({ run_id: runId, prompt: ev.clip(prompt, 500), cwd, task, permission, attempts, result: final, started_at: attempts[0] ? attempts[0].started_at : null });
 
         const iterator = (async function* events() {
-            const tried = [];
-            let nextPrompt = String(prompt);
-            for (let attempt = 1; attempt <= Math.max(1, maxAttempts); attempt++) {
-                let harnessId;
-                let modelFor = model;
-                if (attempt === 1 && agent) {
-                    harnessId = agent;
-                    const a = availability(adapters[agent], env);
-                    if (!adapters[agent] || !a.available) {
-                        final = ev.result({ ok: false, text: `${agent} is not available here: ${a.reason || 'unknown agent'}` });
-                        yield final; break;
+            try {
+                const tried = [];
+                let nextPrompt = String(prompt);
+                for (let attempt = 1; attempt <= Math.max(1, maxAttempts); attempt++) {
+                    if (controller.signal.aborted) { final = stopResult(); yield final; break; }
+                    let harnessId;
+                    let modelFor = model;
+                    if (attempt === 1 && agent) {
+                        harnessId = agent;
+                        const a = availability(adapters[agent], env);
+                        if (!adapters[agent] || !a.available) {
+                            final = ev.result({ ok: false, text: `${agent} is not available here: ${a.reason || 'unknown agent'}` });
+                            yield final; break;
+                        }
+                        const unfit = unfitFor(adapters[agent], { permission, sandboxed });
+                        if (unfit) { final = ev.result({ ok: false, text: unfit }); yield final; break; }
+                    } else {
+                        const decision = route({ task, requirements, exclude: tried, permission, sandboxed });
+                        if (!decision.selected) {
+                            const reason = attempt === 1 ? 'no available agent can take this task' : 'no other agent is available to take over';
+                            const text = `${reason}: ${(decision.candidates || []).map((c) => `${c.id} (${c.reason || 'excluded'})`).join('; ')}`;
+                            yield ev.error(text);
+                            if (attempt === 1) final = ev.result({ ok: false, text });
+                            yield final;
+                            break;
+                        }
+                        harnessId = decision.selected.split(':')[0];
+                        if (attempt > 1) modelFor = null;
                     }
-                    const unfit = unfitFor(adapters[agent], { permission, sandboxed });
-                    if (unfit) { final = ev.result({ ok: false, text: unfit }); yield final; break; }
-                } else {
-                    const decision = route({ task, requirements, exclude: tried, permission, sandboxed });
-                    if (!decision.selected) {
-                        const reason = attempt === 1 ? 'no available agent can take this task' : 'no other agent is available to take over';
-                        const text = `${reason}: ${(decision.candidates || []).map((c) => `${c.id} (${c.reason || 'excluded'})`).join('; ')}`;
-                        yield ev.error(text);
-                        // The run ends with the last attempt's own result (or this refusal when nothing ran).
-                        if (attempt === 1) final = ev.result({ ok: false, text });
-                        yield final;
-                        break;
+                    if (controller.signal.aborted) { final = stopResult(); yield final; break; }
+                    tried.push(harnessId);
+                    const adapter = adapters[harnessId];
+                    const started = Date.now();
+                    const rec = { attempt, agent: harnessId, started_at: new Date(started).toISOString(), ok: false, session_id: null };
+                    attempts.push(rec);
+                    const tally = ev.createTally();
+                    const attemptController = new AbortController();
+                    let current, settled = false, stopAt, stalled = false, res = null;
+                    let wakeStop;
+                    const stopped = new Promise((resolve) => { wakeStop = resolve; });
+                    const stop = () => {
+                        if (stopAt != null) return;
+                        stopAt = performance.now() + CLEANUP_TIMEOUT_MS;
+                        attemptController.abort();
+                        current?.cancel?.();
+                        wakeStop(null);
+                    };
+                    controller.signal.addEventListener('abort', stop, { once: true });
+                    try {
+                        if (controller.signal.aborted) { final = stopResult(); yield final; break; }
+                        current = adapter.start({
+                            prompt: nextPrompt, cwd, model: modelFor, effort, advisor, resume: attempt === 1 ? resume : null, permission,
+                            sandboxed: sandboxed === true, maxTurns, timeoutMs, signal: attemptController.signal,
+                            ...(adapterOptions && typeof adapterOptions === 'object' ? { options: adapterOptions } : {}),
+                        }, { env, fetch: fetchImpl, sessions: store });
+                        while (true) {
+                            const pending = current.next();
+                            let next;
+                            if (stopAt == null) {
+                                let timer;
+                                try {
+                                    const quiet = new Promise((resolve) => { timer = setTimeout(() => resolve(null), stallMs); });
+                                    next = await Promise.race([pending, quiet, stopped]);
+                                } finally { clearTimeout(timer); }
+                                if (next == null) { stalled = !controller.signal.aborted; stop(); }
+                            }
+                            if (next == null) next = await within(pending, Math.max(1, stopAt - performance.now()));
+                            if (next.done) { settled = true; break; }
+                            const e = { ...next.value, _attempt: attempt, _agent: harnessId };
+                            tally.add(next.value);
+                            if (next.value.type === 'result') { res = next.value; continue; }
+                            store.appendEvent(runId, e);
+                            yield e;
+                        }
+                    } catch (err) {
+                        if (err.code !== 'harness.cleanup_unconfirmed') throw err;
+                        res = failedCleanup();
+                    } finally {
+                        controller.signal.removeEventListener('abort', stop);
+                        if (current && !settled) {
+                            stop();
+                            try {
+                                await within(current.return?.(), Math.max(1, stopAt - performance.now()));
+                            } catch (err) {
+                                // Preserve an explicit indeterminate state even when a disconnected reader cannot
+                                // receive another event. A hand-off must not start beside this attempt.
+                                rec.error = cleanupError().message;
+                                final = failedCleanup();
+                                if (!res) throw err;
+                            }
+                            if (!res && final?.tree_stopped !== false) final = stopResult();
+                        }
                     }
-                    harnessId = decision.selected.split(':')[0];
-                    if (attempt > 1) modelFor = null;      // the model named for the first agent is that agent's
+                    const t = tally.get();
+                    rec.session_id = t.sessionId;
+                    rec.duration_ms = Date.now() - started;
+                    rec.cost_usd = res ? res.total_cost_usd : 0;
+                    if (res?.tree_stopped !== false && controller.signal.aborted && (!res || !res.is_error)) {
+                        res = { ...res, ...stopResult(), session_id: res?.session_id ?? t.sessionId, total_cost_usd: rec.cost_usd };
+                    } else if (res?.tree_stopped !== false && stalled) {
+                        const quietFor = stallMs >= 60_000 ? `${Math.round(stallMs / 60_000)} min` : `${Math.round(stallMs / 1000)} s`;
+                        res = { ...(res || ev.result({ ok: false })), subtype: 'error', is_error: true, result: `went quiet for ${quietFor} and was stopped` };
+                    }
+                    rec.ok = !!(res && !res.is_error);
+                    rec.error = rec.ok ? null : (res ? ev.clip(res.result, 300) : 'no result');
+                    final = { ...(res || ev.result({ ok: false, text: 'the agent ended without a result' })), _attempt: attempt, _agent: harnessId };
+                    store.appendEvent(runId, final);
+                    if (rec.ok || !handoff || controller.signal.aborted || final.tree_stopped === false || attempt >= maxAttempts) { yield final; break; }
+                    const why = rec.error || 'it failed';
+                    nextPrompt = handoffNote({ prompt, from: adapter.name, why, tally: t, cwd });
+                    const note = { type: 'system', subtype: 'handoff', from: harnessId, reason: why, attempt: attempt + 1 };
+                    store.appendEvent(runId, note);
+                    yield note;
                 }
-                tried.push(harnessId);
-                const adapter = adapters[harnessId];
-                const started = Date.now();
-                const rec = { attempt, agent: harnessId, started_at: new Date(started).toISOString(), ok: false, session_id: null };
-                attempts.push(rec);
-                const tally = ev.createTally();
-                const controller = new AbortController();
-                if (signal) signal.addEventListener('abort', () => controller.abort(), { once: true });
-                current = adapter.start({
-                    prompt: nextPrompt, cwd, model: modelFor, effort, advisor, resume: attempt === 1 ? resume : null, permission, sandboxed: sandboxed === true, maxTurns, timeoutMs, signal: controller.signal,
-                    // Extra flags a caller needs (the conductor's MCP config and permission rules); the adapter decides
-                    // which of them its CLI understands. Nothing here can replace the fields above.
-                    ...(adapterOptions && typeof adapterOptions === 'object' ? { options: adapterOptions } : {}),
-                }, { env, fetch: fetchImpl, sessions: store });
-                let stalled = false;
-                let res = null;
-                let pending = null;           // the next() still in flight when the stall timer won the race
-                while (true) {
-                    let timer;
-                    const quiet = new Promise((r) => { timer = setTimeout(() => r({ stalled: true }), stallMs); timer.unref?.(); });
-                    if (!pending) pending = current.next();
-                    const next = await Promise.race([pending, quiet]);
-                    clearTimeout(timer);
-                    if (next.stalled) { if (!stalled) { stalled = true; current.cancel(); controller.abort(); } continue; }
-                    pending = null;
-                    if (next.done) break;
-                    const e = { ...next.value, _attempt: attempt, _agent: harnessId };
-                    tally.add(next.value);
-                    store.appendEvent(runId, e);
-                    if (next.value.type === 'result') { res = next.value; continue; }
-                    yield e;
-                }
-                const t = tally.get();
-                rec.session_id = t.sessionId;
-                rec.ok = !!(res && !res.is_error);
-                rec.duration_ms = Date.now() - started;
-                rec.cost_usd = res ? res.total_cost_usd : 0;
-                if (stalled) {
-                    const quietFor = stallMs >= 60_000 ? `${Math.round(stallMs / 60_000)} min` : `${Math.round(stallMs / 1000)} s`;
-                    res = { ...(res || ev.result({ ok: false })), subtype: 'error', is_error: true, result: `went quiet for ${quietFor} and was stopped` };
-                    rec.ok = false;
-                }
-                rec.error = rec.ok ? null : (res ? ev.clip(res.result, 300) : 'no result');
-                final = res ? { ...res, _attempt: attempt, _agent: harnessId } : ev.result({ ok: false, text: 'the agent ended without a result' });
-                if (rec.ok || !handoff || (signal && signal.aborted)) { yield final; break; }
-                if (attempt >= maxAttempts) { yield final; break; }
-                const why = rec.error || 'it failed';
-                nextPrompt = handoffNote({ prompt, from: adapter.name, why, tally: t, cwd });
-                const note = { type: 'system', subtype: 'handoff', from: harnessId, reason: why, attempt: attempt + 1 };
-                store.appendEvent(runId, note);
-                yield note;
+            } finally {
+                signal?.removeEventListener('abort', cancel);
+                store.saveRun(runId, summary());
             }
-            store.saveRun(runId, summary());
         }());
         iterator.runId = runId;
         iterator.summary = summary;
-        iterator.cancel = () => { if (current && current.cancel) current.cancel(); };
-        return iterator;
+        iterator.cancel = cancel;
+        return onIteratorClose(iterator, () => {
+            cancel();
+            signal?.removeEventListener('abort', cancel);
+        }, () => { if (final?.tree_stopped === false) throw cleanupError(); });
     }
 
     return { agents, route, run, store, adapters };

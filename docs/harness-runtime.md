@@ -10,6 +10,9 @@ for a runtime capability is the offer's `capabilities` array, so `toOffer()` (`s
 turns each field into one `harness:<field>-<value>` capability. A harness the manifest does not know declares
 nothing, and is excluded only when a requirement is set.
 
+Where each upstream lesson (DeepSeek harness routing, stable prompt context, super-agent tickets) landed
+in Codes, and the test that accepts it, is mapped in [harness-adoption.md](harness-adoption.md).
+
 ## Fields and values
 
 | field | values | meaning |
