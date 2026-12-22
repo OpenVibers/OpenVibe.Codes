@@ -39,4 +39,4 @@ without `codes:` before it or `~N` after it.
 - A task stopped on purpose is 409 `agents.run_closed`. An `Idempotency-Key` header (or `idempotency_key`) answers a
   repeat with the first answer for ten minutes. Attachments are refused here (422): attach files on the task's page.
 - `POST /api/v1/runs/:id/stop` (`codes.task.cancel`) stops the running attempt, as `POST /tasks/:id/stop`, and answers
-  `{ id, ref, status: "stopped" }`.
+  `{ id, ref, status: "stopped" }` on confirmation. While Run is cancelling the job, the response is HTTP 202 with its current status.

@@ -847,6 +847,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
         const out = await taskStore.stopTask(row);
         if (out.error) return problem(req, res, 409, 'codes.task_conflict', out.error);
+        if (out.pending) return res.status(202).json({ id: row.id, ref: `codes:${row.id}`, status: out.row.state });
         log.info(`[Codes] task ${row.id} stopped through the Run API by ${req.principal.via || req.principal.subject}`);
         return res.json({ id: row.id, ref: `codes:${row.id}`, status: 'stopped' });
     });
@@ -972,6 +973,10 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
         const out = await taskStore.stopTask(row);
         if (out.error) return problem(req, res, 409, 'codes.task_conflict', out.error);
+        if (out.pending) {
+            const task = req.principal.owner ? { id: row.id, state: out.row.state } : await timeline(out.row);
+            return res.status(202).json({ ...task, pending: true });
+        }
         log.info(`[Codes] task ${row.id} stopped by ${req.principal.via || req.principal.subject}`);
         if (req.principal.owner) return res.json({ ok: true });
         return res.json(await timeline(out.row));

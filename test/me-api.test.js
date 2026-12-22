@@ -90,10 +90,13 @@ const { boot, check, done } = require('./helpers/boot');
             const cross = await call('POST', `/tasks/${id}/cancel`, { as: ada, origin: 'https://evil.example' });
             assert.strictEqual(cross.status, 403);
             assert.ok(!calls.some((x) => x[0] === 'cancel'), 'nothing reached Run');
+            const approval = await t.ctx.approvals.create({ task: { id, subject: ada.subject }, tool: 'Read', input: {} });
             const c = await call('POST', `/tasks/${id}/cancel`, { as: ada });
             assert.strictEqual(c.status, 200);
             assert.strictEqual(c.json().state, 'cancelled');
             assert.ok(calls.some((x) => x[0] === 'cancel'));
+            const saved = await t.ctx.approvals.get(id, approval.id);
+            assert.deepStrictEqual([saved.decision, saved.decided_by, saved.decided_via], ['deny', 'conductor', 'stop']);
         });
 
         await check('a cross-site JSON post is refused', async () => {

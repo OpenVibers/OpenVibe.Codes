@@ -182,7 +182,6 @@ const EVENT_FIXTURE = `fixture_${'approval'.repeat(6)}`;
         const row = await waiting(taskId);
         await t.get(`/api/v1/conductor/${taskId}/stop`, { as: ada, json: {} });
         await t.get(`/api/v1/approvals/${row.id}`, { as: ada, json: { decision: 'allow' } });
-        await new Promise((r) => setTimeout(r, 50));
         const lines = t.logs().split('\n').filter((l) => l.includes(`approval ${row.id}`));
         assert.ok(lines.length >= 1, 'the repeat API decision was logged');
         assert.ok(lines.at(-1).includes('by conductor'), `the audit log credits the stop, got: ${lines.at(-1)}`);
@@ -363,6 +362,171 @@ const EVENT_FIXTURE = `fixture_${'approval'.repeat(6)}`;
         } finally { release.open(); }
     });
 
+    const stopTask = (task) => t.get('/api/v1/tasks/' + task.id + '/stop', { as: ada, json: {} });
+    const terminalJob = (task, state) => ({
+        id: task.job_id, state, result: { ok: state === 'succeeded', summary: 'the final turn', session: 'fixture-session' },
+    });
+
+    for (const state of ['succeeded', 'failed', 'expired', 'cancelled']) {
+        await check('Standalone Stop waits for Run to confirm a pending request: ' + state, async () => {
+            const task = await taskRow(await plainTask());
+            const approval = await waiting(task.id);
+            cancelResults.set(task.job_id, () => ({ id: task.job_id, state: 'placed' }));
+            const reply = await stopTask(task);
+            assert.strictEqual(reply.status, 202, reply.text);
+            assert.strictEqual((await taskRow(task.id)).outcome, null);
+            await assertUnsettled(approval);
+            const job = terminalJob(task, state);
+            readResults.set(task.job_id, () => job);
+            const landed = await jobEnded(task, state)();
+            assert.strictEqual(landed.status, 200, landed.text);
+            const saved = await taskRow(task.id);
+            // The normal retry policy may already have placed another job after failure or expiry.
+            const attempt = await t.ctx.tasks.attempts.byJob(task.job_id);
+            assert.strictEqual(attempt.state, { succeeded: 'done', failed: 'failed', expired: 'failed', cancelled: 'stopped' }[state]);
+            assert.deepStrictEqual(saved.result, job.result);
+            if (state === 'cancelled') {
+                assert.strictEqual(saved.outcome, 'stopped');
+                await assertStop(approval);
+            } else {
+                await assertUnsettled(approval);
+            }
+        });
+    }
+
+    for (const disposition of ['refused', 'missing', 'different job', 'transport failure']) {
+        await check('Standalone Stop leaves an unconfirmed request actionable: ' + disposition, async () => {
+            const task = await taskRow(await plainTask());
+            const approval = await waiting(task.id);
+            cancelResults.set(task.job_id, () => {
+                if (disposition === 'refused') return { id: task.job_id, state: 'queued' };
+                if (disposition === 'different job') return { id: 'another-job', state: 'cancelled' };
+                if (disposition === 'missing') return null;
+                throw new Error('fixture transport failure');
+            });
+            const reply = await stopTask(task);
+            assert.strictEqual(reply.status, 409, reply.text);
+            await assertUnsettled(approval);
+            const state = disposition === 'transport failure' ? 'succeeded' : 'cancelled';
+            const job = terminalJob(task, state);
+            readResults.set(task.job_id, () => job);
+            assert.strictEqual((await jobEnded(task, state)()).status, 200);
+            assert.deepStrictEqual((await taskRow(task.id)).result, job.result);
+            await assertUnsettled(approval);
+        });
+    }
+
+    for (const receipt of ['running', 'cancelled']) {
+        await check('Standalone Stop confirms the same job when the event arrives before its ' + receipt + ' reply', async () => {
+            const task = await taskRow(await plainTask());
+            const answered = await waiting(task.id);
+            const prior = await approvals.decide(task.id, answered.id, { decision: 'allow', decidedBy: ada.subject });
+            const approval = await waiting(task.id);
+            assert.notStrictEqual(answered.id, approval.id);
+            cancelResults.set(task.job_id, async () => {
+                readResults.set(task.job_id, () => terminalJob(task, 'cancelled'));
+                const landed = await jobEnded(task, 'cancelled')();
+                assert.strictEqual(landed.status, 200, landed.text);
+                return { id: task.job_id, state: receipt };
+            });
+            const reply = await stopTask(task);
+            assert.strictEqual(reply.status, 200, reply.text);
+            await assertStop(approval);
+            assert.deepStrictEqual(await stored(answered.id), prior);
+        });
+    }
+
+    for (const state of ['succeeded', 'failed', 'expired', 'cancelled']) {
+        await check('Conductor Stop preserves the terminal turn returned by Run: ' + state, async () => {
+            const task = await taskRow(await makeConductor());
+            await t.ctx.conductor.enqueue(task, { text: 'queued turn' });
+            const approval = await waiting(task.id);
+            const job = terminalJob(task, state);
+            cancelResults.set(task.job_id, () => job);
+            const reply = await t.get('/api/v1/conductor/' + task.id + '/stop', { as: ada, json: {} });
+            assert.strictEqual(reply.status, 200, reply.text);
+            const saved = await taskRow(task.id);
+            assert.strictEqual(saved.outcome, 'stopped');
+            assert.strictEqual(saved.state, state);
+            const [turn, queued] = await db.many('SELECT * FROM codes_conductor_messages WHERE task_id = $1 ORDER BY n', [task.id]);
+            assert.strictEqual(turn.state, { succeeded: 'done', failed: 'failed', expired: 'failed', cancelled: 'stopped' }[state]);
+            assert.deepStrictEqual(turn.result, job.result);
+            assert.strictEqual(turn.session, job.result.session);
+            assert.strictEqual(queued.state, 'stopped');
+            assert.strictEqual(queued.job_id, null);
+            await assertStop(approval);
+        });
+    }
+
+    await check('A pending conductor Stop saves a successful turn and closes its queue on delivery', async () => {
+        const task = await taskRow(await makeConductor());
+        await t.ctx.conductor.enqueue(task, { text: 'waiting for this turn' });
+        const approval = await waiting(task.id);
+        cancelResults.set(task.job_id, () => ({ id: task.job_id, state: 'running' }));
+        const reply = await t.get('/api/v1/conductor/' + task.id + '/stop', { as: ada, json: {} });
+        assert.strictEqual(reply.status, 202, reply.text);
+        await assertUnsettled(approval);
+        const job = terminalJob(task, 'succeeded');
+        readResults.set(task.job_id, () => job);
+        assert.strictEqual((await jobEnded(task, job.state)()).status, 200);
+        const saved = await taskRow(task.id);
+        assert.strictEqual(saved.state, 'succeeded');
+        assert.strictEqual(saved.outcome, 'stopped');
+        const turns = await db.many('SELECT * FROM codes_conductor_messages WHERE task_id = $1 ORDER BY n', [task.id]);
+        assert.deepStrictEqual(turns.map((m) => m.state), ['done', 'stopped']);
+        assert.deepStrictEqual(turns[0].result, job.result);
+        assert.strictEqual(turns[1].job_id, null);
+        await assertStop(approval);
+    });
+
+    await check('A conductor success event arriving inside Stop keeps the turn and never dispatches its queued successor', async () => {
+        const task = await taskRow(await makeConductor());
+        await t.ctx.conductor.enqueue(task, { text: 'queued successor' });
+        const approval = await waiting(task.id);
+        const job = terminalJob(task, 'succeeded');
+        readResults.set(task.job_id, () => job);
+        cancelResults.set(task.job_id, async () => {
+            // A second Stop loses its reply while the first is still in flight.
+            cancelResults.set(task.job_id, () => { throw new Error('fixture transport failure'); });
+            const refused = await stopTask(task);
+            assert.strictEqual(refused.status, 409, refused.text);
+            await assertUnsettled(approval);
+            const landed = await jobEnded(task, job.state)();
+            assert.strictEqual(landed.status, 200, landed.text);
+            return job;
+        });
+        const reply = await stopTask(task);
+        assert.strictEqual(reply.status, 200, reply.text);
+        const [turn, next] = await db.many('SELECT * FROM codes_conductor_messages WHERE task_id = $1 ORDER BY n', [task.id]);
+        assert.strictEqual(turn.state, 'done');
+        assert.deepStrictEqual(turn.result, job.result);
+        assert.strictEqual(next.state, 'stopped');
+        assert.strictEqual(next.job_id, null);
+        await assertStop(approval);
+    });
+
+    await check('A refused conductor Stop leaves the conversation able to start its queued turn', async () => {
+        const task = await taskRow(await makeConductor());
+        await t.ctx.conductor.enqueue(task, { text: 'still wanted' });
+        const approval = await waiting(task.id);
+        cancelResults.set(task.job_id, () => { throw new Error('Run is unavailable'); });
+        const reply = await stopTask(task);
+        assert.strictEqual(reply.status, 409, reply.text);
+        const job = terminalJob(task, 'succeeded');
+        readResults.set(task.job_id, () => job);
+        assert.strictEqual((await jobEnded(task, job.state)()).status, 200);
+        assert.notStrictEqual((await taskRow(task.id)).job_id, task.job_id);
+        await assertUnsettled(approval);
+    });
+
+    await check('A previous job document cannot finish the current conductor turn', async () => {
+        const task = await taskRow(await makeConductor());
+        await t.ctx.tasks.applyJob(task, { ...terminalJob(task, 'succeeded'), id: 'previous-job' });
+        const saved = await taskRow(task.id);
+        assert.strictEqual(saved.state, task.state);
+        assert.strictEqual(saved.result, null);
+    });
+
     await check('Stop refuses successful standalone work still finalizing without an outcome', async () => {
         const id = await plainTask();
         const approval = await waiting(id);
@@ -392,10 +556,15 @@ const EVENT_FIXTURE = `fixture_${'approval'.repeat(6)}`;
     await check('Conductor Stop still closes an idle task after its turn succeeded', async () => {
         const id = await makeConductor();
         const approval = await waiting(id);
-        await db.exec("UPDATE run_tasks SET state = 'succeeded' WHERE id = $1", [id]);
+        const task = await taskRow(id);
+        const job = terminalJob(task, 'succeeded');
+        await t.ctx.tasks.applyJob(task, job);
+        const turn = await db.one('SELECT * FROM codes_conductor_messages WHERE task_id = $1', [id]);
         const res = await t.get('/api/v1/conductor/' + id + '/stop', { as: ada, json: {} });
         assert.strictEqual(res.status, 200, res.text);
         assert.strictEqual((await taskRow(id)).outcome, 'stopped');
+        assert.strictEqual(res.json().task.state, 'succeeded');
+        assert.deepStrictEqual(await db.one('SELECT * FROM codes_conductor_messages WHERE task_id = $1', [id]), turn);
         await assertStop(approval);
     });
 

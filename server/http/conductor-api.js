@@ -211,7 +211,7 @@ function createConductorApi({ config, store, keys, harnesses, tasks, conductor, 
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such conductor of yours');
         const out = await conductor.stop(row);
         if (out.error) return problem(req, res, 409, 'codes.task_conflict', out.error);
-        return res.json(await conductor.view(out.row));
+        return res.status(out.pending ? 202 : 200).json(await conductor.view(out.row));
     });
 
     /**
