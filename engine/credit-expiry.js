@@ -12,7 +12,11 @@
  *   isCreditExpiry(item)   is a reported item a credit grant rather than a window?
  *                          (its kind, type or category says credit, grant, promo, bonus or trial; or it has an expiry
  *                          and no reset)
- *   creditExpiryOf(item)   → { kind: 'credit_expiry', name, balance, currency?, expires_at } or null (no readable date)
+ *   creditExpiryOf(item, { declared })
+ *                          → { kind: 'credit_expiry', name, balance, currency?, expires_at } or null (no readable date).
+ *                          `declared` says the item came from a list that holds only credit grants (a login's
+ *                          credit_grants): it is a credit whatever its labels and whatever other dates it carries, so
+ *                          a grant with no kind and an unrelated reset still shows its own expiry.
  *
  * A date is read only when it is sure: epoch seconds or milliseconds, or an ISO date (a time needs its zone); an
  * impossible day, a zone-less time, a boolean, a list or a date past what Date holds is no date. A balance that is not
@@ -85,8 +89,9 @@ function isCreditExpiry(item) {
     return first(item, EXPIRY) !== undefined && first(item, RESET) === undefined;
 }
 
-function creditExpiryOf(item) {
-    if (!isCreditExpiry(item)) return null;
+function creditExpiryOf(item, { declared = false } = {}) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    if (!declared && !isCreditExpiry(item)) return null;
     // Its own expiry only: a reset field on a credit is never read as the day it runs out.
     const expiresAt = isoOf(first(item, EXPIRY));
     if (!expiresAt) return null;

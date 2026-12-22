@@ -122,6 +122,20 @@ const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_
         assert.match(p.agents[0].why, /next reset is in 120 h/);
     });
 
+    await check('credit-expiry::declared-grant-with-both-dates: a grant in credit_grants with no kind and an unrelated reset still shows its own expiry', () => {
+        const grant = { name: 'declared', balance: 3, expires_at: LATER, resets_at: SOON };
+        assert.deepEqual(creditExpiryOf(grant, { declared: true }), { kind: 'credit_expiry', name: 'declared', balance: 3, expires_at: new Date(LATER).toISOString() }, 'its expiry, never its reset');
+        assert.equal(creditExpiryOf(grant), null, 'undeclared, the same shape among windows is still read as a window');
+        assert.equal(creditExpiryOf({ name: 'no date', balance: 3, resets_at: SOON }, { declared: true }), null, 'a declared grant with no expiry is no reading');
+        for (const bad of [null, 'x', [grant]]) assert.equal(creditExpiryOf(bad, { declared: true }), null, `${JSON.stringify(bad)} is no grant`);
+        const login = { limits: [{ name: '5h', used: 20, limit: 100, resets_at: SOON }], credit_grants: [grant, { type: 'bonus', name: 'labelled', expires_at: LATER }] };
+        assert.deepEqual(creditsOf(login).map((c) => [c.name, c.expires_at]), [['declared', new Date(LATER).toISOString()], ['labelled', new Date(LATER).toISOString()]]);
+        assert.deepEqual(windowsOf(login).map((w) => w.name), ['5h'], 'the grant never becomes a window');
+        const line = loginsLines({ access_token: 'x', ...login });
+        assert.match(line, /declared 3 left, expires 2026-12-27T10:00:00\.000Z \(no reset\)/, 'the CLI shows it as an expiry');
+        assert.doesNotMatch(line, /declared[^,]*2026-12-22T14/, 'its reset field is never shown as its date');
+    });
+
     await check('the machine sends a credit expiry beside its windows, never among them', () => {
         const login = { access_token: 'SECRET-token', limits: [{ name: '5h', used: 20, limit: 100, resets_at: SOON }, promo], credit_grants: [{ type: 'bonus', remaining: 2, expires_at: LATER }] };
         assert.deepEqual(windowsOf(login).map((w) => w.name), ['5h'], 'the credit is not a window');

@@ -72,8 +72,14 @@ function windowsOf(login) {
 /** The credit grants with an expiry a login file carries: from the windows' lists and its own credit_grants list. */
 function creditsOf(login) {
     if (!login || typeof login !== 'object') return [];
-    const lists = [login.windows, login.rate_limits, login.limits, login.usage_windows, login.credit_grants].filter(Array.isArray);
-    return lists.flatMap((l) => l.slice(0, 10)).map(creditExpiryOf).filter(Boolean).slice(0, 5);
+    const mixed = [login.windows, login.rate_limits, login.limits, login.usage_windows].filter(Array.isArray);
+    // A window list is read item by item; credit_grants holds only grants, so each one there is a credit even with no
+    // kind and a reset field beside its expiry.
+    const declared = Array.isArray(login.credit_grants) ? login.credit_grants.slice(0, 10) : [];
+    return [
+        ...mixed.flatMap((l) => l.slice(0, 10)).map((item) => creditExpiryOf(item)),
+        ...declared.map((item) => creditExpiryOf(item, { declared: true })),
+    ].filter(Boolean).slice(0, 5);
 }
 
 /** Is a login file a usable session? (the file's content is never reported). */
