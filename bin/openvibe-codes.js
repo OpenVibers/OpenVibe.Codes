@@ -353,13 +353,15 @@ async function main() {
         const where = sandboxEnv(env);
         const rows = await probeWithUsage({ home: where.HOME, env: where });
         if (o.forAgent) {
-            for (const r of rows) out(agentOut.line({ event: 'login', id: r.id, installed: !!r.installed, signed_in: !!r.signed_in, windows: r.windows || [] }));
+            // A credit that expires goes as its own field: the fleet never reads it as a window's reset.
+            for (const r of rows) out(agentOut.line({ event: 'login', id: r.id, installed: !!r.installed, signed_in: !!r.signed_in, windows: r.windows || [], ...(r.credit_expiry ? { credit_expiry: r.credit_expiry } : {}) }));
             return 0;
         }
         if (o.json) { out(JSON.stringify(rows, null, 2)); return 0; }
         for (const r of rows) {
             const windows = r.windows.length ? r.windows.map((w) => `${w.name}${w.used != null ? (w.limit === 100 ? ` ${w.used}% used` : ` ${w.used}/${w.limit}`) : ''}${w.resets_at ? ` (resets ${w.resets_at})` : ''}`).join(', ') : (r.usage_note || '');
-            out(`${r.installed ? '✔' : '·'} ${r.id.padEnd(16)} ${r.signed_in ? 'signed in' : 'not signed in'}${windows ? dim(' · ' + windows) : ''}`);
+            const credits = (r.credit_expiry || []).map((c) => `${c.name}${c.balance != null ? ` ${c.balance}${c.currency ? ` ${c.currency}` : ''} left` : ''}, expires ${c.expires_at} (no reset)`).join(', ');
+            out(`${r.installed ? '✔' : '·'} ${r.id.padEnd(16)} ${r.signed_in ? 'signed in' : 'not signed in'}${windows ? dim(' · ' + windows) : ''}${credits ? dim(' · ' + credits) : ''}`);
         }
         return 0;
     }

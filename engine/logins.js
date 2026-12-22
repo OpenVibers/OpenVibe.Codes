@@ -10,6 +10,8 @@
  *   installed   the CLI is on PATH
  *   signed in   its login file is there and holds a usable session (the file's content never leaves this machine)
  *   windows     the limit windows the login file itself carries (what the provider told it)
+ *   credit_expiry  promotional API credit that runs out on a date (engine/credit-expiry.js): its own reading, never a
+ *                  window, so nothing downstream takes an expiry for a plan reset
  *
  * Nothing else is reported: no key, no token, no account name. A probe that fails says "unknown", never a value.
  */
@@ -17,6 +19,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { isCreditExpiry, creditExpiryOf } = require('./credit-expiry');
 
 /** The CLIs and where their login lives, relative to the home folder. */
 const CLIS = [
@@ -57,13 +60,20 @@ function windowsOf(login) {
     const list = login.windows || login.rate_limits || login.limits || login.usage_windows;
     if (Array.isArray(list)) {
         for (const w of list.slice(0, 10)) {
-            if (!w || typeof w !== 'object') continue;
+            if (!w || typeof w !== 'object' || isCreditExpiry(w)) continue;
             push(w.name || w.id || w.window || 'window', w.used ?? w.used_percent ?? w.percent_used, w.limit ?? w.total ?? w.max, w.resets_at || w.reset_at || w.resets);
         }
     }
     const single = login.window || login.plan_window;
-    if (single && typeof single === 'object') push(single.name || 'window', single.used, single.limit, single.resets_at || single.reset_at);
+    if (single && typeof single === 'object' && !isCreditExpiry(single)) push(single.name || 'window', single.used, single.limit, single.resets_at || single.reset_at);
     return out;
+}
+
+/** The credit grants with an expiry a login file carries: from the windows' lists and its own credit_grants list. */
+function creditsOf(login) {
+    if (!login || typeof login !== 'object') return [];
+    const lists = [login.windows, login.rate_limits, login.limits, login.usage_windows, login.credit_grants].filter(Array.isArray);
+    return lists.flatMap((l) => l.slice(0, 10)).map(creditExpiryOf).filter(Boolean).slice(0, 5);
 }
 
 /** Is a login file a usable session? (the file's content is never reported). */
@@ -110,12 +120,14 @@ function rowsWithFiles({ home, env = process.env } = {}) {
         const file = c.dirEnv && env[c.dirEnv] ? path.join(env[c.dirEnv], c.inDir) : path.join(h, c.login);
         let login = null;
         try { login = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { login = null; }
+        const credits = creditsOf(login);
         return {
             id: c.id,
             provider: c.provider,
             installed: !!where,
             signed_in: signedIn(login),
             windows: windowsOf(login),
+            ...(credits.length ? { credit_expiry: credits } : {}),
             file,
         };
     });
@@ -150,4 +162,4 @@ function probeOne(id, opts = {}) {
     return probe(opts).find((r) => r.id === id) || null;
 }
 
-module.exports = { CLIS, probe, probeWithUsage, probeOne, windowsOf, signedIn, onPath };
+module.exports = { CLIS, probe, probeWithUsage, probeOne, windowsOf, creditsOf, signedIn, onPath };

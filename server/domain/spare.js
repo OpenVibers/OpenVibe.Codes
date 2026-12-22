@@ -22,6 +22,7 @@
  * ordinary Codes task (via 'spare'): its level, its approvals and its pull request are the person's as for any other.
  */
 const { windowFull } = require('../../engine/router');
+const { isCreditExpiry } = require('../../engine/credit-expiry');
 
 const DEFAULTS = { enabled: false, reset_within_hours: 12, min_left_pct: 15, keep_pct: 5, max_running: 1, agents: null };
 const LIMITS = { reset_within_hours: [1, 168], min_left_pct: [1, 100], keep_pct: [0, 50], max_running: [1, 4] };
@@ -34,6 +35,9 @@ const OK_END = new Set(['succeeded']);
 
 const iso = (v) => (v instanceof Date ? v.toISOString() : v == null ? null : String(v));
 const clampInt = (v, [lo, hi]) => (Number.isInteger(Number(v)) ? Math.max(lo, Math.min(hi, Number(v))) : null);
+
+/** An agent's plan windows: a credit that expires is never one (its date is a loss, not a reset). */
+const planWindows = (a) => ((a && a.windows) || []).filter((w) => w && !isCreditExpiry(w));
 
 /** A window's percent used, or null; a reading past its own reset is a reset window. */
 function usedOf(w, now) {
@@ -60,10 +64,10 @@ function plan({ settings, tasks, agents, busy = new Set(), running = 0, now = Da
         const say = (why, take = false, window = null) => out.agents.push({ agent: a.agent, take, why, window });
         if (allowed && !allowed.has(a.agent)) { say('not on your list of agents'); continue; }
         if (!a.signed_in) { say('not signed in on any of your computers'); continue; }
-        const windows = (a.windows || []).filter((w) => w && w.resets_at);
+        const windows = planWindows(a).filter((w) => w.resets_at);
         if (!windows.length) { say('its plan reports no window with a reset time'); continue; }
         // A shorter window that is full stops it whatever the long one says.
-        if ((a.windows || []).some((w) => usedOf(w, now) != null && usedOf(w, now) > 0 && windowFull({ ...w, pct: usedOf(w, now) }, now))) { say('a window of its plan is full right now'); continue; }
+        if (planWindows(a).some((w) => usedOf(w, now) != null && usedOf(w, now) > 0 && windowFull({ ...w, pct: usedOf(w, now) }, now))) { say('a window of its plan is full right now'); continue; }
         // The window that resets soonest with room left is the one to use up.
         const usable = windows.map((w) => ({ w, hours: (Date.parse(w.resets_at) - now) / 3600e3, left: 100 - (usedOf(w, now) ?? 100) }))
             .filter((x) => x.hours > 0)
@@ -220,7 +224,7 @@ function createSpare({ store, fleet = null, harnesses = null, tasks = null, noti
         const p = plan({ settings, tasks: rows, agents, busy, running, now: now() });
         const meters = agents.map((a) => ({
             agent: a.agent, name: a.name, state: a.state,
-            windows: (a.windows || []).map((w) => ({ name: w.name, used_pct: usedOf(w, now()) == null ? null : Math.round(usedOf(w, now())), resets_at: w.resets_at || null })),
+            windows: planWindows(a).map((w) => ({ name: w.name, used_pct: usedOf(w, now()) == null ? null : Math.round(usedOf(w, now())), resets_at: w.resets_at || null })),
             ...(p.agents.find((x) => x.agent === a.agent) || {}),
         }));
         const { project_id: _p, ...publicSettings } = settings;
@@ -280,7 +284,7 @@ function createSpare({ store, fleet = null, harnesses = null, tasks = null, noti
             const next = [...done];
             for (const a of agents) {
                 if (taking.has(a.agent) || busy.has(a.agent) || !a.signed_in) continue;
-                for (const w of a.windows || []) {
+                for (const w of planWindows(a)) {
                     if (!w || !w.resets_at) continue;
                     const hours = (Date.parse(w.resets_at) - now()) / 3600e3;
                     const left = 100 - (usedOf(w, now()) ?? 100);

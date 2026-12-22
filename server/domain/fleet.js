@@ -22,6 +22,7 @@
 const { roomFor, windowFull, FULL_PCT, MIN_BALANCE_USD } = require('../../engine/router');
 const { readBalances } = require('../../engine/balance');
 const { serviceAuth } = require('openvibe-contracts');
+const { isCreditExpiry } = require('../../engine/credit-expiry');
 
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const AGENT = /^[a-z0-9-]{1,40}$/;
@@ -41,9 +42,13 @@ const num = (value) => {
 };
 const str = (value, max) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null);
 
-/** One reported window, with only the four things a person may see (a label, two numbers, a time). */
+/**
+ * One reported window, with only the four things a person may see (a label, two numbers, a time). A credit grant that
+ * expires (engine/credit-expiry.js) is no window: its date is when what is left is lost, not a reset, and kept here it
+ * would read to the planner and the page as a plan about to free up.
+ */
 function windowOf(w) {
-    if (!w || typeof w !== 'object' || Array.isArray(w)) return null;
+    if (!w || typeof w !== 'object' || Array.isArray(w) || isCreditExpiry(w)) return null;
     const used = num(w.used ?? w.used_percent ?? w.percent_used);
     const limit = num(w.limit ?? w.total ?? w.max);
     let pct = num(w.pct);
