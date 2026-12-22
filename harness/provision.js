@@ -23,6 +23,7 @@
  *   recipes / recipeOf(id)                         how each harness installs
  *   home(env) / withTools(env) / profileEnv(env, actor)
  *   install(id, env, { spawn }) / ensure(adapter, env, opts)
+ *   upgrade(id, env, { to })                       a new version beside the old, proven without keys, switched in one rename
  *   lockerKeys(env, actor) / lockerLogin(id, env, { fetch, item }) / exchangeLogin(id, env)
  *   doctor(adapters, env)                          every harness: installed, signed in, ready, and the one command that fixes it
  */
@@ -128,6 +129,90 @@ function install(id, env = process.env, { spawn = spawnSync, log = () => {} } = 
     return { ok: true, where: bin, version: v && v.status === 0 ? String(v.stdout).trim().split('\n')[0] : undefined };
 }
 
+// ── Upgrades: side by side, verified, switched in one step, so a job already running keeps its own files ──
+// (harness-updates.md, 2026-11-10: "never `npm i -g` a harness that has jobs running: it replaces files a running job
+// may still load"; install the new version beside the old one, smoke-test that copy without any key, then move the link.)
+
+const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTH)/i;
+
+/** The env without anything that could be a key or a login: what an upgrade's install and proof run with. */
+function withoutSecrets(env = process.env) {
+    const out = {};
+    for (const [k, v] of Object.entries(env)) if (!SECRET_NAME.test(k) && !/^OPENVIBE_CODES_LOGIN_/.test(k)) out[k] = v;
+    return out;
+}
+
+/** The version the runner's link for a harness points at, when an upgrade made it (else null: installed in place). */
+function activeVersion(id, env = process.env) {
+    const r = recipeOf(id);
+    if (!r || !r.bin) return null;
+    let target;
+    try { target = fs.readlinkSync(path.join(toolsDir(env), 'bin', r.bin)); } catch { return null; }
+    const base = path.join(toolsDir(env), 'versions', id) + path.sep;
+    const abs = path.resolve(path.join(toolsDir(env), 'bin'), target);
+    return abs.startsWith(base) ? abs.slice(base.length).split(path.sep)[0] : null;
+}
+
+/**
+ * Upgrades one npm harness without touching what running jobs use: the version (`to`, the pin, or npm's latest) must be
+ * a published build with a tarball; it installs into tools/versions/<id>/<version>, answers `--version` with that
+ * version under an env with no keys and an empty home, and only then tools/bin/<bin> moves to it in one rename. The old
+ * files stay where they are. Returns { ok, id, from, to, where } or { ok: false, error } (the current link unchanged).
+ */
+function upgrade(id, env = process.env, { to = null, spawn = spawnSync, log = () => {} } = {}) {
+    const r = recipeOf(id);
+    if (!r) return { ok: false, error: `${id} has no install recipe: upgrade it by hand` };
+    if (r.via !== 'npm') return { ok: false, error: `${id} is pinned by its ${r.via === 'npx' ? 'ACP entry' : r.via} recipe: side-by-side upgrades are for npm harnesses` };
+    const npm = env.OPENVIBE_CODES_NPM || 'npm';
+    const clean = withoutSecrets(env);
+    const want = to || env[`OPENVIBE_CODES_PIN_${envKey(id)}`] || 'latest';
+    if (want !== 'latest' && !VERSION_RE.test(String(want))) return { ok: false, error: `${want} is not a version (like 2.1.325)` };
+    // Only a published, downloadable build is adopted.
+    const view = spawn(npm, ['view', `${r.pkg}@${want}`, 'version', 'dist.tarball', '--json'], { env: clean, encoding: 'utf8', timeout: 60_000 });
+    let meta = null;
+    try { meta = JSON.parse(String(view && view.stdout || '')); } catch { meta = null; }
+    if (Array.isArray(meta)) meta = meta[meta.length - 1];
+    const version = meta && meta.version;
+    if (!view || view.status !== 0 || !version || !VERSION_RE.test(version) || !/^https:\/\//.test(String(meta['dist.tarball'] || ''))) {
+        return { ok: false, error: `${r.pkg}@${want} has no published build to install` };
+    }
+    const from = activeVersion(id, env);
+    const dir = path.join(toolsDir(env), 'versions', id, version);
+    const bin = path.join(dir, 'bin', r.bin);
+    const fresh = !fs.existsSync(bin);
+    if (fresh) {
+        log(`installing ${r.pkg}@${version} beside the current one, into ${dir}`);
+        fs.mkdirSync(dir, { recursive: true });
+        const res = spawn(npm, ['install', '-g', '--prefix', dir, '--no-fund', '--no-audit', '--loglevel=error', `${r.pkg}@${version}`], { env: clean, encoding: 'utf8', timeout: 300_000 });
+        if (!res || res.error || res.status !== 0 || !fs.existsSync(bin)) {
+            fs.rmSync(dir, { recursive: true, force: true });
+            return { ok: false, error: `could not install ${r.pkg}@${version}; ${from || 'the current one'} stays` };
+        }
+    }
+    // The proof: the new copy alone, no key, no login, an empty home.
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ovc-proof-'));
+    let said = '';
+    try {
+        const proofEnv = { PATH: [path.dirname(bin), ...String(env.PATH || '').split(path.delimiter).filter((p) => p && p !== path.join(toolsDir(env), 'bin'))].join(path.delimiter), HOME: scratch, LANG: env.LANG || 'C.UTF-8' };
+        const v = spawn(bin, ['--version'], { env: proofEnv, cwd: scratch, encoding: 'utf8', timeout: 30_000 });
+        said = v && v.status === 0 ? String(v.stdout || '').trim().split('\n')[0] : '';
+    } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+    if (!said.includes(version)) {
+        if (fresh) fs.rmSync(dir, { recursive: true, force: true });
+        return { ok: false, error: `${r.pkg}@${version} did not answer --version with ${version}; ${from || 'the current one'} stays` };
+    }
+    // The switch: one rename, so a job starting now gets the old or the new one whole, and one running keeps its files.
+    const link = path.join(toolsDir(env), 'bin', r.bin);
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    const tmpLink = `${link}.next-${process.pid}`;
+    fs.rmSync(tmpLink, { force: true });
+    fs.symlinkSync(bin, tmpLink);
+    fs.renameSync(tmpLink, link);
+    log(`${id} now runs ${version}${from ? ` (was ${from}, kept for the jobs still on it)` : ''}`);
+    return { ok: true, id, from, to: version, where: link, said };
+}
+
 /** Installs the harness a run needs when it is missing and installing is allowed (OPENVIBE_CODES_AUTOINSTALL, default on). */
 function ensure(adapter, env, opts = {}) {
     if (!adapter || adapter.kind !== 'cli' || !recipeOf(adapter.id)) return { ok: true, skipped: true };
@@ -226,4 +311,4 @@ function doctor(adapters, env, { logins = [] } = {}) {
 // the machine waits for the approval on its own.
 const LOGIN_ARGS = { 'claude-code': ['auth', 'login'], codex: ['login', '--device-auth'], opencode: ['auth', 'login'], 'command-code': ['login'] };
 
-module.exports = { LOGIN_ARGS, recipes, recipeOf, home, withTools, profileEnv, install, ensure, lockerKeys, lockerLogin, exchangeLogin, doctor, LOGIN_ENV };
+module.exports = { LOGIN_ARGS, recipes, recipeOf, home, withTools, profileEnv, install, ensure, upgrade, activeVersion, withoutSecrets, lockerKeys, lockerLogin, exchangeLogin, doctor, LOGIN_ENV };
