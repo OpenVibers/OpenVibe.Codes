@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { check, done } = require('./helpers/boot');
-const { runCheck } = require('../harness/goal-check');
+const { runCheck, bounded, MAX_OUTPUT } = require('../harness/goal-check');
 
 (async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-check-'));
@@ -18,6 +18,53 @@ const { runCheck } = require('../harness/goal-check');
             assert.equal(bad.ok, false);
             assert.notEqual(bad.exit_code, 0);
             assert.match(bad.output, /missing\.js/);
+        });
+
+        await check('a passing check that prints more than the window keeps its head, its tail and whole characters', async () => {
+            const script = "process.stdout.write('FIRST LINE\\n' + 'é日'.repeat(120000)); console.log('\\nALL PASSED');";
+            fs.writeFileSync(path.join(dir, 'chatty.js'), script);
+            const r = await runCheck({ kind: 'command', value: 'node chatty.js' }, { cwd: dir });
+            assert.equal(r.ok, true, 'a long output is not a failure');
+            assert.equal(r.exit_code, 0);
+            assert.equal(r.timed_out, false);
+            assert.ok(r.output_bytes > MAX_OUTPUT);
+            assert.match(r.output, /^FIRST LINE/);
+            assert.match(r.output, /ALL PASSED\n$/);
+            assert.match(r.output, /bytes of output left out/);
+            assert.ok(!r.output.includes('\ufffd'), 'no character is cut in half');
+            assert.ok(Buffer.byteLength(r.output, 'utf8') <= MAX_OUTPUT);
+        });
+
+        await check('bounded() cuts a string at both ends on whole characters', async () => {
+            for (const size of [100, 101, 102, 103]) {
+                const out = bounded(`head${'日'.repeat(200)}tail`, size);
+                assert.ok(!out.includes('\ufffd'), `size ${size}`);
+                assert.match(out, /^head/);
+                assert.match(out, /tail$/);
+                assert.ok(Buffer.byteLength(out, 'utf8') <= size);
+            }
+            assert.equal(bounded('short', 100), 'short');
+        });
+
+        await check('a helper left running does not hold the check open, and is stopped and reported', async () => {
+            const started = Date.now();
+            const r = await runCheck({ kind: 'command', value: 'sleep 30 & echo $! > helper.pid; echo done' }, { cwd: dir });
+            assert.ok(Date.now() - started < 10_000, 'settled long before the helper or the time limit');
+            assert.equal(r.ok, true);
+            assert.equal(r.exit_code, 0);
+            assert.equal(r.stopped_leftovers, true);
+            assert.equal(r.output.trim(), 'done');
+            const pid = Number(fs.readFileSync(path.join(dir, 'helper.pid'), 'utf8'));
+            await new Promise((res) => setTimeout(res, 100));
+            assert.throws(() => process.kill(pid, 0), 'the helper is gone');
+        });
+
+        await check('a check past its time limit is a timeout, not an exit code, and keeps what it printed', async () => {
+            const r = await runCheck({ kind: 'command', value: 'echo started; sleep 30' }, { cwd: dir, timeoutMs: 300 });
+            assert.equal(r.ok, false);
+            assert.equal(r.timed_out, true);
+            assert.equal(r.exit_code, null);
+            assert.equal(r.output.trim(), 'started');
         });
 
         await check('a URL check passes only on a 2xx', async () => {

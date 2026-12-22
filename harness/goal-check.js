@@ -15,33 +15,105 @@
  * fails the check instead of hanging the run.
  */
 
-const { execFile } = require('child_process');
+const { spawn } = require('child_process');
+const { StringDecoder } = require('string_decoder');
 
 /** What a check's own output may take of the result channel: the verifier's evidence window is 256 KB. */
 const MAX_OUTPUT = 256 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
+/** How long a finished command's leftover helpers may hold its output open before they are stopped. */
+const DRAIN_MS = 2_000;
 
-/** A string cut to the evidence window, never split mid-character. */
-function bounded(value, max = MAX_OUTPUT) {
-    const text = typeof value === 'string' ? value : String(value == null ? '' : value);
-    const bytes = Buffer.from(text, 'utf8');
-    return bytes.length <= max ? text : bytes.subarray(0, max).toString('utf8');
+/**
+ * Output kept by bytes as a head and a tail (the start says what ran, the end says how it ended), with a marker for
+ * what was left out between them, and only whole characters on either side of a cut.
+ */
+function window(max = MAX_OUTPUT) {
+    const room = Math.max(2, max - 64);
+    const headMax = Math.floor(room / 2);
+    const tailMax = room - headMax;
+    let head = Buffer.alloc(0);
+    let tail = Buffer.alloc(0);
+    let bytes = 0;
+    return {
+        add(chunk) {
+            let c = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+            bytes += c.length;
+            if (head.length < headMax) {
+                const take = Math.min(headMax - head.length, c.length);
+                head = Buffer.concat([head, c.subarray(0, take)]);
+                c = c.subarray(take);
+            }
+            if (c.length) {
+                tail = Buffer.concat([tail, c]);
+                if (tail.length > tailMax) tail = tail.subarray(tail.length - tailMax);
+            }
+        },
+        get bytes() { return bytes; },
+        text() {
+            const start = new StringDecoder('utf8').write(head);   // holds back a character cut at the end
+            if (bytes <= head.length + tail.length) return start + tail.toString('utf8');
+            let from = 0;
+            while (from < 3 && from < tail.length && (tail[from] & 0xc0) === 0x80) from++;   // a character cut at the start
+            const omitted = bytes - head.length - tail.length + from;
+            return `${start}\n… ${omitted} bytes of output left out …\n${tail.subarray(from).toString('utf8')}`;
+        },
+    };
 }
 
-/** One command in the workspace. Rejects only on a check it could not start; a non-zero exit is an answer. */
-function command(value, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env } = {}) {
+/** A string cut to the evidence window: its head and tail, never split mid-character. */
+function bounded(value, max = MAX_OUTPUT) {
+    const text = typeof value === 'string' ? value : String(value == null ? '' : value);
+    if (Buffer.byteLength(text, 'utf8') <= max) return text;
+    const w = window(max);
+    w.add(text);
+    return w.text();
+}
+
+/**
+ * One command in the workspace. Rejects only on a check it could not start; a non-zero exit is an answer.
+ *
+ * The command leads its own process group, so the time limit stops everything it started. Its exit code is the answer
+ * however much it prints (output is kept as a bounded head and tail, never a reason to kill it), and a helper it left
+ * running cannot hold the check open past DRAIN_MS: it is stopped and the record says so.
+ */
+function command(value, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env, drainMs = DRAIN_MS } = {}) {
     return new Promise((resolve) => {
-        execFile('/bin/bash', ['-lc', value], {
-            cwd, timeout: timeoutMs, maxBuffer: MAX_OUTPUT * 2, env: { ...env, CI: '1', GIT_TERMINAL_PROMPT: '0' },
-        }, (err, stdout, stderr) => {
-            const out = `${String(stdout || '')}${String(stderr || '')}`;
-            const timedOut = !!(err && (err.killed || err.signal === 'SIGTERM'));
+        const group = process.platform !== 'win32';
+        const child = spawn('/bin/bash', ['-lc', value], {
+            cwd, env: { ...env, CI: '1', GIT_TERMINAL_PROMPT: '0' }, stdio: ['ignore', 'pipe', 'pipe'], detached: group, windowsHide: true,
+        });
+        const out = window();
+        const stop = () => { try { if (group) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); } catch { /* already gone */ } };
+        let timedOut = false;
+        let exit = null;
+        let leftover = false;
+        let settled = false;
+        let drain = null;
+        const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
+        const finish = (failure) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer); clearTimeout(drain);
+            child.stdout.destroy(); child.stderr.destroy();
+            const code = exit && typeof exit.code === 'number' ? exit.code : null;
+            const text = out.text();
             resolve({
-                ok: !err,
-                exit_code: err && typeof err.code === 'number' ? err.code : (err ? null : 0),
+                ok: !failure && !timedOut && code === 0,
+                exit_code: timedOut ? null : code,
                 timed_out: timedOut,
-                output: bounded(out.trim() ? out : (err ? String(err.message) : '(no output)')),
+                ...(leftover ? { stopped_leftovers: true } : {}),
+                output_bytes: out.bytes,
+                output: text.trim() ? text : (failure ? bounded(String(failure.message)) : timedOut ? 'the check timed out' : '(no output)'),
             });
+        };
+        child.stdout.on('data', (c) => out.add(c));
+        child.stderr.on('data', (c) => out.add(c));
+        child.on('error', (e) => finish(e));
+        child.on('close', () => finish());
+        child.on('exit', (code, signal) => {
+            exit = { code, signal };
+            drain = setTimeout(() => { leftover = true; stop(); finish(); }, timedOut ? 200 : drainMs);
         });
     });
 }
@@ -86,4 +158,4 @@ async function runCheck(check, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl 
     return { kind, value, ok: false, output: `unknown check kind ${JSON.stringify(kind)}`, at };
 }
 
-module.exports = { runCheck, bounded, MAX_OUTPUT, DEFAULT_TIMEOUT_MS };
+module.exports = { runCheck, command, bounded, window, MAX_OUTPUT, DEFAULT_TIMEOUT_MS, DRAIN_MS };
