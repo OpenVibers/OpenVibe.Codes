@@ -61,7 +61,8 @@ const task = (id, extra = {}) => ({ id, state: 'queued', priority: 3, agent: 'an
             exhausted: [agent('exhausted', [{ name: '5h', pct: 100, resets_at: inH(1) }, ok[1]]), /window of its plan is full/],
             stale: [agent('stale', at(ago(2))), /5h window was read 2 h ago: waiting for a fresh reading/],
             resent: [agent('resent', [ok[0], { ...ok[1], read_at: ago(3) }], { read_at: FRESH }), /week window was read 3 h ago/],
-            undated: [agent('undated', at(null)), /have not said when they read its 5h window/],
+            undated: [agent('undated', at(null)), /do not send when they read its plan yet \(an OpenVibe Link and OpenVibe\.Bot update carries it\)/],
+            halfdated: [agent('halfdated', [{ ...ok[0], read_at: null }, ok[1]]), /have not said when they read its 5h window/],
             malformed: [agent('malformed', at('yesterday')), /have not said when they read its 5h window/],
             future: [agent('future', at(inH(1))), /5h window has a reading time in the future/],
             noreset: [agent('noreset', [{ name: '5h', pct: 62 }, ok[1]]), /5h window is 62% used and reports no reset time/],
@@ -203,6 +204,69 @@ const task = (id, extra = {}) => ({ id, state: 'queued', priority: 3, agent: 'an
         const second = (await s5.list(PERSON)).find((x) => x.agent === 'codex');
         assert.equal(second.state, 'queued');
         assert.match(second.note, /not started: its 5h window was due to reset 5 min ago/);
+    });
+
+    await check('a fleet as Bot reports it today (no reading times) starts nothing and says why, not that the reading is old', async () => {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AG';
+        // Bot's server/fleet.js keeps name/used/limit/resets_at of each window, and the Link's FleetWindow the same: no read_at.
+        const bot = async () => ({ ok: true, status: 200, json: async () => ({ machines: [
+            { id: 'dev_laptop', node_id: 'lnk_laptop', name: 'laptop', online: true, fleet_at: FRESH, fleet: [
+                { agent: 'codex', installed: true, signed_in: true, windows: [{ name: '5h', used: 10, limit: 100, resets_at: inH(2) }, { name: 'week', used: 20, limit: 100, resets_at: inH(9) }] },
+            ] },
+        ] }) });
+        const fleet3 = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log: { warn() {} }, now: () => NOW, fetchImpl: bot, balance: async () => ({}) });
+        await fleet3.refresh(PERSON, 'tok');
+        const told = [];
+        const s6 = createSpare({ store, fleet: fleet3, tasks: fakeTasks, notify: { async push(n) { told.push(n); return { sent: true }; } }, log: { warn() {}, info() {} }, now: () => NOW });
+        await s6.saveSettings(PERSON, { enabled: true }, { project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2AB' });
+        await s6.add(PERSON, { prompt: 'Tidy the docs', repo: 'OpenVibers/OpenVibe.Codes' });
+        await s6.tick();
+        assert.equal(started.filter((x) => x.subject === PERSON).length, 0, 'a heartbeat time is no reading time: nothing starts');
+        assert.equal(told.filter((n) => n.subject === PERSON).length, 0, 'and nobody is nudged');
+        const v = await s6.view(PERSON);
+        assert.match(v.agents[0].why, /do not send when they read its plan yet/);
+        assert.deepEqual(v.agents[0].windows.map((w) => [w.name, w.used_pct, w.read_at]), [['5h', 10, null], ['week', 20, null]], 'the meters still show the reading');
+    });
+
+    await check('each start rechecks busy and the fleet: an agent that turns busy or goes offline during an earlier start does not start', async () => {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AH';
+        const up = { codex: true };
+        const rows = () => [
+            agent('claude-code', [{ name: '5h', pct: 10, resets_at: inH(1) }]),
+            agent('codex', [{ name: '5h', pct: 10, resets_at: inH(2) }]),
+            agent('opencode', [{ name: '5h', pct: 10, resets_at: inH(3) }]),
+        ].map((a) => (a.agent === 'codex' && !up.codex ? { ...a, signed_in_windows: [] } : a));
+        // Accepting the first task: codex goes offline (its machine leaves), and something of the person's starts on opencode.
+        const busyMaker = { async start(x) {
+            const r = await fakeTasks.start(x);
+            if (x.args.agent === 'claude-code') {
+                up.codex = false;
+                await store.db.exec('INSERT INTO run_tasks (id, subject, project_id, repo, prompt, agent, state, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)', [store.newId('tsk'), PERSON, 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2AB', 'https://github.com/OpenVibers/OpenVibe.Codes', 'mine', 'opencode', 'running', NOW]);
+            }
+            return r;
+        }, async latestProject() { return null; } };
+        const s7 = createSpare({ store, fleet: { async agents(subject) { return subject === PERSON ? rows() : []; } }, tasks: busyMaker, log: { warn() {}, info() {} }, now: () => NOW });
+        await s7.saveSettings(PERSON, { enabled: true, max_running: 3 }, { project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2AB' });
+        await s7.add(PERSON, { prompt: 'First', repo: 'OpenVibers/OpenVibe.Codes', agent: 'claude-code' });
+        await s7.add(PERSON, { prompt: 'Second', repo: 'OpenVibers/OpenVibe.Codes', agent: 'codex' });
+        await s7.add(PERSON, { prompt: 'Third', repo: 'OpenVibers/OpenVibe.Codes', agent: 'opencode' });
+        const before = started.length;
+        await s7.tick();
+        assert.deepEqual(started.slice(before).filter((x) => x.subject === PERSON).map((x) => x.agent), ['claude-code'], 'only the first; the others changed under it');
+        const list = await s7.list(PERSON);
+        assert.equal(list.find((x) => x.agent === 'claude-code').state, 'running', 'the first start itself went through');
+        assert.match(list.find((x) => x.agent === 'codex').note, /not started: its plan reports no window with a reset time/, 'offline: no reading from a machine that could take it');
+        assert.match(list.find((x) => x.agent === 'opencode').note, /not started: it is working on something of yours/, 'busy now');
+    });
+
+    await check('the meters show every reading the fleet holds, also a signed-out or offline machine\'s; the plan still ignores them', async () => {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AJ';
+        const row = { ...agent('codex', [{ name: 'week', pct: 40, resets_at: inH(5) }]), signed_in_windows: [] };
+        const s8 = createSpare({ store, fleet: { async agents(subject) { return subject === PERSON ? [row] : []; } }, tasks: fakeTasks, log: { warn() {}, info() {} }, now: () => NOW });
+        const v = await s8.view(PERSON);
+        assert.deepEqual(v.agents[0].windows, [{ name: 'week', used_pct: 40, resets_at: inH(5), read_at: FRESH }], 'the offline machine\'s reading is on the page');
+        assert.equal(v.agents[0].take, false);
+        assert.match(v.agents[0].why, /no window with a reset time/, 'but it is not what the plan reads');
     });
 
     await check('the view says per agent what it has left and why it would or would not take a task', async () => {

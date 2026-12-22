@@ -90,6 +90,33 @@ const answer = (doc) => ({ ok: true, status: 200, json: async () => doc });
             assert.ok(!('read_at' in codex), 'no row-wide reading time from the heartbeat');
         });
 
+        await check('merging machines: a stale fuller reading never masks a fresh emptier one; among fresh ones the fullest wins', async () => {
+            const { mergeWindows } = require('../server/domain/fleet');
+            const at = (minutes) => new Date(NOW - minutes * 60e3).toISOString();
+            const w = (pct, readAt, extra = {}) => ({ name: 'week', used: pct, limit: 100, pct, resets_at: RESET, read_at: readAt, ...extra });
+            assert.equal(mergeWindows([[w(100, at(180))], [w(10, at(1))]], NOW)[0].pct, 10, 'a 3 h old full reading does not hide a fresh one');
+            assert.equal(mergeWindows([[w(10, at(1))], [w(100, at(180))]], NOW)[0].pct, 10, 'whatever the order');
+            assert.equal(mergeWindows([[w(100, null)], [w(10, at(1))]], NOW)[0].pct, 10, 'nor an undated one');
+            assert.equal(mergeWindows([[w(100, at(1), { resets_at: new Date(NOW - 60e3).toISOString() })], [w(10, at(2))]], NOW)[0].pct, 10, 'nor one past its reset');
+            assert.equal(mergeWindows([[w(5, at(180))], [w(90, at(1))]], NOW)[0].pct, 90, 'nor does a stale empty one hide a fresh full one');
+            assert.equal(mergeWindows([[w(40, at(2))], [w(90, at(1))]], NOW)[0].pct, 90, 'two fresh readings (two accounts): the fullest');
+            assert.equal(mergeWindows([[w(90, null)], [w(40, null)]], NOW)[0].pct, 90, 'two undated ones: the fullest, as before');
+
+            // Through the fleet: two online, signed-in machines; the laptop's Link keeps resending a 3 h old full reading.
+            const fleet = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log, now: () => NOW, fetchImpl: async () => machines([
+                { id: 'dev_ada_laptop', node_id: 'lnk_ada', name: 'ada-laptop', online: true, fleet_at: new Date(NOW).toISOString(), fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: 'week', used: 100, limit: 100, resets_at: RESET, read_at: at(180) }] },
+                ] },
+                { id: 'dev_ada_desk', node_id: 'lnk_desk', name: 'ada-desk', online: true, fleet_at: new Date(NOW).toISOString(), fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: 'week', used: 10, limit: 100, resets_at: RESET, read_at: at(1) }] },
+                ] },
+            ]) });
+            await fleet.refresh(SUBJECT, 'tok');
+            const codex = (await fleet.agents(SUBJECT, null)).find((r) => r.agent === 'codex');
+            assert.deepEqual(codex.signed_in_windows.map((x) => [x.pct, x.read_at]), [[10, at(1)]], 'the plan reads the fresh desk');
+            assert.deepEqual(codex.windows.map((x) => x.pct), [10], 'and the page shows it');
+        });
+
         await check('roadFacts: the fleet as the coding ladder\'s facts; roads picks the agent with room, signed in, online', async () => {
             const { roadFacts } = require('../server/domain/fleet');
             const roads = require('openvibe-sdk/agents/roads');

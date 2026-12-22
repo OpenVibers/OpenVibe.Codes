@@ -55,14 +55,37 @@ function windowOf(w) {
     return { name: name || 'window', used, limit, pct: pct == null ? null : Math.round(pct), resets_at: iso(w.resets_at ?? w.reset_at ?? w.resets), read_at: iso(w.read_at) };
 }
 
-/** The windows of one agent, merged across machines by name: the fullest reading wins (a stale machine never hides one). */
-function mergeWindows(lists) {
+// How old a plan reading may be and still say what is left now (W3-USAGE-04): the spare planner refreshes the fleet every
+// 10 minutes (refreshAsService) and the machine's usage cache keeps an answer 10 minutes (engine/usage.js TTL_MS).
+const READING_MAX_AGE_MS = 30 * 60_000;
+// How far ahead of Codes' clock a machine's reading time may be (clock skew); anything further is not a real time.
+const READ_SKEW_MS = 60_000;
+
+/** Whether a window's reading is known and fresh at `now`: it says when it was read, that time is readable, not in the
+ *  future and at most READING_MAX_AGE_MS old, and the window has not reset since (a reading past its reset is unknown). */
+function freshWindow(w, now) {
+    if (!w || typeof w.read_at !== 'string') return false;
+    const at = Date.parse(w.read_at);
+    if (!Number.isFinite(at) || at - now > READ_SKEW_MS || now - at > READING_MAX_AGE_MS) return false;
+    return !(w.resets_at && !(Date.parse(w.resets_at) > now));
+}
+
+/** The windows of one agent, merged across machines by name. A known, fresh reading beats one that is not (a stale or
+ *  undated reading, however full, never hides a fresh one, nor a stale empty one a fresh full one); among readings
+ *  equally fresh the fullest wins (a machine never hides a fuller account), then the newest. */
+function mergeWindows(lists, now = Date.now()) {
     const by = new Map();
+    const rank = (w) => [freshWindow(w, now) ? 1 : 0, w.pct ?? -1, Date.parse(w.read_at || '') || 0];
+    const better = (a, b) => {
+        const [x, y] = [rank(a), rank(b)];
+        for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] > y[i];
+        return false;
+    };
     for (const list of lists) {
         for (const w of list || []) {
             if (!w) continue;
             const seen = by.get(w.name);
-            if (!seen || (w.pct ?? -1) > (seen.pct ?? -1)) by.set(w.name, w);
+            if (!seen || better(w, seen)) by.set(w.name, w);
         }
     }
     return [...by.values()];
@@ -217,7 +240,7 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
 
     /**
      * Per harness id, the best state across the person's machines — what the router reads. An agent is usable when at
-     * least one machine has it installed and signed in with room; its windows are the fullest reading across machines.
+     * least one machine has it installed and signed in with room; its windows are the freshest, then fullest, reading across machines.
      * A pay-per-token agent also carries its balance, when one was read: an agent whose money is nearly gone may not
      * take a job (the router's rule), so the reading belongs with the rest of its state.
      */
@@ -242,8 +265,8 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             }
         }
         for (const [agent, row] of Object.entries(out)) {
-            row.windows = mergeWindows(row._lists);
-            row.signed_in_windows = mergeWindows(row._ready);
+            row.windows = mergeWindows(row._lists, now());
+            row.signed_in_windows = mergeWindows(row._ready, now());
             row.machine = row._best || (row.machines[0] && row.machines[0].machine) || null;
             const account = money[agent];
             row.balance_usd = account ? account.usd : null;
@@ -326,4 +349,4 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
     return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
 }
 
-module.exports = { createFleet, stateOf, windowOf, mergeWindows, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
+module.exports = { createFleet, stateOf, windowOf, mergeWindows, freshWindow, READING_MAX_AGE_MS, READ_SKEW_MS, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
