@@ -39,6 +39,13 @@ function mcpJson(root, server, extra) {
 // Strict code mode: the agent's own file and shell tools, which only its script reaches (through ov_code's tools).
 const CODE_MODE_OFF = ['Read', 'Edit', 'MultiEdit', 'Write', 'Grep', 'Glob', 'Bash', 'NotebookEdit'];
 
+// These adapters prepare project files before creating their process iterator. Do not stage them for an aborted task.
+function abortedCli(name) {
+    const iterator = (async function* done() { yield ev.result({ ok: false, text: `${name} was stopped`, tree_stopped: true }); }());
+    iterator.cancel = () => {};
+    return iterator;
+}
+
 /** A parser that reads JSON lines, hands each object to onEvent, and ends the run with exactly one result. */
 function jsonLines(agent, onEvent, onEnd) {
     let sawResult = false;
@@ -109,7 +116,7 @@ const claudeCode = {
             if (o.type === 'result') { emit({ ...o, result: ev.scrub(o.result || '') }); return; }
             if (o.type === 'assistant' || o.type === 'user') emit(o);
         });
-        return spawnAgent({ cmd: this.bin, args, cwd: t.cwd, env, timeoutMs: t.timeoutMs, signal: t.signal, parser });
+        return spawnAgent({ name: this.name, cmd: this.bin, args, cwd: t.cwd, env, timeoutMs: t.timeoutMs, signal: t.signal, parser });
     },
 };
 
@@ -187,7 +194,7 @@ const codex = {
             emit(ev.result({ ok, text: ok ? st.lastText : (st.failed || exitReason(info, 'Codex')), sessionId: st.sessionId, model: t.model, startedAt, turns: st.turns || 0,
                 usage: ev.usage({ input: u.input - u.cached, cacheRead: u.cached, output: u.output }) }));
         });
-        return spawnAgent({ cmd: this.bin, args, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser });
+        return spawnAgent({ name: this.name, cmd: this.bin, args, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser });
     },
 };
 
@@ -205,6 +212,7 @@ const opencode = {
     // --auto approves every tool, the shell included: there is no edits-only mode (harness/index.js unattended()).
     editsOnly: false,
     start(t, ctx = {}) {
+        if (t.signal?.aborted) return abortedCli(this.name);
         const args = ['run', '--format', 'json'];
         if (unattended(t)) args.push('--auto');
         if (t.model) args.push('-m', t.model);
@@ -271,7 +279,7 @@ const opencode = {
                 usage: ev.usage({ input: u.input, output: u.output, cacheRead: u.read, cacheWrite: u.write }) }));
         });
         const env = configFile ? { ...(ctx.env || {}), OPENCODE_CONFIG: configFile } : ctx.env;
-        return spawnAgent({ cmd: this.bin, args, cwd: t.cwd, env, timeoutMs: t.timeoutMs, signal: t.signal, parser });
+        return spawnAgent({ name: this.name, cmd: this.bin, args, cwd: t.cwd, env, timeoutMs: t.timeoutMs, signal: t.signal, parser });
     },
 };
 
@@ -282,6 +290,7 @@ const commandCode = {
     // --yolo approves everything: there is no edits-only mode (harness/index.js unattended()).
     editsOnly: false,
     start(t, ctx = {}) {
+        if (t.signal?.aborted) return abortedCli(this.name);
         const cmo = codeModeOf(t);
         if (cmo && t.cwd) cmo.restores.push(mcpJson(t.cwd, cmo.server, { transport: 'stdio', enabled: true }));
         const args = [`--print=${cmCodeMode.withHint(cmo, t.prompt, false)}`, '--output-format', 'json', '--skip-onboarding', '--no-auto-update', '-t'];
@@ -313,7 +322,7 @@ const commandCode = {
             else if (['tool_denied', 'tool_failed', 'tool_error', 'tool_cancelled'].includes(e.type)) emit(ev.toolResult(e.toolCallId, e.type === 'tool_denied' ? 'denied by the permission level' : String(e.error || e.message || e.type), true));
             else if (e.type === 'error' || e.type === 'run_error') emit(ev.error(typeof (e.message || e.error) === 'object' ? JSON.stringify(e.message || e.error) : String(e.message || e.error || 'unknown')));
         });
-        return spawnAgent({ cmd: this.bin, args, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser });
+        return spawnAgent({ name: this.name, cmd: this.bin, args, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser });
     },
 };
 
@@ -338,7 +347,7 @@ const aider = {
                 emit(ev.result({ ok: info.code === 0 && !!out, text: info.code === 0 && out ? out.slice(-2000) : exitReason(info, 'Aider'), model: t.model, startedAt }));
             },
         };
-        return spawnAgent({ cmd: this.bin, args, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser });
+        return spawnAgent({ name: this.name, cmd: this.bin, args, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser });
     },
 };
 
@@ -401,7 +410,7 @@ const minimaxCode = {
             const why = st.failed || (bad ? `MiniMax Code stopped with the status ${st.status}` : null) || exitReason(info, 'MiniMax Code');
             emit(ev.result({ ok, text: ok ? text : why, sessionId: st.sessionId, model: t.model, startedAt }));
         });
-        return spawnAgent({ cmd: this.bin, args, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser, stdin: t.prompt });
+        return spawnAgent({ name: this.name, cmd: this.bin, args, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser, stdin: t.prompt });
     },
 };
 
@@ -418,6 +427,7 @@ const muse = {
         } catch { return { available: false, reason: 'sign in with your Muse plan (`muse login`)' }; }
     },
     start(t, ctx = {}) {
+        if (t.signal?.aborted) return abortedCli(this.name);
         const cmo = codeModeOf(t);
         if (cmo && t.cwd) cmo.restores.push(mcpJson(t.cwd, cmo.server, {}));
         if (cmo) t = { ...t, prompt: cmCodeMode.withHint(cmo, t.prompt, false) };
@@ -435,7 +445,7 @@ const muse = {
             const ok = !st.failed && !!st.lastText && info.code === 0;
             emit(ev.result({ ok, text: ok ? st.lastText : (st.failed || exitReason(info, 'Muse Code')), sessionId: st.sessionId, model: t.model, startedAt, usage: st.usage }));
         });
-        return spawnAgent({ cmd: this.bin, args, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser, stdin: t.prompt });
+        return spawnAgent({ name: this.name, cmd: this.bin, args, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser, stdin: t.prompt });
     },
 };
 
@@ -487,7 +497,7 @@ const antigravity = {
             emit(ev.result({ ok: !!final && !st.failed && info.code === 0, text: st.failed || final || exitReason(info, 'Antigravity CLI'), sessionId: st.sessionId, model: t.model, startedAt, turns: st.turns || 0,
                 usage: ev.usage({ input: u.input_tokens, output: u.output_tokens, cacheRead: u.cache_read_input_tokens, cacheWrite: 0 }) }));
         });
-        return spawnAgent({ cmd: this.bin, args: built.argv, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser, stdin: built.stdin });
+        return spawnAgent({ name: this.name, cmd: this.bin, args: built.argv, cwd: t.cwd, env: ctx.env, timeoutMs: t.timeoutMs, signal: t.signal, parser, stdin: built.stdin });
     },
 };
 
@@ -551,7 +561,7 @@ const claudeOther = {
             const ok = info.code === 0 && !!text;
             emit(ev.result({ ok, text: ok ? text : exitReason(info, 'Claude Code'), sessionId: st.sessionId, model: st.model || model, startedAt }));
         });
-        return spawnAgent({ cmd: this.bin, args, cwd: t.cwd, env: childEnv, timeoutMs: t.timeoutMs, signal: t.signal, parser, stdin: t.prompt });
+        return spawnAgent({ name: this.name, cmd: this.bin, args, cwd: t.cwd, env: childEnv, timeoutMs: t.timeoutMs, signal: t.signal, parser, stdin: t.prompt });
     },
 };
 
