@@ -5,22 +5,56 @@
  * matrix, model or harness they belong to. An admitted matrix starts what fits now; the rest of its cells wait in
  * codes_bench_waiting and start, oldest first, as the person's earlier benchmark tasks end.
  *
- *   admit({ subject, project, via, session, cells: [{ args, actorRef }] }) → { started: [rows], waiting }
- *   drain(subject) → rows started    (also run on every benchmark task's end, and at boot for every waiting person)
+ *   admit({ subject, project, via, session, cells: [{ args, actorRef }], key, dailyCap })
+ *       → { session, replay, started: [rows], counts }   (a known key answers its first matrix, admitting nothing)
+ *   counts(subject, session) → { total, running, ended, waiting } of one matrix
+ *   drain(subject) → rows started    (also run on every benchmark task's end, and from a sweep for every waiting person)
  *   waiting(subject) → how many cells are waiting
  *
- * One Codes process starts a person's benchmark tasks one step at a time (a chain per person), so two tasks ending at
- * once never start more than the free slots.
+ * The slots are one durable reservation shared by every Codes process and every path that makes a benchmark task live:
+ * the person's lock (a transaction-scoped advisory lock, slots.lock) is held while the live benchmark tasks and the
+ * cells being handed off are counted (slots.active) and the next one is claimed, and run-tasks' continueTask takes the
+ * same lock and count before it carries a benchmark task on. A cell is never deleted to start it: it is claimed, its
+ * task is started with the idempotency key bench:<cell id>, and then the cell records the task. A claim left by an
+ * interrupted process is taken over after CLAIM_MS, and the key finds the task it may already have started, so a cell
+ * starts exactly once. A cell erased (the person's account) while it was handed off stops the task it started.
  */
 const ACTIVE_LIMIT = 3;
 const ACTIVE_STATES = ['queued', 'placed', 'running'];
+const TERMINAL_STATES = ['succeeded', 'failed', 'cancelled', 'expired'];
+/** A hand-off not finished in this long was interrupted (a start takes seconds): another worker takes the cell over. */
+const CLAIM_MS = 10 * 60_000;
+/** A started cell's row is kept this long, without its prompt: its request key answers a retried request. */
+const KEEP_MS = 24 * 60 * 60_000;
+const DAY_MS = 86_400_000;
 const object = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
+const cellKey = (id) => `bench:${id}`;
 
-function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT }) {
+/** The person's benchmark lock, for the rest of the caller's transaction. */
+async function lock(db, subject) {
+    await db.exec("SELECT pg_advisory_xact_lock(hashtext('codes.bench'), hashtext($1))", [String(subject)]);
+}
+
+/**
+ * The person's slots in use: their live benchmark tasks, and the cells being handed off whose task does not exist yet.
+ * Read under lock() so the count and what the caller then makes live are one step.
+ */
+async function active(db, subject) {
+    return Number(await db.value(
+        `SELECT ((SELECT COUNT(*) FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND state = ANY($2))
+            + (SELECT COUNT(*) FROM codes_bench_waiting w WHERE w.subject = $1 AND w.task_id IS NULL AND w.claim IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM run_tasks r WHERE r.subject = w.subject AND r.idempotency_key = 'bench:' || w.id)))::int AS n`,
+        [subject, ACTIVE_STATES]));
+}
+
+/** Cells not yet started: waiting, or claimed by a hand-off that has not made the task yet. */
+const NOT_STARTED = `w.task_id IS NULL AND NOT EXISTS (SELECT 1 FROM run_tasks r WHERE r.subject = w.subject AND r.idempotency_key = 'bench:' || w.id)`;
+
+function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, claimMs = CLAIM_MS }) {
     const db = store.db;
     const chains = new Map();
 
-    /** Run fn after the person's earlier queue steps; a failed step never blocks the next. */
+    /** Run fn after this process's earlier steps for the person (fewer lock waits); a failed step never blocks the next. */
     function serial(subject, fn) {
         const before = chains.get(subject) || Promise.resolve();
         const step = before.catch(() => {}).then(fn);
@@ -30,58 +64,136 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT })
         return step;
     }
 
-    async function active(subject) {
-        return Number(await db.value(
-            "SELECT COUNT(*)::int AS n FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND state = ANY($2)",
-            [subject, ACTIVE_STATES]));
-    }
-
     async function waiting(subject) {
-        return Number(await db.value('SELECT COUNT(*)::int AS n FROM codes_bench_waiting WHERE subject = $1', [subject]));
+        return Number(await db.value(`SELECT COUNT(*)::int AS n FROM codes_bench_waiting w WHERE w.subject = $1 AND ${NOT_STARTED}`, [subject]));
     }
 
-    async function startOne(subject, cell) {
-        return tasks.start({ subject, project: cell.project, args: cell.args, via: cell.via, actorRef: cell.actorRef });
+    /** One matrix's cells: how many there are, live, ended and not yet started. running + ended + waiting = total. */
+    async function counts(subject, session) {
+        const row = await db.one(`SELECT
+                (SELECT COUNT(*)::int FROM codes_bench_waiting w WHERE w.subject = $1 AND w.session = $2) AS cells,
+                (SELECT COUNT(*)::int FROM codes_bench_waiting w WHERE w.subject = $1 AND w.session = $2 AND ${NOT_STARTED}) AS waiting,
+                (SELECT COUNT(*)::int FROM run_tasks WHERE subject = $1 AND actor_ref->'bench'->>'session' = $2 AND state = ANY($3)) AS running,
+                (SELECT COUNT(*)::int FROM run_tasks WHERE subject = $1 AND actor_ref->'bench'->>'session' = $2 AND state = ANY($4)) AS ended`,
+        [subject, String(session), ACTIVE_STATES, TERMINAL_STATES]);
+        const running = Number(row.running);
+        const ended = Number(row.ended);
+        const left = Number(row.waiting);
+        return { total: Math.max(Number(row.cells), running + ended + left), running, ended, waiting: left };
     }
 
-    /** Start waiting cells while the person has a free slot. Caller holds the person's chain. */
+    /** The task a cell started, if it got that far (by its key; only a benchmark task of the person). */
+    function taskOf(subject, id) {
+        return db.maybe("SELECT * FROM run_tasks WHERE subject = $1 AND idempotency_key = $2 AND actor_ref ? 'bench' ORDER BY created_at, id LIMIT 1", [subject, cellKey(id)]);
+    }
+
+    /**
+     * Under the person's lock: take over a cell whose hand-off was interrupted (its slot is already counted), or claim
+     * the oldest waiting cell when a slot is free. Null when there is nothing to start now.
+     */
+    function claimNext(subject, token) {
+        return store.tx(async () => {
+            await lock(db, subject);
+            const now = store.now();
+            const stale = await db.maybe(`SELECT id FROM codes_bench_waiting WHERE subject = $1 AND task_id IS NULL AND claim IS NOT NULL AND claimed_at < $2
+                ORDER BY created_at, n, id LIMIT 1`, [subject, now - claimMs]);
+            let id = stale && stale.id;
+            if (!id) {
+                if (await active(db, subject) >= limit) return null;
+                const next = await db.maybe(`SELECT id FROM codes_bench_waiting w WHERE w.subject = $1 AND w.claim IS NULL AND ${NOT_STARTED}
+                    ORDER BY w.created_at, w.n, w.id LIMIT 1`, [subject]);
+                id = next && next.id;
+            }
+            if (!id) return null;
+            return db.one('UPDATE codes_bench_waiting SET claim = $2, claimed_at = $3 WHERE id = $1 RETURNING *', [id, token, now]);
+        });
+    }
+
+    /** Start the claimed cell's task, or find the one an interrupted hand-off already started. */
+    async function handOff(subject, cell) {
+        const seen = await taskOf(subject, cell.id);
+        if (seen) return seen;
+        try {
+            return await tasks.start({ subject, project: cell.project_id, args: object(cell.args), via: cell.via, key: cellKey(cell.id), actorRef: object(cell.actor_ref) });
+        } catch (e) {
+            // Another worker took the cell over and started it first: the key let one task in, and this is it.
+            const raced = e && e.code === '23505' ? await taskOf(subject, cell.id) : null;
+            if (raced) return raced;
+            throw e;
+        }
+    }
+
+    /** Start waiting cells while the person has a free slot. Never throws: a cell that could not start waits on. */
     async function fill(subject) {
         const started = [];
-        let free = limit - await active(subject);
-        while (free > 0) {
-            const row = await db.maybe(
-                'DELETE FROM codes_bench_waiting WHERE id = (SELECT id FROM codes_bench_waiting WHERE subject = $1 ORDER BY created_at, n LIMIT 1) RETURNING *',
-                [subject]);
-            if (!row) break;
+        for (;;) {
+            const token = store.newId('bcl');
+            const cell = await claimNext(subject, token);
+            if (!cell) break;
             let task;
             try {
-                task = await startOne(subject, { project: row.project_id, via: row.via, args: object(row.args), actorRef: object(row.actor_ref) });
+                task = await handOff(subject, cell);
             } catch (e) {
-                // Not started: the cell goes back to the front of the line for the next try.
-                await db.exec(`INSERT INTO codes_bench_waiting (id, subject, session, project_id, via, args, actor_ref, n, created_at)
-                    VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9)`,
-                [row.id, row.subject, row.session, row.project_id, row.via, JSON.stringify(object(row.args)), JSON.stringify(object(row.actor_ref)), row.n, row.created_at]);
-                throw e;
+                // Not started: the cell keeps its place at the front of the line for the next end or sweep.
+                await db.exec('UPDATE codes_bench_waiting SET claim = NULL, claimed_at = NULL WHERE id = $1 AND claim = $2 AND task_id IS NULL', [cell.id, token]);
+                log.warn(`[Codes] a waiting benchmark task did not start: ${String(e && e.message).slice(0, 200)}`);
+                break;
+            }
+            // The cell records its task and lets go of its prompt; the row stays a day for a retried request.
+            const kept = await db.maybe(`UPDATE codes_bench_waiting SET task_id = $2, claim = NULL, claimed_at = NULL, args = '{}'::jsonb, actor_ref = '{}'::jsonb
+                WHERE id = $1 RETURNING id`, [cell.id, task.id]);
+            if (!kept) {
+                // The person's account was erased while the cell was handed off: nothing of theirs runs on.
+                if (!TERMINAL_STATES.includes(task.state)) await tasks.stopTask(task).catch(() => {});
+                log.warn(`[Codes] a benchmark cell was erased while it started: task ${task.id} stopped`);
+                continue;
             }
             started.push(task);
-            // A cell that could not start ended at once: its slot is still free.
-            if (ACTIVE_STATES.includes(task.state)) free--;
         }
         return started;
     }
 
-    function admit({ subject, project, via = null, session, cells }) {
+    /** The answer a known Idempotency-Key gets: its first matrix, or null. */
+    async function replay(subject, key) {
+        if (!key) return null;
+        const row = await db.maybe('SELECT session FROM codes_bench_waiting WHERE subject = $1 AND request_key = $2 ORDER BY created_at, n LIMIT 1', [subject, key]);
+        return row ? row.session : null;
+    }
+
+    /** Benchmark tasks the person started today plus the cells still waiting: what the daily cap counts. */
+    async function usedToday(subject, now) {
+        const today = now - (now % DAY_MS);
+        return Number(await db.value("SELECT COUNT(*)::int AS n FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND created_at >= $2", [subject, today]))
+            + await waiting(subject);
+    }
+
+    /**
+     * Admit a matrix: under the person's lock, a known key answers its first matrix; otherwise the daily cap is checked
+     * against what is already started or waiting and every cell is written, in one transaction. Then what fits starts.
+     */
+    function admit({ subject, project, via = null, session, cells, key = null, dailyCap = null }) {
         return serial(subject, async () => {
             const at = store.now();
-            await store.tx(async () => {
-                for (let n = 0; n < cells.length; n++) {
-                    await db.exec(`INSERT INTO codes_bench_waiting (id, subject, session, project_id, via, args, actor_ref, n, created_at)
-                        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9)`,
-                    [store.newId('bwt'), subject, String(session), project, via, JSON.stringify(cells[n].args), JSON.stringify(cells[n].actorRef), n, at]);
+            const admitted = await store.tx(async () => {
+                await lock(db, subject);
+                const known = await replay(subject, key);
+                if (known) return { session: known, replay: true };
+                if (dailyCap != null && await usedToday(subject, at) + cells.length > dailyCap) {
+                    throw Object.assign(new Error(`The daily benchmark task cap is ${dailyCap}.`), { code: 'codes.bench_daily_limit', status: 429 });
                 }
+                for (let n = 0; n < cells.length; n++) {
+                    await db.exec(`INSERT INTO codes_bench_waiting (id, subject, session, project_id, via, request_key, args, actor_ref, n, created_at)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10)`,
+                    [store.newId('bwt'), subject, String(session), project, via, key, JSON.stringify(cells[n].args), JSON.stringify(cells[n].actorRef), n, at]);
+                }
+                return { session: String(session), replay: false };
             });
-            const started = await fill(subject);
-            return { started, waiting: await waiting(subject) };
+            // Admitted is durable from here: a start that fails leaves its cell waiting for the next end or sweep.
+            let started = [];
+            if (!admitted.replay) {
+                try { started = await fill(subject); } catch (e) { log.warn(`[Codes] waiting benchmark tasks did not start: ${String(e && e.message).slice(0, 200)}`); }
+            }
+            return { session: admitted.session, replay: admitted.replay, started, counts: await counts(subject, admitted.session).catch(() => null) };
         });
     }
 
@@ -95,12 +207,14 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT })
         drain(row.subject).catch((e) => log.warn(`[Codes] waiting benchmark tasks did not start: ${String(e && e.message).slice(0, 200)}`));
     }
 
+    /** The sweep: start what waits (also after a restart or an interrupted hand-off) and forget day-old started cells. */
     async function drainAll() {
-        const rows = await db.many('SELECT DISTINCT subject FROM codes_bench_waiting');
+        await db.exec('DELETE FROM codes_bench_waiting WHERE task_id IS NOT NULL AND created_at < $1', [store.now() - KEEP_MS]);
+        const rows = await db.many('SELECT DISTINCT subject FROM codes_bench_waiting WHERE task_id IS NULL');
         for (const r of rows) await drain(r.subject).catch((e) => log.warn(`[Codes] waiting benchmark tasks did not start: ${String(e && e.message).slice(0, 200)}`));
     }
 
-    return { admit, drain, drainAll, onTaskEnded, waiting, active, limit };
+    return { admit, replay, counts, drain, drainAll, onTaskEnded, waiting, active: (subject) => active(db, subject), limit };
 }
 
-module.exports = { createBenchQueue, ACTIVE_LIMIT };
+module.exports = { createBenchQueue, ACTIVE_LIMIT, CLAIM_MS, slots: { lock, active, limit: ACTIVE_LIMIT } };

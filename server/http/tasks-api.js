@@ -670,6 +670,12 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         if (!user.ok || user.claims.subject_id !== p.subject) return problem(req, res, 403, 'codes.bench_subject_mismatch', 'The signed-in person must match X-OV-Subject.');
         if (!benchTokens) return problem(req, res, 503, 'codes.bench_unconfigured', 'Codes has no Network client credentials for Bench.');
         const b = req.body || {};
+        // A retried request (Bench's answer was lost) names the same Idempotency-Key: it gets its first matrix back,
+        // and nothing more is admitted.
+        const requestKey = String(req.get('idempotency-key') || (typeof b.idempotency_key === 'string' ? b.idempotency_key : '') || '');
+        if (requestKey && !/^[A-Za-z0-9._:~-]{8,200}$/.test(requestKey)) return problem(req, res, 422, 'codes.bench_invalid', 'Idempotency-Key is 8 to 200 letters, digits or ._:~-');
+        const known = requestKey ? await benchLine.replay(p.subject, requestKey) : null;
+        if (known) return res.status(200).json(await benchAnswer(p.subject, known, { created: false }));
         const models = Array.isArray(b.models) ? b.models.map(String) : [];
         const requestedHarnesses = Array.isArray(b.harnesses) ? b.harnesses.map(String) : [];
         const repeat = Number(b.repeat);
@@ -695,7 +701,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const total = matrix.length;
         if (total > config.bench.maxMatrixSize) return problem(req, res, 422, 'codes.bench_matrix_too_large', `This matrix has ${total} tasks; the limit is ${config.bench.maxMatrixSize}.`);
         // At most three of the person's benchmark tasks run at once (benchLine): the rest of the matrix waits its
-        // turn, and the tasks still waiting count toward the daily cap as if they had started today.
+        // turn, and the tasks still waiting count toward the daily cap as if they had started today. This early check
+        // spares Network a project call; the cap itself is checked again under the person's lock when it is admitted.
         const today = store.now() - (store.now() % 86400000);
         const daily = Number(await db.value("SELECT COUNT(*)::int AS n FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND created_at >= $2", [p.subject, today]))
             + await benchLine.waiting(p.subject);
@@ -734,14 +741,26 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
                 actorRef: { bench: { run_id: runId, task_count: matrix.filter((x) => x.model === model && x.harness === harness && x.repetition === repetition).length, benchmark: `${req.params.id}@${Number(definition.version) || 1}`, session, model, provider: (harnessOffer && harnessOffer.provider) || String(model).split('/')[0] || 'unknown', harness, harness_version: (harnessOffer && harnessOffer.version) || 'unknown', repetition, task_id: String(task.id), kind: definition.kind, expected: task.expected, judges: definition.judges || [], scoring: definition.scoring || {}, limits: definition.limits || {} } } });
         }
         let admitted;
-        try { admitted = await benchLine.admit({ subject: p.subject, project, via: p.via, session, cells }); }
-        catch (e) { return problem(req, res, 502, 'codes.bench_start_failed', `Codes could not start this matrix: ${e.message}`); }
-        // The tasks of this matrix that started now (a slot may first go to an earlier matrix's waiting task).
-        const ofSession = (row) => { const ref = typeof row.actor_ref === 'string' ? JSON.parse(row.actor_ref) : row.actor_ref; return !!(ref && ref.bench && ref.bench.session === session); };
-        const started = admitted.started.filter(ofSession).map((row) => taskStore.present(row));
-        // total: the tasks of this matrix; running: its tasks started now; waiting: the person's tasks waiting for a slot.
-        return res.status(202).json({ session, tasks: started, task: started[0] || null, total, running: started.length, waiting: admitted.waiting, limit: benchLine.limit });
+        try { admitted = await benchLine.admit({ subject: p.subject, project, via: p.via, session, cells, key: requestKey || null, dailyCap: config.bench.dailyTasks }); }
+        catch (e) {
+            if (e && e.code === 'codes.bench_daily_limit') return problem(req, res, 429, e.code, e.message);
+            // Nothing was admitted (the cells are written in one transaction): a retry starts the matrix afresh.
+            return problem(req, res, 502, 'codes.bench_start_failed', `Codes could not admit this matrix: ${e.message}`);
+        }
+        // Admitted is durable: a cell that could not start yet waits, so the answer is 202 whatever started now.
+        return res.status(admitted.replay ? 200 : 202).json(await benchAnswer(p.subject, admitted.session, { created: !admitted.replay }));
     });
+
+    /**
+     * One matrix as it stands: its tasks started so far, and its cells counted as running (live now), ended (finished,
+     * or could not start) and waiting (for one of the person's slots). running + ended + waiting = total.
+     */
+    async function benchAnswer(subject, session, { created }) {
+        const rows = await db.many("SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND actor_ref->'bench'->>'session' = $2 ORDER BY created_at, id", [subject, session]);
+        const tasksOf = rows.map((row) => taskStore.present(row));
+        const c = await benchLine.counts(subject, session);
+        return { session, created, tasks: tasksOf, task: tasksOf[0] || null, total: c.total, running: c.running, ended: c.ended, waiting: c.waiting, limit: benchLine.limit };
+    }
 
     /**
      * The caller's tasks, newest first: the person's own (whoever started them), or the ones this service started for
@@ -827,6 +846,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
             ? await taskStore.continueTask(row, { note: text, agent: use.harness || null, model: use.model || null, effort: use.effort || null })
             : await taskStore.messageTask(row, { note: text });
         if (out.error) {
+            if (out.code === 'codes.bench_concurrency_limit') return problem(req, res, 429, out.code, out.error);
             if (out.error === 'no such task') return problem(req, res, 404, 'codes.task_not_found', out.error);
             if (/needs words|at most/.test(out.error)) return problem(req, res, 422, 'codes.message_invalid', out.error);
             if (/stopped on purpose/.test(out.error)) return problem(req, res, 409, 'agents.run_closed', out.error);
@@ -870,6 +890,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const model = typeof b.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:\/#-]{0,99}$/.test(b.model) ? b.model : null;
         const effort = EFFORTS.includes(b.effort) ? b.effort : null;
         const out = await taskStore.continueTask(row, { note: note || (typeof b.text === 'string' ? b.text.slice(0, 4000) : null), agent, model, effort });
+        // A benchmark task is carried on only into a free one of the person's three benchmark slots (plan 276).
+        if (out.code === 'codes.bench_concurrency_limit') return problem(req, res, 429, out.code, out.error);
         if (out.error) return problem(req, res, 409, 'codes.task_conflict', out.error);
         // One continuation at a time: an attempt that is already live answers this press, and no second one starts.
         if (!out.live) log.info(`[Codes] task ${row.id} carried on (${agent ? `with ${agent}` : 'by the owner'})`);
@@ -887,6 +909,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const b = req.body || {};
         const text = typeof b.text === 'string' ? b.text : (typeof b.note === 'string' ? b.note : null);
         const out = await taskStore.messageTask(row, { note: text });
+        if (out.code === 'codes.bench_concurrency_limit') return problem(req, res, 429, out.code, out.error);
         if (out.error) {
             const status = out.error === 'no such task' ? 404 : /needs words|at most/.test(out.error) ? 422 : 409;
             return problem(req, res, status,

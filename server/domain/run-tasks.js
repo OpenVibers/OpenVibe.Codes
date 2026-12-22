@@ -33,6 +33,7 @@ const { RunError } = require('./run-client');
 const { chain, budget } = require('../../engine');
 const { parseArgs } = require('../../harness/job');
 const childReport = require('./child-report');
+const benchSlots = require('./bench-queue').slots;
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
 const STATE_LABEL = {
@@ -1314,6 +1315,15 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             if (!current) return { error: 'no such task' };
             if (!TERMINAL.has(current.state)) return { error: 'the task is still running' };
             if (current.outcome === 'stopped') return { error: 'the task was stopped on purpose' };
+            // A benchmark task carried on takes one of the person's three benchmark slots (plan 276): the same lock and
+            // count the waiting cells are started under, so a Continue never makes a fourth one live.
+            const ref = asObject(current.actor_ref);
+            if (ref && ref.bench) {
+                await benchSlots.lock(db, current.subject);
+                if (await benchSlots.active(db, current.subject) >= benchSlots.limit) {
+                    return { error: `at most ${benchSlots.limit} of your benchmark tasks run at once: carry this one on when one of them ends`, code: 'codes.bench_concurrency_limit' };
+                }
+            }
             // A message sent while the last attempt ran rides this one: taken here, in the attempt's own
             // transaction, so exactly one attempt carries each message.
             const waiting = await takeMessages(row.id);
@@ -1330,7 +1340,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
                 [row.id, store.now()]);
             return { row: current };
         });
-        if (locked.error) return { error: locked.error };
+        if (locked.error) return { error: locked.error, ...(locked.code ? { code: locked.code } : {}) };
         let job;
         try {
             const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left, pin: row.pin || null });

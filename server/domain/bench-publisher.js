@@ -32,10 +32,28 @@ function createBenchPublisher({ config, store, fetchImpl = globalThis.fetch, log
         if (!meta || !meta.run_id || !meta.task_count || !tokens) return;
         const key = String(meta.run_id);
         if (publishing.has(key)) return;
-        const siblings = await store.db.many(
+        const rows = await store.db.many(
             "SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref->'bench'->>'run_id' = $2 ORDER BY created_at, id",
             [row.subject, key]);
-        if (siblings.length < Number(meta.task_count) || siblings.some((x) => !['succeeded', 'failed', 'cancelled', 'expired'].includes(x.state))) return;
+        if (rows.some((x) => !['succeeded', 'failed', 'cancelled', 'expired'].includes(x.state))) return;
+        // Each task of the run once (the first row of a task id): the run is published when every one of its tasks
+        // has ended, never with a task twice or one missing.
+        const byTask = new Map();
+        for (const taskRow of rows) {
+            const taskId = String(((object(taskRow.actor_ref) || {}).bench || {}).task_id || taskRow.id);
+            if (!byTask.has(taskId)) byTask.set(taskId, taskRow);
+        }
+        const siblings = [...byTask.values()];
+        if (siblings.length !== Number(meta.task_count)) return;
+        // Once, whichever Codes process sees the last end, and never again after a task of the run is carried on: the
+        // run's rows are marked published in one statement, and only the call that marked them all publishes.
+        const marked = await store.db.many(`UPDATE run_tasks SET actor_ref = jsonb_set(actor_ref, '{bench,published_at}', to_jsonb($3::bigint))
+            WHERE subject = $1 AND actor_ref->'bench'->>'run_id' = $2 AND NOT (actor_ref->'bench' ? 'published_at') RETURNING id`,
+        [row.subject, key, store.now()]);
+        if (marked.length !== rows.length) {
+            if (marked.length) await unmark(row.subject, key, marked.map((m) => m.id));
+            return;
+        }
         publishing.add(key);
         try {
             const details = siblings.map((taskRow) => {
@@ -71,9 +89,16 @@ function createBenchPublisher({ config, store, fetchImpl = globalThis.fetch, log
             });
             if (!response.ok) throw new Error(`Bench answered ${response.status}`);
         } catch (e) {
+            // Not published: the marks go, so the next end of a task of the run tries again.
+            await unmark(row.subject, key, rows.map((r) => r.id)).catch(() => {});
             publishing.delete(key);
             throw e;
         }
+    }
+
+    function unmark(subject, runId, ids) {
+        return store.db.exec(`UPDATE run_tasks SET actor_ref = actor_ref #- '{bench,published_at}'
+            WHERE subject = $1 AND actor_ref->'bench'->>'run_id' = $2 AND id = ANY($3::text[])`, [subject, runId, ids]);
     }
 
     return { onTaskTerminal };

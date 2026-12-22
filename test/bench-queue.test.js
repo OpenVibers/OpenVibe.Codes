@@ -1,10 +1,15 @@
 'use strict';
 
 // Plan 276 (bench-b3-codes-runs.task.md:14): a person runs at most three benchmark tasks at once, counted across every
-// cell of a model × harness matrix and across matrices; the rest wait and start, oldest first, as tasks end.
+// cell of a model × harness matrix, across matrices, across Codes processes and across a Continue; the rest wait and
+// start, oldest first, as tasks end. A cell starts exactly once, whatever interrupts its hand-off, and nothing of an
+// erased person starts or waits on. The daily cap holds under concurrent admissions, and a retried request gets its
+// first matrix back.
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 const { parseArgs } = require('../harness/job');
+const { createBenchQueue, CLAIM_MS } = require('../server/domain/bench-queue');
+const { createBenchPublisher } = require('../server/domain/bench-publisher');
 
 (async () => {
     const jobs = [];
@@ -16,27 +21,51 @@ const { parseArgs } = require('../harness/job');
                 jobs.push(j);
                 return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z${String(jobs.length).padStart(3, '0')}`, state: 'queued' };
             },
+            async cancel() { return { ok: true }; },
         },
         benchAttemptEnded: async () => {},
     });
     const queue = t.ctx.benchQueue;
-    const db = t.ctx.store.db;
+    const store = t.ctx.store;
+    const db = store.db;
+    const quiet = { info() {}, warn() {}, error() {}, log() {} };
+    // A second Codes process: its own queue (its own in-process chain), the same database.
+    const other = createBenchQueue({ store, tasks: t.ctx.tasks, log: quiet });
     const project = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
     const cell = (session, model, n) => ({
         args: parseArgs(JSON.stringify({ kind: 'bench', prompt: `Task ${n}: return one short answer.`, agent: 'deepseek', model })),
         actorRef: { bench: { run_id: `brn_${session}_${model}`, task_count: 4, session, model, harness: 'deepseek', task_id: `t${n}` } },
     });
-    const sessionOf = (row) => (typeof row.actor_ref === 'string' ? JSON.parse(row.actor_ref) : row.actor_ref).bench.session;
+    const refOf = (row) => (typeof row.actor_ref === 'string' ? JSON.parse(row.actor_ref) : row.actor_ref);
+    const sessionOf = (row) => refOf(row).bench.session;
     const activeRows = (subject) => db.many("SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND state IN ('queued','placed','running') ORDER BY created_at, id", [subject]);
+    const benchRows = (subject) => db.many("SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' ORDER BY created_at, id", [subject]);
+    const end = async (row) => t.ctx.tasks.applyJob(row, { id: row.job_id, state: 'succeeded', result: { output: 'ok' } });
+    const owner = (user) => t.network.userToken(user);
+    // A worker that dies inside the hand-off: `at` says how far it got (before the task, or after it).
+    const dying = (at) => {
+        let called;
+        const reached = new Promise((resolve) => { called = resolve; });
+        const tasks = {
+            async start(o) {
+                if (at === 'after') await t.ctx.tasks.start(o);
+                called();
+                return new Promise(() => {});
+            },
+            stopTask: t.ctx.tasks.stopTask,
+        };
+        return { queue: createBenchQueue({ store, tasks, log: quiet }), reached };
+    };
+    const age = (subject) => db.exec('UPDATE codes_bench_waiting SET claimed_at = claimed_at - $2 WHERE subject = $1 AND claim IS NOT NULL', [subject, CLAIM_MS + 1]);
     try {
         const person = t.network.addUser('bench-queue-person');
-        const other = t.network.addUser('bench-queue-other');
+        const second = t.network.addUser('bench-queue-other');
 
         await check('a matrix of eight tasks over two cells starts three; five wait', async () => {
             const cells = [1, 2, 3, 4].map((n) => cell('s1', 'deepseek/a', n)).concat([1, 2, 3, 4].map((n) => cell('s1', 'deepseek/b', n)));
             const admitted = await queue.admit({ subject: person.subject, project, session: 's1', cells });
             assert.strictEqual(admitted.started.length, 3);
-            assert.strictEqual(admitted.waiting, 5);
+            assert.deepStrictEqual(admitted.counts, { total: 8, running: 3, ended: 0, waiting: 5 });
             assert.strictEqual((await activeRows(person.subject)).length, 3);
             assert.strictEqual(jobs.length, 3);
         });
@@ -44,19 +73,20 @@ const { parseArgs } = require('../harness/job');
         await check('a second matrix waits behind the first while three are running', async () => {
             const admitted = await queue.admit({ subject: person.subject, project, session: 's2', cells: [cell('s2', 'deepseek/c', 1), cell('s2', 'deepseek/c', 2)] });
             assert.strictEqual(admitted.started.length, 0);
-            assert.strictEqual(admitted.waiting, 7);
+            assert.deepStrictEqual(admitted.counts, { total: 2, running: 0, ended: 0, waiting: 2 });
+            assert.strictEqual(await queue.waiting(person.subject), 7);
             assert.strictEqual((await activeRows(person.subject)).length, 3);
         });
 
         await check('another person has their own three', async () => {
-            const admitted = await queue.admit({ subject: other.subject, project, session: 'o1', cells: [1, 2, 3, 4].map((n) => cell('o1', 'deepseek/a', n)) });
+            const admitted = await queue.admit({ subject: second.subject, project, session: 'o1', cells: [1, 2, 3, 4].map((n) => cell('o1', 'deepseek/a', n)) });
             assert.strictEqual(admitted.started.length, 3);
-            assert.strictEqual(admitted.waiting, 1);
+            assert.strictEqual(admitted.counts.waiting, 1);
         });
 
         await check('when a task ends, the oldest waiting task takes its slot, never a fourth', async () => {
             const [first] = await activeRows(person.subject);
-            await t.ctx.tasks.applyJob(first, { id: first.job_id, state: 'succeeded', result: { output: 'ok' } });
+            await end(first);
             await queue.drain(person.subject);
             const rows = await activeRows(person.subject);
             assert.strictEqual(rows.length, 3);
@@ -68,14 +98,184 @@ const { parseArgs } = require('../harness/job');
             assert.deepStrictEqual(await queue.drain(person.subject), []);
         });
 
-        await check('a waiting task that cannot start ends at once and does not hold the slot', async () => {
-            const third = t.network.addUser('bench-queue-third');
-            const admitted = await queue.admit({ subject: third.subject, project, session: 'x1',
+        await check('multiworker-and-continue: two processes admitting for the last slot, or a Continue, never make a fourth live', async () => {
+            const p = t.network.addUser('bench-queue-multi');
+            const c = (session, n) => cell(session, 'deepseek/a', n);
+            // A benchmark task runs at bench://, which a follow-up job cannot take: the ended tasks here are put in a
+            // repository, so a Continue that is let through really makes its task live again.
+            const inRepo = (ids) => db.exec("UPDATE run_tasks SET repo = 'https://git.openvibe.codes/bench/fixture.git' WHERE id = ANY($1::text[])", [ids]);
+            await queue.admit({ subject: p.subject, project, session: 'm0', cells: [c('m0', 1), c('m0', 2)] });
+            assert.strictEqual((await activeRows(p.subject)).length, 2);
+            // One slot left; two Codes processes admit a matrix each at the same moment.
+            const [a, b] = await Promise.all([
+                queue.admit({ subject: p.subject, project, session: 'm1', cells: [c('m1', 1)] }),
+                other.admit({ subject: p.subject, project, session: 'm2', cells: [c('m2', 1)] }),
+            ]);
+            assert.strictEqual(a.started.length + b.started.length, 1, 'one of them took the last slot');
+            assert.strictEqual((await activeRows(p.subject)).length, 3);
+            assert.strictEqual(await queue.waiting(p.subject), 1);
+
+            // A task ends: the waiting cell takes its slot. The ended task carried on now would be a fourth.
+            const [ended] = await activeRows(p.subject);
+            await end(ended);
+            await inRepo([ended.id]);
+            await queue.drain(p.subject);
+            await other.drain(p.subject);
+            assert.strictEqual((await activeRows(p.subject)).length, 3);
+            assert.strictEqual(await queue.waiting(p.subject), 0);
+            const pressed = await t.get(`/api/v1/tasks/${ended.id}/continue`, { method: 'POST', bearer: owner(p), json: { note: 'once more' } });
+            assert.strictEqual(pressed.status, 429, pressed.text);
+            assert.strictEqual(pressed.json().code, 'codes.bench_concurrency_limit');
+            const said = await t.get(`/api/v1/tasks/${ended.id}/message`, { method: 'POST', bearer: owner(p), json: { text: 'once more' } });
+            assert.strictEqual(said.status, 429, said.text);
+            assert.strictEqual((await activeRows(p.subject)).length, 3, 'no fourth benchmark task is live');
+
+            // Two slots free, and the waiting line empty: two Continues and an admission race for them.
+            const live = await activeRows(p.subject);
+            await end(live[0]);
+            await end(live[1]);
+            await queue.drain(p.subject);
+            await inRepo([live[0].id, live[1].id]);
+            const endedRows = (await benchRows(p.subject)).filter((r) => r.state === 'succeeded');
+            const [x, y, z] = await Promise.all([
+                t.ctx.tasks.continueTask(endedRows[0], { note: 'again' }),
+                t.ctx.tasks.continueTask(endedRows[1], { note: 'again' }),
+                other.admit({ subject: p.subject, project, session: 'm3', cells: [c('m3', 1), c('m3', 2)] }),
+            ]);
+            assert.strictEqual((await activeRows(p.subject)).length, 3, JSON.stringify([x.error, y.error, z.counts]));
+            for (const o of [x, y]) assert.ok(!o.error || o.code === 'codes.bench_concurrency_limit', o.error);
+            const continued = [x, y].filter((o) => !o.error).length;
+            assert.strictEqual(continued + z.started.length, 2);
+            assert.strictEqual(z.counts.waiting, 2 - z.started.length);
+        });
+
+        await check('handoff-retry-erasure: an interrupted hand-off is taken over and its cell starts exactly once', async () => {
+            // Before the task: the worker claimed the cell and died. Its claim holds the slot until it is stale.
+            const before = t.network.addUser('bench-queue-before');
+            const dead = dying('before');
+            dead.queue.admit({ subject: before.subject, project, session: 'h1', cells: [cell('h1', 'deepseek/a', 1)] });
+            await dead.reached;
+            assert.deepStrictEqual(await queue.drain(before.subject), [], 'a live claim is not taken over');
+            assert.strictEqual((await benchRows(before.subject)).length, 0);
+            await age(before.subject);
+            const recovered = await queue.drain(before.subject);
+            assert.strictEqual(recovered.length, 1, 'the stale claim was taken over and started');
+            assert.strictEqual((await benchRows(before.subject)).length, 1);
+            assert.strictEqual(await queue.waiting(before.subject), 0);
+
+            // After the task: the worker started it and died before it recorded it. The key finds it; no second start.
+            const after = t.network.addUser('bench-queue-after');
+            const late = dying('after');
+            late.queue.admit({ subject: after.subject, project, session: 'h2', cells: [cell('h2', 'deepseek/a', 1), cell('h2', 'deepseek/a', 2)] });
+            await late.reached;
+            const submitted = jobs.length;
+            await age(after.subject);
+            await queue.drain(after.subject);
+            const rows = await benchRows(after.subject);
+            assert.deepStrictEqual(rows.map((r) => refOf(r).bench.task_id).sort(), ['t1', 't2'], 'each cell once');
+            assert.strictEqual(jobs.length, submitted + 1, 'only the second cell was submitted again');
+            assert.strictEqual(await queue.waiting(after.subject), 0);
+
+            // A start that made its task and then threw (its answer lost): the retry finds that task, never a twin.
+            const retry = t.network.addUser('bench-queue-retry');
+            const flaky = createBenchQueue({ store, log: quiet, tasks: { async start(o) { await t.ctx.tasks.start(o); throw new Error('the answer was lost'); }, stopTask: t.ctx.tasks.stopTask } });
+            await flaky.admit({ subject: retry.subject, project, session: 'h3', cells: [cell('h3', 'deepseek/a', 1)] });
+            await queue.drain(retry.subject);
+            await queue.drain(retry.subject);
+            assert.strictEqual((await benchRows(retry.subject)).length, 1);
+            assert.strictEqual(await queue.waiting(retry.subject), 0);
+
+            // The account is erased while a cell is handed off and its start fails: the cell does not come back.
+            const gone = t.network.addUser('bench-queue-erased');
+            let release;
+            const gate = new Promise((resolve) => { release = resolve; });
+            let entered;
+            const inside = new Promise((resolve) => { entered = resolve; });
+            const failing = createBenchQueue({ store, log: quiet, tasks: { async start() { entered(); await gate; throw new Error('machine unavailable'); }, stopTask: t.ctx.tasks.stopTask } });
+            const pending = failing.admit({ subject: gone.subject, project, session: 'h4', cells: [cell('h4', 'deepseek/a', 1), cell('h4', 'deepseek/a', 2)] });
+            await inside;
+            await t.ctx.accountData.erase([gone.subject]);
+            release();
+            await pending;
+            assert.strictEqual(Number(await db.value('SELECT COUNT(*)::int FROM codes_bench_waiting WHERE subject = $1', [gone.subject])), 0, 'nothing waits for an erased person');
+            assert.deepStrictEqual(await queue.drain(gone.subject), []);
+            assert.strictEqual((await benchRows(gone.subject)).length, 0);
+
+            // Erased while the task was starting, and it started: it is stopped, and nothing else starts.
+            const gone2 = t.network.addUser('bench-queue-erased-2');
+            let release2;
+            const gate2 = new Promise((resolve) => { release2 = resolve; });
+            let entered2;
+            const inside2 = new Promise((resolve) => { entered2 = resolve; });
+            const slow = createBenchQueue({ store, log: quiet, tasks: { async start(o) { entered2(); await gate2; return t.ctx.tasks.start(o); }, stopTask: t.ctx.tasks.stopTask } });
+            const pending2 = slow.admit({ subject: gone2.subject, project, session: 'h5', cells: [cell('h5', 'deepseek/a', 1), cell('h5', 'deepseek/a', 2)] });
+            await inside2;
+            await t.ctx.accountData.erase([gone2.subject]);
+            release2();
+            const out = await pending2;
+            assert.strictEqual(out.started.length, 0);
+            assert.strictEqual((await activeRows(gone2.subject)).length, 0, 'no task of an erased person runs');
+            assert.strictEqual(Number(await db.value('SELECT COUNT(*)::int FROM codes_bench_waiting WHERE subject = $1', [gone2.subject])), 0);
+        });
+
+        await check('daily-admission-and-retry: the daily cap holds across processes, a retried request admits nothing twice, and the counts are true', async () => {
+            // Two matrices of three race for a cap of five: exactly one is admitted.
+            const d = t.network.addUser('bench-queue-daily');
+            const results = await Promise.allSettled([
+                queue.admit({ subject: d.subject, project, session: 'd1', cells: [1, 2, 3].map((n) => cell('d1', 'deepseek/a', n)), dailyCap: 5 }),
+                other.admit({ subject: d.subject, project, session: 'd2', cells: [1, 2, 3].map((n) => cell('d2', 'deepseek/a', n)), dailyCap: 5 }),
+            ]);
+            assert.strictEqual(results.filter((r) => r.status === 'fulfilled').length, 1);
+            const refused = results.find((r) => r.status === 'rejected');
+            assert.strictEqual(refused.reason.code, 'codes.bench_daily_limit');
+            const admittedCells = Number(await db.value('SELECT COUNT(*)::int FROM codes_bench_waiting WHERE subject = $1', [d.subject]));
+            assert.strictEqual(admittedCells, 3);
+            // Waiting cells count toward the cap as well as started ones.
+            await assert.rejects(queue.admit({ subject: d.subject, project, session: 'd3', cells: [1, 2, 3].map((n) => cell('d3', 'deepseek/a', n)), dailyCap: 5 }), (e) => e.code === 'codes.bench_daily_limit');
+
+            // The answer was lost and Bench asks again with the same key: the first matrix, nothing new.
+            const r = t.network.addUser('bench-queue-retried');
+            const ask = (session, q) => q.admit({ subject: r.subject, project, session, key: 'bench-request-0001', dailyCap: 50, cells: [1, 2, 3, 4].map((n) => cell(session, 'deepseek/a', n)) });
+            const [first, twin] = await Promise.all([ask('r1', queue), ask('r2', other)]);
+            const again = await ask('r3', queue);
+            const sessions = [first, twin, again].map((x) => x.session);
+            assert.strictEqual(new Set(sessions).size, 1, sessions.join(' '));
+            assert.strictEqual([first, twin].filter((x) => x.replay).length, 1);
+            assert.strictEqual(again.replay, true);
+            assert.strictEqual(Number(await db.value('SELECT COUNT(*)::int FROM codes_bench_waiting WHERE subject = $1', [r.subject])), 4);
+            assert.strictEqual((await benchRows(r.subject)).length, 3);
+            assert.deepStrictEqual(again.counts, { total: 4, running: 3, ended: 0, waiting: 1 });
+
+            // A cell that cannot start ends at once: it is counted as ended, not running, and does not hold a slot.
+            const f = t.network.addUser('bench-queue-failed');
+            const admitted = await queue.admit({ subject: f.subject, project, session: 'x1',
                 cells: [cell('x1', 'broken/model', 1), cell('x1', 'deepseek/a', 2), cell('x1', 'deepseek/a', 3), cell('x1', 'deepseek/a', 4)] });
             assert.strictEqual(admitted.started.length, 4);
             assert.strictEqual(admitted.started[0].state, 'failed');
-            assert.strictEqual((await activeRows(third.subject)).length, 3);
-            assert.strictEqual(admitted.waiting, 0);
+            assert.deepStrictEqual(admitted.counts, { total: 4, running: 3, ended: 1, waiting: 0 });
+            assert.strictEqual((await activeRows(f.subject)).length, 3);
+        });
+
+        await check('a benchmark run is published once, each of its tasks once, whichever process sees the last end', async () => {
+            const posts = [];
+            const fetchImpl = async (url, init) => {
+                if (String(url).includes('/oauth/token')) return new Response(JSON.stringify({ access_token: 'test-token', token_type: 'Bearer', expires_in: 300 }), { status: 200, headers: { 'content-type': 'application/json' } });
+                posts.push(JSON.parse(init.body));
+                return new Response('{}', { status: 201, headers: { 'content-type': 'application/json' } });
+            };
+            const pub = t.network.addUser('bench-queue-publish');
+            const runRef = (taskId) => ({ bench: { run_id: 'brn_publish_once', task_count: 2, session: 'pb', model: 'deepseek/a', harness: 'deepseek', task_id: taskId } });
+            const args = parseArgs(JSON.stringify({ kind: 'bench', prompt: 'Return one short answer.', agent: 'deepseek', model: 'deepseek/a' }));
+            const rows = [];
+            for (const taskId of ['t1', 't1', 't2']) rows.push(await t.ctx.tasks.start({ subject: pub.subject, project, args, actorRef: runRef(taskId) }));
+            const ended = [];
+            for (const row of rows) ended.push(await end(row));
+            const one = createBenchPublisher({ config: t.config, store, fetchImpl, log: quiet });
+            const two = createBenchPublisher({ config: t.config, store, fetchImpl, log: quiet });
+            await Promise.all([one.onTaskTerminal(ended[2]), two.onTaskTerminal(ended[2])]);
+            await two.onTaskTerminal(ended[0]);
+            assert.strictEqual(posts.length, 1, 'published once');
+            assert.deepStrictEqual(posts[0].tasks.map((x) => x.task_id).sort(), ['t1', 't2'], 'each task once');
         });
     } finally {
         await t.close();

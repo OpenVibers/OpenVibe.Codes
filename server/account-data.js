@@ -54,7 +54,7 @@ const TABLES = [
     { table: 'codes_spare_tasks', subject: 'subject', file: 'spare-tasks.json', order: 'created_at', columns: ['id', 'title', 'prompt', 'repo', 'agent', 'priority', 'repeat', 'state', 'task_id', 'last_agent', 'last_window', 'note', 'runs', 'created_at', 'updated_at', 'started_at', 'ended_at'] },
     // Benchmark tasks waiting for one of the person's three slots (plan 276): the prompt and model of each, which
     // matrix it belongs to. They leave with the person and are erased with them, so nothing starts after deletion.
-    { table: 'codes_bench_waiting', subject: 'subject', file: 'bench-waiting.json', order: 'created_at', columns: ['id', 'session', 'project_id', 'args', 'actor_ref', 'n', 'created_at'] },
+    { table: 'codes_bench_waiting', subject: 'subject', file: 'bench-waiting.json', order: 'created_at', columns: ['id', 'session', 'project_id', 'request_key', 'args', 'actor_ref', 'n', 'task_id', 'created_at'] },
     // The repositories a person watches for issues to work on (plan §AD.6 (2)): erased with them.
     { table: 'codes_issue_watches', subject: 'subject', file: 'issue-watches.json', order: 'created_at', columns: ['id', 'repo', 'label', 'created_at', 'checked_at', 'tickets'] },
     // The files a person attached to a message (owner 2026-11-07): what they are and which turn they belong to. The
