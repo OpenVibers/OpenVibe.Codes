@@ -41,7 +41,14 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, errors
     }
     let closing = false;
     const prompts = new Set();
-    const send = (m) => { if (!closing) output.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`); };
+    let disconnect;
+    const send = (m) => {
+        if (closing) return;
+        try {
+            if (output.destroyed || output.writableEnded) return disconnect();
+            output.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`, (err) => { if (err) disconnect(); });
+        } catch { disconnect(); }
+    };
     const update = (sessionId, u) => send({ method: 'session/update', params: { sessionId, update: u } });
     const sessions = new Map();
     const dir = path.join(harness.store.root, 'acp-sessions');
@@ -108,10 +115,13 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, errors
         const earlier = !same && s.history.length
             ? `The conversation so far (you are taking it over):\n${s.history.slice(-12).map((h) => `${h.role === 'user' ? 'Person' : 'Agent'}: ${h.text.slice(0, 2000)}`).join('\n')}\n\nNow: `
             : '';
-        const run = harness.run({
-            prompt: `${earlier}${text}`, task: same ? 'resume' : 'edit', agent: same ? prev.agent : s.agent, model: s.model,
-            cwd: s.cwd, resume: same ? prev.session_id : null, permission: s.permission, handoff: !same && !s.agent, signal: controller.signal,
-        });
+        let run;
+        try {
+            run = harness.run({
+                prompt: `${earlier}${text}`, task: same ? 'resume' : 'edit', agent: same ? prev.agent : s.agent, model: s.model,
+                cwd: s.cwd, resume: same ? prev.session_id : null, permission: s.permission, handoff: !same && !s.agent, signal: controller.signal,
+            });
+        } catch (err) { s.controller = null; throw err; }
         let answer = '';
         let final = null;
         const agents = [];
@@ -182,7 +192,11 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, errors
                 let saved = null;
                 try { saved = JSON.parse(fs.readFileSync(file(p.sessionId), 'utf8')); } catch { /* none */ }
                 if (!saved) throw Object.assign(new Error('no such session on this machine'), { code: -32602 });
-                const s = { ...saved, cwd: path.resolve(String(p.cwd || saved.cwd)), controller: null };
+                // Reloads must not displace the owner of an active prompt or rebind its working directory.
+                const s = sessions.get(saved.id) ?? { ...saved, controller: null };
+                const cwd = path.resolve(String(p.cwd || s.cwd));
+                if (s.controller && cwd !== s.cwd) throw Object.assign(new Error('a prompt is already running in this session'), { code: -32603 });
+                s.cwd = cwd;
                 sessions.set(s.id, s);
                 for (const h of s.history) update(s.id, { sessionUpdate: h.role === 'user' ? 'user_message_chunk' : 'agent_message_chunk', content: { type: 'text', text: h.text } });
                 return { modes: modesOf(s), models: modelsOf(s) };
@@ -220,8 +234,11 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, errors
             try { m = JSON.parse(raw); } catch { return send({ id: null, error: { code: -32700, message: 'parse error' } }); }
             if (!m || typeof m !== 'object' || !m.method) return undefined;
             if (m.method === 'session/cancel') {
-                const s = sessions.get(String((m.params && m.params.sessionId) || ''));
-                if (s && s.controller) s.controller.abort();
+                // A prompt and its cancel can arrive in the same chunk. Keep their receive order.
+                queueMicrotask(() => {
+                    const s = sessions.get(String((m.params && m.params.sessionId) || ''));
+                    s?.controller?.abort();
+                });
                 return undefined;
             }
             if (m.id === undefined || m.id === null) return undefined;   // another notification: nothing to answer
@@ -236,8 +253,10 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, errors
             );
             return undefined;
         });
-        rl.once('close', async () => {
+        disconnect = async () => {
+            if (closing) return;
             closing = true;
+            rl.close();
             const active = [...prompts];
             for (const s of sessions.values()) s.controller?.abort();
             // The bin exits as soon as ACP resolves. Give the active prompts their bounded cleanup
@@ -250,7 +269,13 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, errors
             } catch { /* the shutdown deadline also means cleanup is unconfirmed */ }
             try { errors.write('openvibe-codes: ' + cleanupError().message + '\n'); } catch { /* diagnostic stream closed */ }
             return resolve(1);
-        });
+        };
+        rl.once('close', disconnect);
+        rl.on('error', disconnect);
+        output.once('close', disconnect);
+        output.once('finish', disconnect);
+        output.on('error', disconnect);
+        if (output.destroyed || output.writableEnded) disconnect();
     });
 }
 

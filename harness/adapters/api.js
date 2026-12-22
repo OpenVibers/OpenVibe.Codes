@@ -544,7 +544,22 @@ function modelLabel(value) {
  * service's Exchange key; `token(env, fetch)` names one minted for the request instead (a Network token).
  */
 async function exchangeTurn(spec, { env, doFetch, payload, signal }) {
-    const key = spec.exchange.token ? await spec.exchange.token(env, doFetch) : spec.exchange.key;
+    signal?.throwIfAborted();
+    let key = spec.exchange.key;
+    if (spec.exchange.token) {
+        let stopMint;
+        const mint = Promise.resolve().then(() => {
+            signal?.throwIfAborted();
+            return spec.exchange.token(env, doFetch, signal);
+        });
+        const stopped = signal && new Promise((_, reject) => {
+            stopMint = () => reject(signal.reason);
+            signal.addEventListener('abort', stopMint, { once: true });
+        });
+        try { key = await (stopped ? Promise.race([mint, stopped]) : mint); }
+        finally { if (stopMint) signal.removeEventListener('abort', stopMint); }
+    }
+    signal?.throwIfAborted();
     if (!key) throw Object.assign(new Error('no Exchange key is connected'), { code: 'exchange.no_key' });
     const client = createExchangeClient({
         developerKey: String(key),
@@ -600,7 +615,9 @@ function apiAgent(spec) {
             // Code mode (runner 0.14.0): execute runs one script over the repository's tools (harness/code-mode.js), at
             // this loop's own levels (read; edit = files, no commands; full = commands too). Strict offers only it.
             const cmo = t.options && t.options.codeMode && t.options.codeMode.server ? t.options.codeMode : null;
-            const cmRepo = cmo ? require('../code-mode').createRepoTools({ root: t.cwd, permission: { read: 'read', edit: 'files', full: 'full' }[t.permission] || 'read' }) : null;
+            const codeMode = cmo ? require('../code-mode') : null;
+            const cmPermission = { read: 'read', edit: 'files', full: 'full' }[t.permission] || 'read';
+            const cmRepo = codeMode?.createRepoTools({ root: t.cwd, permission: cmPermission });
             const cmBase = cmo && cmo.strict !== false ? {} : TOOL_DEFS;
             const withCode = cmo ? { ...cmBase, execute: {
                 level: 'read',
@@ -710,8 +727,9 @@ function apiAgent(spec) {
                                 try {
                                     body = await exchangeTurn(spec, { env, doFetch, payload, signal: controller.signal });
                                 } catch (err) {
+                                    if (cancelled) break turnLoop;
                                     const status = err.status == null ? null : Number(err.status);
-                                    if (!cancelled && err.code !== 'exchange.no_key' && attempt < retriesFor(status)) {
+                                    if (err.code !== 'exchange.no_key' && attempt < retriesFor(status)) {
                                         wait = retryWait(attempt, err.retryAfter, retryBase);
                                         why = status ? `HTTP ${status}` : err.message;
                                     } else {
@@ -842,7 +860,12 @@ function apiAgent(spec) {
                                 }
                             }
                             else if (name === 'execute' && cmRepo) {
-                                const r = await require('openvibe-sdk/code-mode').runCode(String(args.code || ''), { tools: cmRepo.defs.map((d) => d.name), call: (kind, toolName, input) => (cancelled ? { ok: false, error: 'stopped' } : kind === 'tool' ? cmRepo.call(toolName, input) : { ok: false, error: 'no functions here' }), limits: require('../code-mode').LIMITS });
+                                activeCommand = codeMode.runScript(String(args.code || ''), { root: cmRepo.root, permission: cmPermission, signal: controller.signal }).then((r) => {
+                                    unconfirmed ||= r.treeStopped === false;
+                                    return r;
+                                });
+                                const r = await activeCommand;
+                                activeCommand = null;
                                 out = [JSON.stringify({ ok: r.ok, ...(r.ok ? { value: r.value } : { error: r.error }), logs: (r.logs || []).slice(0, 60), calls: r.calls }), !r.ok];
                             }
                             else if (name === 'grep') { try { out = await grepTool(args, t.cwd, controller.signal); } catch (err) { out = [err.message, true]; } }

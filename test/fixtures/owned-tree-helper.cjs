@@ -20,7 +20,7 @@ function describe(pid) {
 }
 
 function stillRunning(original, current = describe(original.pid)) {
-    return Boolean(current && current.pid === original.pid && current.born === original.born && !current.state.startsWith('Z'));
+    return Boolean(current && current.pid === original.pid && current.born === original.born && !/^[ZXx]/.test(current.state));
 }
 
 if (require.main === module) {
@@ -29,6 +29,7 @@ if (require.main === module) {
     if (!identity || !identity.born) throw new Error('cannot identify the synthetic process');
     fs.writeFileSync(file + '.tmp', JSON.stringify(identity));
     fs.renameSync(file + '.tmp', file);
+    if (process.argv[3] === 'ignore-term') process.on('SIGTERM', () => {});
     setTimeout(() => {}, 20_000);
 }
 

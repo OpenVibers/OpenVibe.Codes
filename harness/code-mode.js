@@ -26,6 +26,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const { startProcess, exitReason } = require('./process');
 
 const PERMISSIONS = ['read', 'files', 'edit', 'full'];
 const LIMITS = { ms: 10 * 60_000, calls: 300, resultBytes: 32 * 1024, memMb: 256 };
@@ -219,6 +220,26 @@ function run(cmd, args, { cwd, timeoutMs }) {
     });
 }
 
+// The API loop owns the worker, SDK sandbox and repo-tool children as one process group.
+// The regular MCP server still inherits its CLI owner's group.
+async function runScript(code, { root, permission, signal }) {
+    let text = '';
+    const { done } = startProcess({
+        cmd: process.execPath, args: [path.join(__dirname, 'code-mode-worker.js'), root, permission],
+        cwd: root, stdin: code, signal, timeoutMs: LIMITS.ms + 1000, graceMs: 0,
+        attach(child) {
+            child.stdout.setEncoding('utf8').on('data', (chunk) => { text += chunk; });
+            child.stderr.resume();
+        },
+    });
+    const end = await done;
+    const failed = end.cancelled || end.timedOut || end.code !== 0 || end.treeStopped === false;
+    if (!failed) {
+        try { return { ...JSON.parse(text), treeStopped: end.treeStopped }; } catch { /* no usable worker result */ }
+    }
+    return { ok: false, error: exitReason(end, 'The code-mode script'), treeStopped: end.treeStopped };
+}
+
 const INSTRUCTIONS = 'ov_code: run one JavaScript script that calls this repository\'s tools, instead of one tool call at a time. '
     + 'Use execute when the work takes several reads, searches or edits: find every caller and change each, read the ten files that matter and keep the lines you need, run the tests and pick out the failures. '
     + 'Inside the script, `await tools.read({ path })`, `tools.grep({ pattern, glob })`, `tools.glob({ pattern })`, `tools.ls({ path })`, and when the job may change things `tools.edit({ path, old, new })`, `tools.write({ path, text })`, `tools.sh({ cmd })`; calls may run in parallel (Promise.all). '
@@ -406,4 +427,4 @@ function descriptor({ root, permission, strict = null, bin }) {
 /** The hint before a prompt, for a harness with no system prompt of its own to add to. */
 const withHint = (cm, prompt, strict = false) => (cm ? `${cm.hint(strict)}\n\n${prompt || ''}` : prompt);
 
-module.exports = { createRepoTools, createServer, serveStdio, mcpOptions, hintFor, ready, planFor, serverSpec, withProjectFile, descriptor, withHint, PLANS, PERMISSIONS, LIMITS, INSTRUCTIONS };
+module.exports = { createRepoTools, createServer, runScript, serveStdio, mcpOptions, hintFor, ready, planFor, serverSpec, withProjectFile, descriptor, withHint, PLANS, PERMISSIONS, LIMITS, INSTRUCTIONS };

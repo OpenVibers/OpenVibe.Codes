@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnAgent, startProcess } = require('../harness/process');
+const { spawnAgent, startProcess, within } = require('../harness/process');
 const { createHarness } = require('../harness');
 const { apiAgent, runCommand } = require('../harness/adapters/api');
 const ev = require('../harness/events');
@@ -94,6 +94,57 @@ async function final(run) {
             assert.equal(calls, 0);
         });
 
+        await check('Exchange Stop aborts the real Network token mint and never dispatches a late completion', async () => {
+            for (const mode of ['cancel', 'return', 'normal']) {
+                const source = new AbortController();
+                let entered, release, mintSignal;
+                const minting = new Promise((resolve) => { entered = resolve; });
+                const held = new Promise((resolve) => { release = resolve; });
+                const seen = [];
+                const h = createHarness({ env: {
+                    ...f.env, OPENVIBE_APP_ID: 'synthetic-app-id', OPENVIBE_APP_SECRET: 'inert-marker',
+                    OPENVIBE_NETWORK_URL: 'https://network.fixture.invalid', OPENVIBE_EXCHANGE_URL: 'https://exchange.fixture.invalid',
+                }, fetch: async (input, opts) => {
+                    const url = new URL(String(input?.url || input));
+                    seen.push(url.pathname);
+                    if (url.pathname === '/oauth/token') {
+                        mintSignal = opts?.signal || input?.signal;
+                        entered();
+                        await held;  // intentionally does not honor the signal; a late reply must still be ignored
+                        return Response.json({ access_token: 'inert-marker', expires_in: 300 });
+                    }
+                    assert.equal(url.pathname, '/v1/chat/completions');
+                    return Response.json({ choices: [{ message: { content: 'ordinary answer' } }] });
+                } });
+                const run = h.run({ agent: 'deepseek', prompt: 'ordinary fixture', cwd: f.work, signal: source.signal });
+                assert.equal((await run.next()).value.subtype, 'init');
+                const pending = mode === 'return' ? run.next() : final(run);
+                try {
+                    await within(minting, 3000);
+                    assert.ok(mintSignal, 'mint received the cancellation signal');
+                    if (mode === 'normal') {
+                        release();
+                        assert.equal((await within(pending, 3500)).is_error, false);
+                        assert.deepEqual(seen, ['/oauth/token', '/v1/chat/completions']);
+                    } else if (mode === 'return') {
+                        await within(run.return(), 3500);
+                        assert.ok(mintSignal.aborted);
+                        release();
+                        await within(pending, 1000);
+                    } else {
+                        source.abort();
+                        const stopped = await within(pending, 3500);
+                        assert.match(stopped.result, /stopped/i);
+                        assert.notEqual(stopped.tree_stopped, false);
+                        assert.ok(mintSignal.aborted);
+                        release();
+                    }
+                    await new Promise((resolve) => setImmediate(resolve));
+                    if (mode !== 'normal') assert.deepEqual(seen, ['/oauth/token']);
+                } finally { release(); run.cancel(); }
+            }
+        });
+
         await check('Stop during an already-visible retry warning skips backoff and does not report a process error', async () => {
             for (const make of [
                 (signal, fetch) => apiAgent({ id: 'local', name: 'Local', baseUrl: env.OPENVIBE_CODES_BASE_URL }).start(
@@ -152,6 +203,60 @@ async function final(run) {
             assert.ok(!stillRunning(original, { ...original, born: 'later' }));
             assert.ok(!stillRunning(original, { ...original, state: 'Z' }));
             assert.ok(!stillRunning(original, null));
+        });
+
+        await check('API code-mode Stop and iterator return settle all owned shell helpers before returning', async () => {
+            for (const mode of ['cancel', 'return', 'normal']) {
+                const abort = new AbortController();
+                const files = [path.join(f.work, `code-helper-${mode}-A`), path.join(f.work, `code-helper-${mode}-B`)];
+                const forTools = mode === 'normal' ? 'return (await tools.ls({ path: "." })).length;'
+                    : `await Promise.all([${files.map((file) => `tools.sh({ cmd: ${JSON.stringify(command(file, true, true))} })`).join(',')}]); return 1;`;
+                let calls = 0;
+                const adapter = apiAgent({ id: 'fixture', name: 'fixture', baseUrl: env.OPENVIBE_CODES_BASE_URL, model: 'fixture' });
+                const run = adapter.start({ prompt: 'ordinary fixture', cwd: f.work, permission: 'full', signal: abort.signal,
+                    options: { codeMode: { server: {} } } }, { fetch: async () => {
+                    calls++;
+                    const answer = calls === 1 ? { tool_calls: [{ id: 'execute-1', type: 'function', function: {
+                        name: 'execute', arguments: JSON.stringify({ code: forTools }),
+                    } }] } : { content: 'ordinary answer' };
+                    return Response.json({ choices: [{ message: answer }] });
+                } });
+                try {
+                    assert.equal((await run.next()).value.subtype, 'init');
+                    assert.equal((await run.next()).value.message.content[0].name, 'execute');
+                    if (mode === 'normal') {
+                        const output = (await run.next()).value.message.content[0];
+                        assert.equal(output.is_error, false);
+                        assert.equal(JSON.parse(output.content).ok, true);
+                        assert.equal((await final(run)).is_error, false);
+                        assert.equal(calls, 2);
+                        continue;
+                    }
+                    const pending = mode === 'return' ? run.next() : final(run);
+                    const originals = await Promise.all(files.map(originalFrom));
+                    assert.ok(originals.every((row) => stillRunning(row)));
+                    if (mode === 'return') {
+                        await within(run.return(), 4500);
+                        await within(pending, 1000);
+                    } else {
+                        abort.abort();
+                        const stopped = await within(pending, 4500);
+                        assert.equal(stopped.is_error, true);
+                        assert.match(stopped.result, /stopped/i);
+                        assert.notEqual(stopped.tree_stopped, false);
+                    }
+                    assert.ok(originals.every((row) => !stillRunning(row)), 'no original tool helper can execute');
+                    assert.equal(calls, 1);
+                } finally {
+                    run.cancel();
+                    for (const file of files) if (fs.existsSync(file)) {
+                        const row = JSON.parse(fs.readFileSync(file, 'utf8'));
+                        if (stillRunning(row)) {
+                            try { process.kill(row.pid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
+                        }
+                    }
+                }
+            }
         });
 
         await check('API command natural exit, cancellation and timeout settle inherited and redirected helpers', async () => {

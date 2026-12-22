@@ -2,6 +2,7 @@
 
 /** Shared lifecycle for an agent CLI and API tools that launch a subprocess. */
 const { spawn } = require('child_process');
+const fs = require('fs');
 const readline = require('readline');
 const ev = require('./events');
 
@@ -29,6 +30,30 @@ function treeAlive(pid) {
     try { process.kill(pid, 0); return true; } catch (err) { return err.code !== 'ESRCH'; }
 }
 
+// kill(-pgid, 0) still sees defunct entries on Linux until their new parent reaps them.
+// Only count a group as stopped if it is gone, or we can see that every remaining member is dead.
+function groupRunning(pid) {
+    if (!groupSignal(pid, 0)) return false;
+    if (process.platform !== 'linux') return true;
+    try {
+        let defunct = false;
+        for (const entry of fs.readdirSync('/proc')) {
+            if (!/^\d+$/.test(entry)) continue;
+            let stat;
+            try { stat = fs.readFileSync(`/proc/${entry}/stat`, 'utf8'); }
+            catch (err) {
+                if (err.code === 'ENOENT' || err.code === 'ESRCH') continue;
+                return true;   // a process may not be visible enough to prove it is gone
+            }
+            const [state, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+            if (Number(group) !== pid) continue;
+            if (!/^[ZXx]$/.test(state)) return true;
+            defunct = true;
+        }
+        return !defunct && groupSignal(pid, 0);
+    } catch { return groupSignal(pid, 0); }
+}
+
 async function confirmTree(pid, timeoutMs = CONFIRM_MS, alive = treeAlive) {
     const end = performance.now() + timeoutMs;
     while (alive(pid)) {
@@ -49,7 +74,7 @@ function cleanupError() { return Object.assign(new Error(UNCONFIRMED), { code: '
 /**
  * The leader exiting and the stdio closing are independent. Start tree cleanup on exit; allow ordinary output
  * to drain, then detach our pipe readers at a bounded deadline. A failed stop must also settle without an exit.
- * POSIX confirmation means the owned process group is gone, not proof about arbitrary processes outside it.
+ * POSIX confirmation checks that no owned process group member can execute, not arbitrary processes outside it.
  */
 function startProcess({ cmd, args = [], cwd, env, stdin = null, signal, timeoutMs = 45 * 60_000, graceMs = STOP_GRACE_MS, attach }) {
     let settle;
@@ -115,7 +140,7 @@ function startProcess({ cmd, args = [], cwd, env, stdin = null, signal, timeoutM
         send('SIGKILL');
         // Without POSIX groups we can confirm only the leader. Don't claim a cancelled/failed Windows tree is gone;
         // a normal Windows result may still be used, with a warning that descendant cleanup was not verified.
-        const group = HAS_GROUPS ? confirmTree(child.pid, CONFIRM_MS, (pid) => groupSignal(pid, 0)) : Promise.resolve(null);
+        const group = HAS_GROUPS ? confirmTree(child.pid, CONFIRM_MS, groupRunning) : Promise.resolve(null);
         const drained = within(pipes, DRAIN_MS).then(() => true, () => false);
         Promise.all([group, drained]).then(([gone, didDrain]) => finish(didDrain ? (gone === null && (elected || sig || code !== 0) ? false : gone) : false));
     });
