@@ -32,7 +32,7 @@ const TASK_ROWS_MAX = 20000;
 const TABLES = [
     {
         table: 'run_tasks', subject: 'subject', file: 'run-tasks.json', order: 'created_at',
-        columns: ['id', 'project_id', 'job_id', 'repo', 'ref', 'prompt', 'agent', 'push', 'pull_request', 'state', 'result', 'error', 'started_at', 'finished_at', 'created_at', 'updated_at', 'machine', 'pin', 'model_plan', 'plan_source', 'preset', 'role_runs'],
+        columns: ['id', 'project_id', 'job_id', 'repo', 'ref', 'prompt', 'agent', 'push', 'pull_request', 'state', 'result', 'error', 'started_at', 'finished_at', 'created_at', 'updated_at', 'machine', 'pin', 'model_plan', 'plan_source', 'preset', 'role_runs', 'pinned_at', 'archived_at'],
         // Erased by extraErase below, after the rows that point at these task ids (the SDK deletes the table's rows
         // before calling it, so a default delete here would lose the ids first).
         erase: { keep: 'erased with its task-keyed rows by the service extraErase' },
