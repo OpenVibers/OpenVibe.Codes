@@ -349,6 +349,7 @@ async function createApp(opts = {}) {
         if (timer.unref) timer.unref();
         app.locals.sharingTimer = timer;
     }
+    app.use('/api/v1', require('./http/task-bridge-api').createTaskBridgeApi({ config, keys, bridge: require('./domain/task-bridge').createTaskBridge({ store, now: store.now }), actorLimits: ctx.actorLimits, log }));
     app.use('/api/v1', require('./http/spare-api').createSpareApi({ config, keys, spare: ctx.spare, actorLimits: ctx.actorLimits, log }));
     app.use('/api/v1', createApi(ctx));
     app.use('/api/v1', createSkillsApi({ config, skills: ctx.skills, actorLimits: ctx.actorLimits, log }));
