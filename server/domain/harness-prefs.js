@@ -75,6 +75,31 @@ function merge(stored, patch, knownAgent = () => true) {
     return next;
 }
 
+const FIELDS = ['code_mode', 'model', 'effort', 'instructions', 'skills'];
+
+/**
+ * A field-level patch over the stored map (the /settings/agents form): per agent, only the fields the person changed
+ * in that tab. A named field is set, or cleared by null or ''; every field it does not name, of this agent and of the
+ * others, keeps what is stored now, so a tab opened before another save cannot put old values back.
+ */
+function patchFields(stored, patch, knownAgent = () => true) {
+    const next = present(stored);
+    if (patch == null) return next;
+    if (typeof patch !== 'object' || Array.isArray(patch)) throw Object.assign(new Error('harness_prefs is an object of agent ids'), { status: 422, code: 'settings.harness_invalid' });
+    for (const [id, fields] of Object.entries(patch)) {
+        if (!AGENT.test(id) || !knownAgent(id)) throw Object.assign(new Error(`${String(id).slice(0, 40)} is not a coding agent here`), { status: 422, code: 'settings.harness_unknown' });
+        if (!fields || typeof fields !== 'object' || Array.isArray(fields)) throw Object.assign(new Error('an agent\'s settings are an object'), { status: 422, code: 'settings.harness_invalid' });
+        const entry = { ...(next[id] || {}) };
+        for (const [f, v] of Object.entries(fields)) {
+            if (!FIELDS.includes(f)) throw Object.assign(new Error(`${String(f).slice(0, 40)} is not an agent setting`), { status: 422, code: 'settings.harness_invalid' });
+            if (v == null || v === '') delete entry[f]; else entry[f] = v;
+        }
+        const c = cleanOne(entry);
+        if (c) next[id] = c; else delete next[id];
+    }
+    return next;
+}
+
 /** A job's args with the person's settings for its agent: code mode, then model, effort and instructions. */
 function applyPrefs(args, settings = {}, { name = null } = {}) {
     const out = { ...args };
@@ -95,4 +120,4 @@ function applyPrefs(args, settings = {}, { name = null } = {}) {
     return out;
 }
 
-module.exports = { cleanOne, present, merge, applyPrefs, CODE_MODES, MAX_INSTRUCTIONS };
+module.exports = { cleanOne, present, merge, patchFields, applyPrefs, CODE_MODES, FIELDS, MAX_INSTRUCTIONS };
