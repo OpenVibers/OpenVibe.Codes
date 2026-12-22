@@ -254,11 +254,27 @@ const json = (findings, verdict = 'changes_requested') => JSON.stringify({ verdi
         assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(long.by + long.note), 'never half a surrogate pair');
     });
 
+    await check('date-time: an extended-year or rolled-over moment is refused, never stored', () => {
+        const recs = F.fromReview(json([{ file: 'a.js', line: 1, text: 'the cache never expires' }])).findings;
+        const id = recs[0].finding_id;
+        const ack = (at) => F.acknowledge(recs, id, { by: 'the author' }, at);
+        const yearZero = Date.parse('0000-01-01T00:00:00Z');
+        for (const bad of [
+            new Date(Date.UTC(10000, 0, 1)), Date.UTC(10000, 0, 1), new Date('-000001-01-01T00:00:00Z'), yearZero - 1,
+            '9999-12-31T23:59:59-01:00', '2026-02-31T00:00:00Z', '2026-02-29T00:00:00Z', '2026-01-01T24:00:00Z',
+        ]) {
+            assert.equal(ack(bad), null, `refused: ${String(bad)}`);
+        }
+        assert.equal(ack('9999-12-31T23:59:59Z')[0].disposition.at, '9999-12-31T23:59:59.000Z');
+        assert.equal(ack('2028-02-29T00:00:00Z')[0].disposition.at, '2028-02-29T00:00:00.000Z', 'a real leap day');
+        assert.equal(ack(yearZero)[0].disposition.at, '0000-01-01T00:00:00.000Z', 'year 0000 is still four digits');
+    });
+
     await check('the transcript schema publishes the persisted review shape', () => {
         const schema = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'engine', 'transcript.schema.json'), 'utf8'));
         assert.deepEqual(schema.properties.review.required, ['verdict', 'findings', 'lifecycle']);
         assert.deepEqual(schema.$defs.reviewFinding.properties.state.enum, ['ACTIVE', 'RESOLVED']);
-        assert.deepEqual(schema.$defs.reviewFinding.properties.axis.enum, ['standards', 'spec']);
+        assert.deepEqual(schema.$defs.reviewFinding.properties.axis.enum, ['standards', 'spec', 'both']);
         assert.deepEqual(schema.$defs.reviewLifecycle.required, ['addressed', 'reappeared', 'still_open', 'new']);
     });
     done();

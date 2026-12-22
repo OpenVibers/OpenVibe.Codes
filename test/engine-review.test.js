@@ -202,6 +202,79 @@ const OK = async () => ({ status: 200, ok: true, json: async () => ({ choices: [
             assert.deepEqual(skippedAgain.findings[0].disposition, ack);
         });
 
+        await check('pending-denied: approval wording that withholds approval resolves nothing, hosted, local and single axis', async () => {
+            const { record, acknowledge } = require('../engine/findings');
+            const base = record({ file: 'a.js', line: 1, text: 'the cache never expires' });
+            const prior = acknowledge([{ ...base, axis: 'standards', state: 'ACTIVE' }], base.finding_id, { by: 'the author' }, '2026-12-20T00:00:00Z');
+            const replies = [
+                JSON.stringify({ verdict: 'approval pending', summary: 'waiting on CI', findings: [] }),
+                JSON.stringify({ verdict: 'pending approval', summary: 'waiting on CI' }),
+                JSON.stringify({ verdict: 'approval denied', summary: 'still broken', findings: [] }),
+                JSON.stringify({ verdict: 'approval withheld', summary: 'still broken' }),
+                'Approval pending: the tests have not run yet.',
+                'Approval denied, the cache still never expires.',
+                'Awaiting approval from the owner.',
+                'Approved, pending CI.',
+            ];
+            for (const content of replies) {
+                const fetchImpl = async () => ({ status: 200, ok: true, json: async () => ({ choices: [{ message: { content } }] }) });
+                const hosted = await reviewTwoAxes({ token: 't', model: 'deepseek-chat', patch: '+x', standards: 'rule', prior, fetchImpl });
+                const local = await reviewTwoAxes({ model: 'deepseek-chat', patch: '+x', standards: 'rule', prior, ask: async () => ({ text: content, model: 'gpt-5' }) });
+                const single = await reviewWithAi({ token: 't', model: 'deepseek-chat', patch: '+x', prior, fetchImpl });
+                for (const [where, out] of [['hosted', hosted], ['local', local], ['single axis', single]]) {
+                    const kept = out.findings.find((f) => f.finding_id === base.finding_id);
+                    assert.strictEqual(out.verdict, 'changes_requested', `${content} (${where}) is no approval`);
+                    assert.ok(kept && kept.state === 'ACTIVE', `${content} (${where}) did not resolve the prior finding`);
+                    assert.deepEqual(kept.disposition, prior[0].disposition, `${content} (${where}) kept the acknowledgement`);
+                    assert.strictEqual(out.lifecycle.addressed, 0, `${content} (${where}) addressed nothing`);
+                }
+            }
+            for (const yes of ['{"verdict":"approved","summary":"ok"}', '{"verdict":"APPROVED","summary":"ok"}', 'looks good to me', 'Approved. No changes needed.']) {
+                assert.strictEqual(readReview(yes).verdict, 'approved', `${yes} still approves`);
+            }
+        });
+
+        await check('both-axes-then-skip: a finding both axes raised keeps its acknowledgement when either axis is later skipped', async () => {
+            const { record, acknowledge } = require('../engine/findings');
+            const base = record({ file: 'a.js', line: 1, text: 'the cache never expires' });
+            const reply = (doc) => JSON.stringify(doc);
+            const raise = reply({ verdict: 'changes_requested', summary: 'still there', findings: [{ file: 'a.js', line: 1, text: 'the cache never expires' }] });
+            const clean = reply({ verdict: 'approved', summary: 'fine', findings: [] });
+            const fetchOf = (byAxis) => async (_url, options) => {
+                const content = JSON.parse(options.body).messages[0].content.includes('Spec axis only') ? byAxis.spec : byAxis.standards;
+                return { status: 200, ok: true, json: async () => ({ choices: [{ message: { content } }] }) };
+            };
+            const opts = { token: 't', model: 'deepseek-chat', patch: '+x', standards: 'rule' };
+
+            // A Spec finding, acknowledged; then both axes raise it in one round.
+            const specPrior = acknowledge([{ ...base, axis: 'spec', state: 'ACTIVE' }], base.finding_id, { by: 'the author' }, '2026-12-20T00:00:00Z');
+            const ack = specPrior[0].disposition;
+            const both = await reviewTwoAxes({ ...opts, summary: 'ticket', fetchImpl: fetchOf({ standards: raise, spec: raise }), prior: specPrior });
+            assert.strictEqual(both.findings.length, 1, 'one record for the id');
+            assert.deepEqual([both.findings[0].axis, both.findings[0].state, both.findings[0].disposition], ['both', 'ACTIVE', ack]);
+            // Spec skipped, Standards quiet: the Spec half was not reviewed, so the finding and its acknowledgement stand.
+            const skipped = await reviewTwoAxes({ ...opts, summary: '', fetchImpl: fetchOf({ standards: clean }), prior: both.findings });
+            assert.strictEqual(skipped.findings[0].state, 'ACTIVE', 'a skipped Spec axis never resolves a finding it raised');
+            assert.deepEqual(skipped.findings[0].disposition, ack);
+            assert.strictEqual(skipped.lifecycle.addressed, 0);
+            // Spec skipped, Standards raises it again: still owned by both, still acknowledged.
+            const again = await reviewTwoAxes({ ...opts, summary: '', fetchImpl: fetchOf({ standards: raise }), prior: both.findings });
+            assert.deepEqual([again.findings[0].axis, again.findings[0].state, again.findings[0].disposition], ['both', 'ACTIVE', ack]);
+
+            // A new finding both axes raise is owned by both from the start, and both axes see it next round.
+            const fresh = await reviewTwoAxes({ ...opts, summary: 'ticket', fetchImpl: fetchOf({ standards: raise, spec: raise }), prior: [] });
+            assert.deepEqual([fresh.findings.length, fresh.findings[0].axis, fresh.lifecycle.new], [1, 'both', 1]);
+            const acked = acknowledge(fresh.findings, base.finding_id, { by: 'the author' }, '2026-12-20T00:00:00Z');
+            const quietStandards = await reviewTwoAxes({ ...opts, summary: '', fetchImpl: fetchOf({ standards: clean }), prior: acked });
+            assert.deepEqual([quietStandards.findings[0].state, quietStandards.findings[0].disposition], ['ACTIVE', acked[0].disposition]);
+            const prompts = [];
+            await reviewTwoAxes({ ...opts, summary: 'ticket', prior: acked, fetchImpl: async (url, options) => { prompts.push(JSON.parse(options.body).messages[0].content); return fetchOf({ standards: clean, spec: clean })(url, options); } });
+            assert.ok(prompts.length === 2 && prompts.every((p) => p.includes(base.finding_id)), 'both axes are shown the finding they both raised');
+            // Both axes run and neither raises it: now it is addressed.
+            const done2 = await reviewTwoAxes({ ...opts, summary: 'ticket', fetchImpl: fetchOf({ standards: clean, spec: clean }), prior: acked });
+            assert.deepEqual([done2.findings[0].state, done2.lifecycle.addressed], ['RESOLVED', 1]);
+        });
+
         await check('a silent reviewer passes on a deduplicated, capped ledger; an incomplete 21-active round keeps the acknowledgement', async () => {
             const legacy = Array.from({ length: 26 }, (_, i) => ({ finding_id: `r${i % 23}`, file: `f${i}.js`, text: `t${i}`, state: 'RESOLVED' }));
             const silent = async () => ({ status: 200, ok: true, json: async () => ({ choices: [{ message: { content: '' } }] }) });

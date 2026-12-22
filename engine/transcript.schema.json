@@ -289,7 +289,7 @@
                 "line": { "type": ["integer", "null"], "minimum": 1 },
                 "text": { "type": "string", "minLength": 1, "maxLength": 2000 },
                 "severity": { "type": ["string", "null"], "enum": ["low", "medium", "high", "critical", null] },
-                "axis": { "type": "string", "enum": ["standards", "spec"] },
+                "axis": { "type": "string", "enum": ["standards", "spec", "both"], "description": "The review axis that raised the finding; both when the Standards and Spec axes raised the same finding." },
                 "state": { "type": "string", "enum": ["ACTIVE", "RESOLVED"] },
                 "disposition": {
                     "type": "object",

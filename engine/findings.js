@@ -30,6 +30,9 @@ const MAX_FINDINGS = 3;
 const LEDGER_CAP = 20;
 const RESOLVED_CAP = LEDGER_CAP;
 const SEVERITIES = ['low', 'medium', 'high', 'critical'];
+// The review axis that raised a finding (engine/review.js reviewTwoAxes); 'both' when both axes raised it, so a
+// round that skips either one never resolves it by that axis's absence.
+const AXES = ['standards', 'spec', 'both'];
 
 /** One finding, from what a reviewer said. A record without a file and words has no identity and is dropped. */
 function record(item) {
@@ -45,7 +48,7 @@ function record(item) {
         line,
         text: text.slice(0, 2000),
         severity,
-        ...(item.axis === 'standards' || item.axis === 'spec' ? { axis: item.axis } : {}),
+        ...(AXES.includes(item.axis) ? { axis: item.axis } : {}),
         state: STATE.ACTIVE,
     };
 }
@@ -144,8 +147,8 @@ function normalize(records) {
  * @param {object} [options]
  * @param {boolean} [options.complete] false = the reply was inconclusive: nothing is resolved
  * @param {function} [options.inScope] which priors this round reviewed (default all). A prior out of scope (its
- *   axis did not run) is never resolved by its absence; raised again while ACTIVE it keeps its own axis, so a later
- *   round that again skips that axis still leaves it standing.
+ *   axis, or one of its two, did not run) is never resolved by its absence; raised again while ACTIVE it keeps its
+ *   own axis, so a later round that again skips that axis still leaves it standing.
  * @returns {{ findings: object[], lifecycle: object, line: string|null }} the merged ledger and its line
  */
 function merge(prior = [], current = [], { complete = true, inScope = null } = {}) {
@@ -228,16 +231,34 @@ function fromReview(text, prior = [], { complete = true } = {}) {
 const clip = (value, max) => Array.from(String(value || '').trim()).slice(0, max).join('').trim();
 
 /** An RFC 3339 date-time (the schema's `format: date-time`): a full date, a time and a zone. */
-const DATE_TIME = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
+const DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2}))$/;
+/** What the ledger stores: a four-digit-year UTC ISO date-time. toISOString writes an extended year (±YYYYYY) otherwise. */
+const LEDGER_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
-/** When the acknowledgement happened, as an ISO date-time; null when `at` was given and is not a moment. */
+/** Whether a DATE_TIME string names a real calendar moment (no 31 February, no hour 24), which Date would roll over. */
+function realMoment(text) {
+    const m = DATE_TIME.exec(text);
+    if (!m) return false;
+    const [y, mo, d, h, mi, s] = m.slice(1, 7).map(Number);
+    const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+    const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+    const zone = m[7] === undefined || (+m[7] <= 23 && +m[8] <= 59);
+    return !!days && d >= 1 && d <= days && h <= 23 && mi <= 59 && s <= 59 && zone;
+}
+
+/**
+ * When the acknowledgement happened, as the ledger's ISO date-time; null when `at` was given and is not a moment the
+ * schema can hold: not a date-time, not a real calendar moment, or outside years 0000–9999 once in UTC.
+ */
 function momentOf(at) {
-    if (at === null || at === undefined) return new Date().toISOString();
     let when = null;
-    if (at instanceof Date) when = at;
+    if (at === null || at === undefined) when = new Date();
+    else if (at instanceof Date) when = at;
     else if (typeof at === 'number' && Number.isFinite(at)) when = new Date(at);
-    else if (typeof at === 'string' && DATE_TIME.test(at.trim())) when = new Date(at.trim());
-    return when && Number.isFinite(when.getTime()) ? when.toISOString() : null;
+    else if (typeof at === 'string' && realMoment(at.trim())) when = new Date(at.trim());
+    if (!when || !Number.isFinite(when.getTime())) return null;
+    const iso = when.toISOString();
+    return LEDGER_DATE_TIME.test(iso) ? iso : null;
 }
 
 /**
@@ -245,7 +266,8 @@ function momentOf(at) {
  * is recorded on the ACTIVE record and carried by merge() while the finding stands. It is the one path that
  * sets a disposition: record() ignores any the model writes into its answer. Returns a new ledger, or null
  * when there is nothing to acknowledge (unknown id, already resolved, no usable `by`, or an `at` that is not
- * a date-time — the schema's `at` is always an ISO date-time). The prior ledger is never mutated.
+ * a date-time the schema can hold — the stored `at` is always a four-digit-year ISO date-time). The prior ledger
+ * is never mutated.
  */
 function acknowledge(records, findingId, { by = '', note = '' } = {}, at = null) {
     const who = clip(by, 80);
@@ -268,6 +290,6 @@ function priorBrief(records, limit = 8000) {
 }
 
 module.exports = {
-    STATE, MAX_FINDINGS, RESOLVED_CAP, LEDGER_CAP,
+    STATE, MAX_FINDINGS, RESOLVED_CAP, LEDGER_CAP, AXES,
     record, read, parse, merge, fromReview, capFindings, normalize, acknowledge, priorBrief, lifecycleLine,
 };

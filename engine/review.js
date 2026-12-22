@@ -120,9 +120,20 @@ function reviewPrompt({ patch = '', summary = '', tests = null, prior = [], revi
     ].filter(Boolean).join('\n');
 }
 
-/** An approval the reviewer itself negates ("not approved", "can't approve", "disapproved"): never an approval. */
-const NOT_APPROVED = /\b(?:dis|un)approv|\bno\s+approv|\b(?:not|never|cannot|can't|can not|won't|wouldn't|don't|doesn't|do not|does not|isn't|is not|unable to)\s+(?:(?:yet|be|been|i|we|really|fully|quite|ready to|able to)\s+){0,2}(?:approv|lgtm|looks? (?:good|fine))/i;
+/**
+ * Approval wording that is no approval: negated ("not approved", "can't approve", "disapproved"), withheld or
+ * deferred ("approval pending", "awaiting approval", "approval denied", "approved pending CI", "conditionally
+ * approved"). Any of these reads as a change request, which with no findings is inconclusive and resolves nothing.
+ */
+const NOT_APPROVED = new RegExp([
+    /\b(?:dis|un)approv|\bno\s+approv/.source,
+    /\b(?:not|never|cannot|can't|can not|won't|wouldn't|don't|doesn't|do not|does not|isn't|is not|unable to)\s+(?:(?:yet|be|been|i|we|really|fully|quite|ready to|able to)\s+){0,2}(?:approv|lgtm|looks? (?:good|fine))/.source,
+    /\b(?:pending|awaiting|awaits?|withh[oe]ld\w*|den(?:y|ies|ied|ying)|refus\w*|reject\w*|declin\w*|revok\w*|withdr[ae]w\w*|block\w*|requir\w*|needs?|needed|needing|seek\w*|sought|request\w*|subject to|before|until|without|for|conditional(?:ly)?|provisional(?:ly)?|tentative(?:ly)?|partial(?:ly)?|partly)\s+(?:(?:the|an?|your|my|our|their|its|final|formal|full|further|any)\s+){0,2}approv/.source,
+    /\bapprov\w*[\s:,\u2013\u2014-]+(?:(?:is|was|has|have|had|been|be|being|are|were|remains?|remained|still|currently|stays?|now|yet|on)\s+){0,3}(?:pending|denied|withheld|refused|rejected|declined|revoked|withdrawn|blocked|required|needed|requested|conditional|deferred|postponed|hold|outstanding|missing|not\b|subject to|until|once|if|when|after)/.source,
+].join('|'), 'i');
 const APPROVED_WORDS = /\bapprov|looks good|looks fine|lgtm|no changes\b/i;
+/** A verdict field that approves: one of the approval words alone. "approval pending" or "approved?" is not one. */
+const APPROVED_VERDICT = /^(?:approved?|lgtm|ship(?: it)?|looks good(?: to me)?)[.!]?$/;
 
 /**
  * The answer as JSON, or as the words in it, with the findings it raised (an empty list on approval).
@@ -147,9 +158,9 @@ function readReview(text) {
         try { doc = JSON.parse(raw.slice(start, end + 1)); } catch { /* not JSON: read the words */ }
         if (doc && typeof doc === 'object') {
             const verdict = String(doc.verdict || '').toLowerCase().trim();
-            // A verdict the reviewer wrote is read as written: only an un-negated approval approves; any other
-            // verdict ("not approved", "needs work", "rejected") is a change request.
-            if (verdict) return out(!NOT_APPROVED.test(verdict) && /approv|looks good|lgtm|^ship$/.test(verdict) ? 'approved' : 'changes_requested', doc.summary || raw);
+            // A verdict the reviewer wrote is read as written: only a bare approval word approves; any other
+            // verdict ("not approved", "approval pending", "approval denied", "needs work") is a change request.
+            if (verdict) return out(APPROVED_VERDICT.test(verdict.replace(/[\s_]+/g, ' ')) ? 'approved' : 'changes_requested', doc.summary || raw);
             if (doc.summary) return out('changes_requested', doc.summary);
         }
     }
@@ -284,8 +295,9 @@ async function reviewLocally({ ask, prompt, model, family, prior = [], reviewedH
 async function reviewTwoAxes(options = {}) {
     const spec = String(options.summary || '').trim();
     const prior = Array.isArray(options.prior) ? options.prior : [];
-    const standards = await reviewWithAi({ ...options, axis: 'standards', summary: '', prior: prior.filter((f) => !f.axis || f.axis === 'standards') });
-    const specification = spec ? await reviewWithAi({ ...options, axis: 'spec', prior: prior.filter((f) => !f.axis || f.axis === 'spec') }) : null;
+    // Each axis is shown its own priors, the ones both raised, and those with no axis.
+    const standards = await reviewWithAi({ ...options, axis: 'standards', summary: '', prior: prior.filter((f) => f.axis !== 'spec') });
+    const specification = spec ? await reviewWithAi({ ...options, axis: 'spec', prior: prior.filter((f) => f.axis !== 'standards') }) : null;
     const { merge, lifecycleLine, parse } = require('./findings');
     if (!standards.reviewed || (specification && !specification.reviewed)) return {
         ...standards, verdict: 'changes_requested', summary: 'a reviewer said nothing',
@@ -294,17 +306,22 @@ async function reviewTwoAxes(options = {}) {
     };
     const standardFindings = parse(JSON.stringify({ findings: standards.raw_findings.map((f) => ({ ...f, axis: 'standards' })) }));
     const specFindings = specification ? parse(JSON.stringify({ findings: specification.raw_findings.map((f) => ({ ...f, axis: 'spec' })) })) : [];
-    const current = [];
+    const interleaved = [];
     for (let i = 0; i < MAX_FINDINGS; i++) {
-        if (standardFindings[i]) current.push(standardFindings[i]);
-        if (specFindings[i]) current.push(specFindings[i]);
+        if (standardFindings[i]) interleaved.push(standardFindings[i]);
+        if (specFindings[i]) interleaved.push(specFindings[i]);
     }
+    // One finding raised on both axes is one record owned by both: a later round that skips either axis then
+    // never resolves it (nor drops its acknowledgement) just because the axis that happened to be kept was quiet.
+    const onSpec = new Set(specFindings.map((f) => f.finding_id));
+    const onBoth = new Set(standardFindings.filter((f) => onSpec.has(f.finding_id)).map((f) => f.finding_id));
+    const current = interleaved.map((f) => (onBoth.has(f.finding_id) ? { ...f, axis: 'both' } : f));
     // Either axis inconclusive (a change request whose findings were not all read) resolves nothing this round.
     const complete = standards.complete === true && (!specification || specification.complete === true);
-    // Without a ticket spec the spec axis did not run: its priors are out of scope — never resolved by their
-    // absence, and one Standards raises again is matched against them (still open or reappeared, never new)
-    // while an ACTIVE one keeps its spec axis and acknowledgement.
-    const merged = merge(prior, current, { complete, inScope: spec ? null : (f) => f.axis !== 'spec' });
+    // Without a ticket spec the spec axis did not run: its priors (spec, or both axes) are out of scope — never
+    // resolved by their absence, and one Standards raises again is matched against them (still open or
+    // reappeared, never new) while an ACTIVE one keeps its axis and acknowledgement.
+    const merged = merge(prior, current, { complete, inScope: spec ? null : (f) => f.axis !== 'spec' && f.axis !== 'both' });
     const failed = standards.verdict !== 'approved' || (specification && specification.verdict !== 'approved');
     return {
         ...standards,
