@@ -9,9 +9,15 @@
  * caller's args, which keeps a preset code_mode the prefs meant to remove) fails an assertion here:
  * run-tasks carries the preset through its stored args, and /improve/start only applies prefs at all since
  * its task store is wired with userSettings.
+ *
+ * The conductor's turn args (conductor.js turnArgs) have no channel for a code_mode or an effort today, so its
+ * real input alone cannot tell the in-place application from the old merge. One check seeds both on the real
+ * turn args at the prefs seam (the shared harness-prefs module the conductor reaches at call time): the turn
+ * still comes from POST /api/v1/conductor and still reaches Run, and the old merge would submit the preset.
  */
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
+const prefs = require('../server/domain/harness-prefs');
 
 const NODE = 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N1';
 const DEVICE = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2N1';
@@ -55,6 +61,32 @@ const DEVICE = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2N1';
             assert.strictEqual(args.effort, 'high', 'the saved reasoning fills when none is named');
             assert.ok(!('code_mode' in args), 'saved Off submits no code_mode key');
             assert.ok(args.prompt.includes('Standing instructions for') && args.prompt.endsWith('Be terse.'), 'saved instructions are appended to the turn');
+        });
+
+        await check('conductor dispatch: a preset code_mode on the turn is removed by saved Off, a preset reasoning wins', async () => {
+            const real = { applyPrefs: prefs.applyPrefs, applyPrefsInPlace: prefs.applyPrefsInPlace };
+            const seeded = [];
+            // The turn as a preset channel would build it: strict code mode and low reasoning, set before the prefs.
+            const seed = (args) => {
+                if (args && args.kind === 'conductor') { args.code_mode = 'strict'; args.effort = 'low'; seeded.push(args.message_id); }
+            };
+            prefs.applyPrefs = (args, ...rest) => { seed(args); return real.applyPrefs(args, ...rest); };
+            prefs.applyPrefsInPlace = (args, ...rest) => { seed(args); return real.applyPrefsInPlace(args, ...rest); };
+            try {
+                const res = await post('/api/v1/conductor', ada, { folder: '/home/ada/openvibe', machine: NODE, model: 'explicit-model', safety: 'ask', note: 'with a preset' });
+                assert.strictEqual(res.status, 201, res.text);
+                assert.strictEqual(seeded.length, 1, 'the conductor applied the prefs once, to its turn');
+                const args = lastSubmit().args;
+                assert.strictEqual(args.kind, 'conductor');
+                assert.strictEqual(args.message_id, seeded[0], 'the submitted turn is the seeded one');
+                assert.ok(!('code_mode' in args), 'the preset code_mode does not survive saved Off');
+                assert.strictEqual(args.model, 'explicit-model', 'the explicit model beats the saved one');
+                assert.strictEqual(args.effort, 'low', 'the preset reasoning beats the saved one');
+                assert.ok(args.prompt.includes('Standing instructions for') && args.prompt.endsWith('Be terse.'), 'saved instructions are appended');
+            } finally {
+                prefs.applyPrefs = real.applyPrefs;
+                prefs.applyPrefsInPlace = real.applyPrefsInPlace;
+            }
         });
 
         await check('run-task dispatch: a preset code_mode is removed by saved Off, preset model and reasoning win', async () => {
