@@ -10,6 +10,7 @@ const ev = require('../harness/events');
 const { check, done } = require('./helpers/boot');
 const cli = require('../harness/adapters/cli');
 const { fakeAgents } = require('./helpers/fake-agents');
+const { stillRunning } = require('./fixtures/owned-tree-helper.cjs');
 
 async function final(run) {
     const results = [];
@@ -93,31 +94,91 @@ async function final(run) {
             assert.equal(calls, 0);
         });
 
-        // A fixed, harmless command and private pid files. No external provider or actual agent process is involved.
-        const command = (file, pipe, linger) => `sleep 20${pipe ? '' : ' >/dev/null 2>&1'} & printf '%s' "$!" > "${file}"; echo ready${linger ? '; wait' : ''}`;
+        await check('Stop during an already-visible retry warning skips backoff and does not report a process error', async () => {
+            for (const make of [
+                (signal, fetch) => apiAgent({ id: 'local', name: 'Local', baseUrl: env.OPENVIBE_CODES_BASE_URL }).start(
+                    { prompt: 'ordinary local fixture', cwd: f.work, signal }, { env, fetch }),
+                (signal, fetch) => createHarness({ env, fetch }).run(
+                    { prompt: 'ordinary local fixture', cwd: f.work, agent: 'openai-compatible', signal }),
+            ]) {
+                const source = new AbortController();
+                let requests = 0;
+                const run = make(source.signal, async () => {
+                    requests++;
+                    return new Response(JSON.stringify({ message: 'busy' }), { status: 503, headers: { 'Retry-After': '3' } });
+                });
+                assert.equal((await run.next()).value.subtype, 'init');
+                assert.equal((await run.next()).value.subtype, 'warning');
+                source.abort();
+                run.cancel(); run.cancel();
+                const at = performance.now();
+                const outcome = await final(run);
+                assert.match(outcome.result, /stopped/i);
+                assert.notEqual(outcome.tree_stopped, false);
+                assert.equal(requests, 1);
+                assert.ok(performance.now() - at < 1200, 'an already-aborted signal cannot wait out Retry-After');
+            }
+        });
+
+        // The synthetic helper publishes its own identity atomically before the shell prints readiness.
+        const fixture = path.join(__dirname, 'fixtures', 'owned-tree-helper.cjs');
+        const sh = (value) => "'" + String(value).replaceAll("'", "'\"'\"'") + "'";
+        const command = (file, pipe, linger) => `${sh(process.execPath)} ${sh(fixture)} ${sh(file)}${pipe ? '' : ' >/dev/null 2>&1'} &
+            while [ ! -s ${sh(file)} ]; do sleep 0.01; done; echo ready${linger ? '; wait' : ''}`;
         const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err.code !== 'ESRCH'; } };
-        async function pidFrom(file) {
+        async function readFixture(file, read) {
             const end = Date.now() + 3000;
-            while (!fs.existsSync(file) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 10));
-            return Number(fs.readFileSync(file, 'utf8'));
+            do {
+                try {
+                    const hit = read(fs.readFileSync(file, 'utf8'));
+                    if (hit) return hit;
+                } catch (e) {
+                    if (e.code !== 'ENOENT' && !(e instanceof SyntaxError)) throw e;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            } while (Date.now() < end);
+            assert.fail('the synthetic process never published its identity');
         }
+        const positive = (pid) => Number.isSafeInteger(pid) && pid > 1;
+        const pidFrom = (file) => readFixture(file, (text) => positive(Number(text)) ? Number(text) : null);
+        const originalFrom = (file) => readFixture(file, (text) => {
+            const row = JSON.parse(text);
+            return positive(row?.pid) && typeof row.born === 'string' && row.born ? row : null;
+        });
+
+        await check('owned helper verification distinguishes original, reused, absent and already-stopped processes', async () => {
+            const original = { pid: 500, born: 'first', state: 'S' };
+            assert.ok(stillRunning(original, original));
+            assert.ok(!stillRunning(original, { ...original, born: 'later' }));
+            assert.ok(!stillRunning(original, { ...original, state: 'Z' }));
+            assert.ok(!stillRunning(original, null));
+        });
 
         await check('API command natural exit, cancellation and timeout settle inherited and redirected helpers', async () => {
             for (const pipe of [false, true]) for (const mode of ['exit', 'abort', 'timeout']) {
                 const source = new AbortController();
                 const file = path.join(f.work, `helper-${pipe}-${mode}`);
                 const started = performance.now();
-                const pending = runCommand(command(file, pipe, mode !== 'exit'), f.work, source.signal, null, mode === 'timeout' ? 1100 : 5000);
-                const pid = await pidFrom(file);
-                if (mode === 'abort') source.abort();
+                let ready, output = '';
+                const printed = new Promise((resolve) => { ready = resolve; });
+                const pending = runCommand(command(file, pipe, mode !== 'exit'), f.work, source.signal, (chunk) => {
+                    output += chunk;
+                    if (output.includes('ready')) ready(output);
+                }, mode === 'timeout' ? 2500 : 5000);
+                const original = await originalFrom(file);
+                if (mode === 'abort') {
+                    // The child's receipt precedes the shell's output. Wait for both before requesting Stop.
+                    assert.match(await Promise.race([printed, pending.then(([text]) => text)]), /ready/);
+                    source.abort();
+                }
                 const [text, failed, treeStopped] = await pending;
                 assert.match(text, /ready/);
                 assert.equal(treeStopped, true);
                 assert.equal(failed, mode !== 'exit');
                 if (mode === 'abort') assert.match(text, /stopped/i);
                 if (mode === 'timeout') assert.match(text, /time limit/i);
-                assert.ok(!alive(pid), 'helper is gone when the command returns');
-                assert.ok(performance.now() - started < 4000, 'did not wait for the helper to finish on its own');
+                assert.ok(!stillRunning(original), 'the original helper has stopped: ' + mode + ', inherited pipes ' + pipe);
+                assert.ok(performance.now() - started < 6000, 'did not wait for the helper to finish on its own');
             }
         });
 
@@ -129,17 +190,17 @@ async function final(run) {
                 const h = createHarness({ env, fetch: fetcher });
                 const handle = h.run({ prompt: 'local fixture', agent: 'openai-compatible', cwd: f.work, permission: 'full', handoff: false });
                 const error = new Error('fixture consumer threw');
-                let pid;
+                let original;
                 if (method === 'break') {
-                    for await (const e of handle) if (e.subtype === 'tool_progress') { pid = await pidFrom(file); break; }
+                    for await (const e of handle) if (e.subtype === 'tool_progress') { original = await originalFrom(file); break; }
                 } else {
                     let e;
                     do { e = await handle.next(); assert.ok(!e.done); } while (e.value.subtype !== 'tool_progress');
-                    pid = await pidFrom(file);
+                    original = await originalFrom(file);
                     if (method === 'return') await handle.return();
                     else await assert.rejects(handle.throw(error), (seen) => seen === error);
                 }
-                assert.ok(pid > 0 && !alive(pid), 'closing the iterator waits for the owned helper');
+                assert.ok(original && !stillRunning(original), 'closing the iterator waits for the owned helper');
                 assert.match(handle.summary().result.result, /stopped/i);
             }
         });

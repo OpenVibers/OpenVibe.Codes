@@ -172,10 +172,17 @@ function retryWait(attempt, retryAfter, base) {
 }
 
 function pause(ms, signal) {
+    // A reader may stop while the generator is paused on the retry warning.
+    if (!ms || signal?.aborted) return Promise.resolve();
     return new Promise((resolve) => {
-        if (!ms) return resolve();
-        const timer = setTimeout(resolve, ms);
-        if (signal) signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+        const done = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', done);
+            resolve();
+        };
+        const timer = setTimeout(done, ms);
+        signal?.addEventListener('abort', done, { once: true });
+        if (signal?.aborted) done();
     });
 }
 

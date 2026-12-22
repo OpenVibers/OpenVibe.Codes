@@ -21,6 +21,7 @@ const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const { createHarness } = require('../harness');
+const { within, CLEANUP_TIMEOUT_MS, cleanupError } = require('../harness/process');
 const { version: VERSION } = require('../package.json');
 
 const PROTOCOL_VERSION = 1;
@@ -32,13 +33,15 @@ const MODES = [
 const KIND = { Read: 'read', LS: 'read', Grep: 'search', Glob: 'search', Write: 'edit', Edit: 'edit', MultiEdit: 'edit', Bash: 'execute', WebFetch: 'fetch', WebSearch: 'fetch', Advise: 'think' };
 const HISTORY_MAX = 40;
 
-function acp({ argv = [], input = process.stdin, output = process.stdout, env = process.env, harness = createHarness({ env }) } = {}) {
+function acp({ argv = [], input = process.stdin, output = process.stdout, errors = process.stderr, env = process.env, harness = createHarness({ env }) } = {}) {
     const defaults = { permission: 'edit', agent: null };
     for (let i = 0; i < argv.length; i++) {
         if (argv[i] === '--permission' && MODES.some((m) => m.id === argv[i + 1])) defaults.permission = argv[++i];
         else if (argv[i] === '--agent' && argv[i + 1]) defaults.agent = argv[++i];
     }
-    const send = (m) => output.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`);
+    let closing = false;
+    const prompts = new Set();
+    const send = (m) => { if (!closing) output.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`); };
     const update = (sessionId, u) => send({ method: 'session/update', params: { sessionId, update: u } });
     const sessions = new Map();
     const dir = path.join(harness.store.root, 'acp-sessions');
@@ -148,7 +151,7 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, env = 
         const saved = harness.store.loadRun(run.runId) || {};
         const lastAttempt = [...(saved.attempts || [])].reverse().find((a) => a.session_id) || null;
         s.last = lastAttempt ? { agent: lastAttempt.agent, session_id: lastAttempt.session_id, model: s.model, run_id: run.runId } : null;
-        if (final && final.is_error && !controller.signal.aborted) {
+        if (final?.tree_stopped === false || (final && final.is_error && !controller.signal.aborted)) {
             update(s.id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `The task did not finish: ${final.result}\n` } });
         }
         s.history.push({ role: 'user', text }, { role: 'agent', text: (final && final.is_error ? `(did not finish: ${final.result})` : answer) || '' });
@@ -156,7 +159,10 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, env = 
         persist(s);
         return {
             stopReason: controller.signal.aborted ? 'cancelled' : 'end_turn',
-            _meta: { openvibe: { run_id: run.runId, agents, ok: !!(final && !final.is_error), cost_usd: final ? final.total_cost_usd || 0 : 0 } },
+            _meta: { openvibe: {
+                run_id: run.runId, agents, ok: !!(final && !final.is_error), cost_usd: final ? final.total_cost_usd || 0 : 0,
+                ...(final?.tree_stopped === false ? { tree_stopped: false } : {}),
+            } },
         };
     }
 
@@ -219,12 +225,32 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, env = 
                 return undefined;
             }
             if (m.id === undefined || m.id === null) return undefined;   // another notification: nothing to answer
-            Promise.resolve().then(() => handle(m))
-                .then((result) => send({ id: m.id, result: result === undefined ? null : result }))
-                .catch((err) => send({ id: m.id, error: { code: Number.isInteger(err.code) ? err.code : -32603, message: String(err.message || 'failed').slice(0, 500) } }));
+            const request = Promise.resolve().then(() => closing ? undefined : handle(m));
+            if (m.method === 'session/prompt') prompts.add(request);
+            request.then(
+                (result) => { prompts.delete(request); send({ id: m.id, result: result === undefined ? null : result }); },
+                (err) => {
+                    prompts.delete(request);
+                    send({ id: m.id, error: { code: Number.isInteger(err.code) ? err.code : -32603, message: String(err.message || 'failed').slice(0, 500) } });
+                },
+            );
             return undefined;
         });
-        rl.on('close', () => { for (const s of sessions.values()) if (s.controller) s.controller.abort(); resolve(0); });
+        rl.once('close', async () => {
+            closing = true;
+            const active = [...prompts];
+            for (const s of sessions.values()) s.controller?.abort();
+            // The bin exits as soon as ACP resolves. Give the active prompts their bounded cleanup
+            // window first, without writing replies to a disconnected editor.
+            try {
+                const outcomes = await within(Promise.allSettled(active), CLEANUP_TIMEOUT_MS + 1000);
+                if (!outcomes.some((outcome) => outcome.status === 'fulfilled'
+                    ? outcome.value?._meta?.openvibe?.tree_stopped === false
+                    : outcome.reason?.code === 'harness.cleanup_unconfirmed')) return resolve(0);
+            } catch { /* the shutdown deadline also means cleanup is unconfirmed */ }
+            try { errors.write('openvibe-codes: ' + cleanupError().message + '\n'); } catch { /* diagnostic stream closed */ }
+            return resolve(1);
+        });
     });
 }
 
