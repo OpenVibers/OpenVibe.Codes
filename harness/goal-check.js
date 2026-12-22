@@ -51,8 +51,9 @@ function window(max = MAX_OUTPUT) {
         },
         get bytes() { return bytes; },
         text() {
+            // Nothing left out: head and tail are the whole output, so decode them joined (a character may straddle the junction).
+            if (bytes <= head.length + tail.length) return Buffer.concat([head, tail]).toString('utf8');
             const start = new StringDecoder('utf8').write(head);   // holds back a character cut at the end
-            if (bytes <= head.length + tail.length) return start + tail.toString('utf8');
             let from = 0;
             while (from < 3 && from < tail.length && (tail[from] & 0xc0) === 0x80) from++;   // a character cut at the start
             const omitted = bytes - head.length - tail.length + from;
@@ -137,6 +138,16 @@ async function url(value, { fetchImpl = globalThis.fetch, timeoutMs = 30_000 } =
     }
 }
 
+/** How a check really ended, for the saved evidence and record: a stopped helper or a cut output must not read as a plain pass. */
+function ending(checked) {
+    const c = checked || {};
+    return {
+        timed_out: c.timed_out === true,
+        stopped_leftovers: c.stopped_leftovers === true,
+        output_bytes: c.output_bytes == null ? null : c.output_bytes,
+    };
+}
+
 /**
  * Run one typed check. Never throws for a check that fails: a failure is the answer the verifier needs.
  *
@@ -158,4 +169,4 @@ async function runCheck(check, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl 
     return { kind, value, ok: false, output: `unknown check kind ${JSON.stringify(kind)}`, at };
 }
 
-module.exports = { runCheck, command, bounded, window, MAX_OUTPUT, DEFAULT_TIMEOUT_MS, DRAIN_MS };
+module.exports = { runCheck, ending, command, bounded, window, MAX_OUTPUT, DEFAULT_TIMEOUT_MS, DRAIN_MS };

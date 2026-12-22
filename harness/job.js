@@ -21,7 +21,7 @@ const path = require('path');
 const { execFile } = require('child_process');
 const { collectProof } = require('../engine/proof');
 const { createCheckpoints, toolPaths } = require('./checkpoints');
-const { runCheck } = require('./goal-check');
+const { runCheck, ending } = require('./goal-check');
 const { boundedEvidence } = require('../engine/goal');
 const { validatePlan } = require('../engine/model-plan');
 const { repositoryPlan, selectPlan, resolveRepositoryPlan, runModelPlan } = require('./model-plan');
@@ -1149,7 +1149,7 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
             try {
                 const checked = await runCheck(job.goal.check, { cwd: work, fetchImpl });
                 const evidence = boundedEvidence(JSON.stringify({
-                    check: { kind: checked.kind, value: checked.value, ok: checked.ok, exit_code: checked.exit_code, status: checked.status, output: checked.output },
+                    check: { kind: checked.kind, value: checked.value, ok: checked.ok, exit_code: checked.exit_code, status: checked.status, ...ending(checked), output: checked.output },
                     summary: answer.slice(0, 4000),
                     files: result.files.slice(0, 200).map((f) => ({ path: f.path, added: f.added, removed: f.removed })),
                     proof: result.proof ? result.proof.items.map((i) => ({ kind: i.kind, label: i.label, ok: i.ok, skipped: !!i.skipped, summary: i.summary })) : null,
@@ -1160,7 +1160,7 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                     proposal: answer.slice(0, 4000),
                     check_output: checked.output,
                     evidence,
-                    checked: { ok: checked.ok, exit_code: checked.exit_code == null ? null : checked.exit_code, status: checked.status == null ? null : checked.status, at: checked.at },
+                    checked: { ok: checked.ok, exit_code: checked.exit_code == null ? null : checked.exit_code, status: checked.status == null ? null : checked.status, ...ending(checked), at: checked.at },
                 };
                 say({ t: 'note', level: checked.ok === false ? 'warning' : 'info', text: `The goal check ${checked.ok === true ? 'passed' : checked.ok === false ? 'did not pass' : 'is for the verifier'}: ${checked.kind} ${checked.value.slice(0, 300)}` });
                 if (checked.output) say({ t: 'note', level: 'info', text: `Check output: ${checked.output.slice(-2000)}` });

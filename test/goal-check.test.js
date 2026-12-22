@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { check, done } = require('./helpers/boot');
-const { runCheck, bounded, MAX_OUTPUT } = require('../harness/goal-check');
+const { runCheck, ending, bounded, window, MAX_OUTPUT } = require('../harness/goal-check');
 
 (async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-check-'));
@@ -33,6 +33,30 @@ const { runCheck, bounded, MAX_OUTPUT } = require('../harness/goal-check');
             assert.match(r.output, /bytes of output left out/);
             assert.ok(!r.output.includes('\ufffd'), 'no character is cut in half');
             assert.ok(Buffer.byteLength(r.output, 'utf8') <= MAX_OUTPUT);
+        });
+
+        await check('output that fits the window keeps a character straddling the head/tail junction', async () => {
+            const w = window(1000);   // head 468 bytes, tail 468 bytes: the character below starts at byte 467
+            w.add(Buffer.from('a'.repeat(467) + '日' + 'b'.repeat(100), 'utf8'));
+            const text = w.text();
+            assert.ok(text.includes('日'), 'the character survived');
+            assert.ok(!text.includes('\ufffd'));
+            assert.equal(text, 'a'.repeat(467) + '日' + 'b'.repeat(100));
+            // fed in odd pieces, so the cut lands inside the character
+            const v = window(1000);
+            const raw = Buffer.from('a'.repeat(467) + '日' + 'b'.repeat(100), 'utf8');
+            for (let i = 0; i < raw.length; i += 7) v.add(raw.subarray(i, i + 7));
+            assert.equal(v.text(), text);
+        });
+
+        await check('the saved record says how a check really ended', async () => {
+            const stopped = await runCheck({ kind: 'command', value: 'sleep 30 & echo done' }, { cwd: dir });
+            assert.deepEqual(ending(stopped), { timed_out: false, stopped_leftovers: true, output_bytes: stopped.output_bytes });
+            const slow = await runCheck({ kind: 'command', value: 'sleep 30' }, { cwd: dir, timeoutMs: 200 });
+            assert.equal(ending(slow).timed_out, true);
+            assert.deepEqual(ending({ ok: true }), { timed_out: false, stopped_leftovers: false, output_bytes: null });
+            const src = fs.readFileSync(path.join(__dirname, '..', 'harness', 'job.js'), 'utf8');
+            assert.equal((src.match(/\.\.\.ending\(checked\)/g) || []).length, 2, 'job.js puts it in both the evidence and the saved check');
         });
 
         await check('bounded() cuts a string at both ends on whole characters', async () => {
