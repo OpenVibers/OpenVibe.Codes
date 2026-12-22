@@ -48,7 +48,7 @@ const HOW = `<section class="c4-card lp-how" aria-labelledby="lp-how"><h2 id="lp
 /** The page a visitor (and the Markdown twin, llms-full.txt) gets: the six loops and how they run. */
 function publicView() {
     return {
-        agent: true, index: true, title: 'Loops', description: LEAD,
+        agent: true, index: true, title: 'Product Loops: Checks That Keep Software Right', description: LEAD,
         body: raw(`<h1>Loops</h1><p class="lead">${esc(LEAD)}</p><h2>Six loops</h2><ul>${LOOPS.map((l) => `<li><strong>${esc(l.name)}</strong>: ${esc(l.what)}</li>`).join('')}</ul>${HOW}`),
     };
 }
