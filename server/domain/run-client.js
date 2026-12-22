@@ -33,8 +33,9 @@ function createRunClient({ config, fetchImpl = globalThis.fetch, now = () => Dat
         let res;
         let auth;
         try { auth = await tokens.authHeaders(); }
-        catch (e) { throw new RunError(503, 'run.unavailable', `OpenVibe.Run did not answer: ${e.message}`); }
-        if (beforeSend && !await beforeSend()) throw new RunError(409, 'run.submit_not_admitted', 'the pull request wake ended before submission');
+        // Nothing has left Codes yet: such a failure is marked unsent, so a caller knows Run cannot have the request.
+        catch (e) { throw Object.assign(new RunError(503, 'run.unavailable', `OpenVibe.Run did not answer: ${e.message}`), { unsent: true }); }
+        if (beforeSend && !await beforeSend()) throw Object.assign(new RunError(409, 'run.submit_not_admitted', 'the pull request wake ended before submission'), { unsent: true });
         try {
             res = await fetchImpl(`${base}${path}`, {
                 method,

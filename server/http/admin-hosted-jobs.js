@@ -2,12 +2,16 @@
 
 /**
  * Hosted coding jobs, the owner's API (plan 271): jobs on OpenVibe's own Run workers, each with a budget that is
- * enforced and a bill that is reconciled (server/domain/hosted-jobs.js). The owner alone uses it, and only while
- * CODES_HOSTED_JOBS is on; a job is always the owner's own, in a project of theirs.
+ * enforced and a bill that is reconciled (server/domain/hosted-jobs.js). The owner alone uses it; a job is always the
+ * owner's own, in a project of theirs. CODES_HOSTED_JOBS off stops new jobs only: the jobs already started are still
+ * listed, stopped and settled.
  *
  *   GET  /api/v1/admin/hosted-jobs              { enabled, max_usd, max_minutes, jobs: [...] }
- *   POST /api/v1/admin/hosted-jobs              { project, repo, prompt, agent?, budget: { usd, minutes? } } → 201 the job
- *   POST /api/v1/admin/hosted-jobs/:id/settle   the job, with where it ran and what was billed once it ended
+ *   POST /api/v1/admin/hosted-jobs              { idempotency_key, project, repo, prompt, agent?, budget: { usd, minutes? } }
+ *        → 201 the new job · 200 the job this key already started (a retry) · 202 sent, but Run's answer was lost:
+ *          the same request again finds the job
+ *   POST /api/v1/admin/hosted-jobs/:id/stop     the job, its stop recorded (and sent to Run once Run has named the job)
+ *   POST /api/v1/admin/hosted-jobs/:id/settle   the job, with where it ran and its versioned receipt
  */
 const express = require('express');
 const contracts = require('openvibe-contracts');
@@ -40,7 +44,7 @@ function createAdminHostedJobs({ config, hostedJobs }) {
     api.get('/admin/hosted-jobs', async (req, res) => {
         if (!gate(req, res)) return;
         const h = config.hosted || {};
-        const jobs = h.enabled ? (await hostedJobs.list(50)).map(view) : [];
+        const jobs = (await hostedJobs.list(50)).filter((r) => r.subject === req.viewer.subject).map(view);
         return res.json({ enabled: !!h.enabled, max_usd: Number(h.maxUsd), max_minutes: Number(h.maxMinutes), jobs });
     });
 
@@ -48,16 +52,24 @@ function createAdminHostedJobs({ config, hostedJobs }) {
         if (!gate(req, res)) return;
         const b = req.body && typeof req.body === 'object' ? req.body : {};
         try {
-            const row = await hostedJobs.start({ subject: req.viewer.subject, project: b.project, repo: b.repo, prompt: b.prompt, agent: b.agent || undefined, budget: b.budget });
-            return res.status(201).json(view(row));
+            const { row, created } = await hostedJobs.start({ subject: req.viewer.subject, key: b.idempotency_key, project: b.project, repo: b.repo, prompt: b.prompt, agent: b.agent || undefined, budget: b.budget });
+            const status = row.state === 'submit_unknown' ? 202 : created ? 201 : 200;
+            return res.status(status).json({ ...view(row), created: Boolean(created) });
+        } catch (e) { return failed(req, res, e); }
+    });
+
+    // Stop and settle work whether or not the switch is on: off stops new jobs, never the ones already running.
+    api.post('/admin/hosted-jobs/:id/stop', async (req, res) => {
+        if (!gate(req, res)) return;
+        try {
+            return res.json(view(await hostedJobs.stop(String(req.params.id).slice(0, 64), req.viewer.subject)));
         } catch (e) { return failed(req, res, e); }
     });
 
     api.post('/admin/hosted-jobs/:id/settle', async (req, res) => {
         if (!gate(req, res)) return;
-        if (!(config.hosted && config.hosted.enabled)) return problem(req, res, 409, 'codes.hosted_off', 'Hosted jobs are off');
         try {
-            return res.json(view(await hostedJobs.settle(String(req.params.id).slice(0, 64))));
+            return res.json(view(await hostedJobs.settle(String(req.params.id).slice(0, 64), req.viewer.subject)));
         } catch (e) { return failed(req, res, e); }
     });
 

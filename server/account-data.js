@@ -71,8 +71,8 @@ const TABLES = [
     { table: 'codes_machine_fleet', subject: 'subject', file: 'fleet.json', order: 'machine', columns: ['machine', 'node_id', 'name', 'agent', 'installed', 'signed_in', 'windows', 'online', 'reported_at', 'updated_at'] },
     // The token itself is never stored; its jti is an internal handle and stays out of the export.
     { table: 'codes_run_tokens', subject: 'subject', file: 'run-tokens.json', order: 'created_at', columns: ['id', 'task_id', 'attempt_id', 'provider', 'expires_at', 'created_at'] },
-    // Hosted coding jobs (plan 271): the budget, where it ran and what was billed. The jti stays out, as above.
-    { table: 'codes_hosted_jobs', subject: 'subject', file: 'hosted-jobs.json', order: 'created_at', columns: ['id', 'project_id', 'job_id', 'agent', 'budget_usd', 'budget_minutes', 'state', 'hosted', 'spent_usd', 'spent_tokens', 'run_seconds', 'verdict', 'created_at', 'settled_at'] },
+    // Hosted coding jobs (plan 271): the budget, where it ran and what was billed. The jtis (tokens) stay out, as above.
+    { table: 'codes_hosted_jobs', subject: 'subject', file: 'hosted-jobs.json', order: 'created_at', columns: ['id', 'project_id', 'job_id', 'agent', 'budget_usd', 'budget_minutes', 'state', 'hosted', 'stop_requested_at', 'spent_usd', 'spent_tokens', 'run_seconds', 'verdict', 'final', 'receipt_version', 'created_at', 'settled_at'] },
     { table: 'codes_outbox', subject: 'subject', file: 'events-sent.json', order: 'created_at', columns: ['event_id', 'topic', 'created_at', 'published_at'] },
     // The OpenVibe Git link: which forge account, and since when. The sealed tokens never leave; erased with the rest.
     { table: 'codes_forge_links', subject: 'subject', file: 'openvibe-git-link.json', order: 'created_at', columns: ['forge_user', 'expires_at', 'created_at', 'updated_at'] },
