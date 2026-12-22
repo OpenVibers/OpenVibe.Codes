@@ -359,9 +359,14 @@ await check('an export preview shows every candidate with its own tick, and the 
         const cookie = h.signIn(user);
         const token = cookie.split('=')[1];
         const { boundary, body } = multipartBody({ provider: 'chatgpt' }, { name: 'export.zip', data: Buffer.from('PK-synthetic') });
-        const res = await h.get('/memory/import/preview', {
+        const posted = await h.get('/memory/import/preview', {
             cookie, method: 'POST', body, headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
         });
+        // Post/redirect/get: the page's script navigates to xhr.responseURL, so the POST must land on a GET-able URL.
+        assert.equal(posted.status, 303, 'the preview POST redirects instead of rendering at a POST-only URL');
+        const previewUrl = posted.headers.get('location') || '';
+        assert.match(previewUrl, /^\/memory\/import\/preview\/[A-Za-z0-9_-]+$/, 'the redirect target is the one-time preview page');
+        const res = await h.get(previewUrl, { cookie });
         assert.equal(res.status, 200);
         assert.ok(res.text.includes('I prefer short answers.'), 'the first candidate');
         assert.ok(res.text.includes('I deploy on Thursdays.'), 'the second candidate');
@@ -377,6 +382,34 @@ await check('an export preview shows every candidate with its own tick, and the 
         assert.equal(call.auth, 'Bearer ' + token);
         assert.ok(call.headers['content-type'].startsWith('multipart/form-data; boundary='), 'the form is forwarded untouched');
         assert.ok(Buffer.from(call.raw, 'latin1').includes(Buffer.from('PK-synthetic')), 'the bytes reached the store');
+        // The picker's XHR follows the 303 itself (consuming nothing): navigation, refresh and back must
+        // all land on the same preview without another upload, until it expires.
+        const again = await h.get(previewUrl, { cookie });
+        assert.equal(again.status, 200, 'a refresh shows the same preview again');
+        assert.ok(again.text.includes('I prefer short answers.'), 'the refreshed preview still carries the candidates');
+        // Another person holding the link gets nothing, and their visit does not spend the owner's preview.
+        const stranger = h.network.addUser('mallory');
+        const foreign = await h.get(previewUrl, { cookie: h.signIn(stranger) });
+        assert.equal(foreign.status, 303, 'only the uploader sees the preview');
+        assert.ok((foreign.headers.get('location') || '').includes('tab=import'));
+        const stillThere = await h.get(previewUrl, { cookie });
+        assert.equal(stillThere.status, 200, 'the foreign visit did not spend the preview');
+        // Keeping the selection ends the preview: the old link then shows no notes and no stale controls.
+        const kept = await h.get('/memory/import/' + IMPORT_ID + '/commit', { cookie, method: 'POST', form: { keep: ['k1'], tab: 'import' } });
+        assert.equal(kept.status, 303);
+        const afterKeep = await h.get(previewUrl, { cookie });
+        assert.equal(afterKeep.status, 303, 'the preview is gone once kept');
+        assert.ok((afterKeep.headers.get('location') || '').includes('tab=import'));
+        assert.ok(!afterKeep.text.includes('I prefer short answers.'), 'no candidate text after keeping');
+        // The pasted-answer path previews through the same redirect.
+        const paste = multipartBody({ provider: 'claude-ai', text: '- I prefer British spelling. [preference]' });
+        const pastePosted = await h.get('/memory/import/preview', {
+            cookie, method: 'POST', body: paste.body, headers: { 'content-type': `multipart/form-data; boundary=${paste.boundary}` },
+        });
+        assert.equal(pastePosted.status, 303, 'a pasted preview redirects the same way');
+        const pastePage = await h.get(pastePosted.headers.get('location') || '', { cookie });
+        assert.equal(pastePage.status, 200, 'the pasted preview page shows');
+        assert.ok(pastePage.text.includes('Keep selected'), 'with its Keep selected form');
     } finally { await h.close(); await store.close(); }
 });
 
@@ -390,7 +423,7 @@ await check('the commit keeps the ticked notes and the flash says what happened'
             cookie, method: 'POST', form: { keep: ['k1', 'k2'], action: 'keep', tab: 'import' },
         });
         assert.equal(res.status, 303);
-        assert.ok(res.headers.get('location').includes('tab=import'), 'back to the import tab');
+        assert.ok(res.headers.get('location').includes('tab=import'));
         assert.ok(decodeURIComponent(res.headers.get('location')).includes('Kept 2 notes'), 'the count');
         const call = store.last('POST', '/api/v1/memory/import/' + IMPORT_ID + '/commit');
         assert.deepStrictEqual(call.body.keep, ['k1', 'k2'], 'only the ticked keys');
