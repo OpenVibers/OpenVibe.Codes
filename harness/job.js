@@ -20,7 +20,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const { collectProof } = require('../engine/proof');
-const { createCheckpoints, toolPaths, restoreReceipt } = require('./checkpoints');
+const { createCheckpoints, toolPaths, restoreReceipt, handoffPlan, safeName } = require('./checkpoints');
 const { runCheck } = require('./goal-check');
 const { boundedEvidence } = require('../engine/goal');
 const { validatePlan } = require('../engine/model-plan');
@@ -496,6 +496,16 @@ async function changes(dir, since = null) {
     return { files, patch: patch.length > MAX_PATCH ? patch.slice(0, MAX_PATCH) : patch, patch_truncated: patch.length > MAX_PATCH };
 }
 
+/**
+ * W1-R01: the name an unfinished attempt's clone is held under on its machine when no receipt could be saved for it,
+ * in the job's temporary folder: `codes-held-<task>-<run>`. The name says which task it belongs to; it is never a path.
+ */
+const heldPrefix = (taskId) => `codes-held-${safeName(taskId)}-`;
+const heldNameOf = (taskId, value) => (taskId && typeof value === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(value)
+    && value.startsWith(heldPrefix(taskId)) && value.length > heldPrefix(taskId).length ? value : null);
+/** The ref a held clone keeps the commit its first attempt started from in, so a later receipt still sits on it. */
+const HELD_BASE = 'refs/codes/held/base';
+
 /** The commit a folder is at, or null (not a repository, or no commit yet). */
 async function headOf(dir) {
     try { return (await git(['rev-parse', '--verify', 'HEAD'], { cwd: dir })).trim() || null; } catch { return null; }
@@ -889,26 +899,58 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
     // The commit the agent started from and the checkpoints' run name, for a receipt taken after the checkpoints failed.
     let startHead = null;
     let checkpointRun = null;
+    // An earlier attempt of this task whose work is held in its clone on a machine (no receipt could be saved): this
+    // attempt works in that clone, or waits. It never starts over in a fresh one while that work is elsewhere.
+    const held = job.kind === 'code' && job.recovery && job.recovery.state === 'held' ? job.recovery : null;
+    let heldBase = null;
+    const recoveredWork = () => !!(result.recovered && (result.recovered.state === 'restored' || result.recovered.state === 'reused'));
     try {
         let adapterOptions = null;
+        if (job.kind === 'code' && held) {
+            const name = heldNameOf(job.taskId, held.clone);
+            const from = name ? path.join(tmp, name) : null;
+            const plan = !job.taskId ? { action: 'wait', reason: 'no task' }
+                : !name ? { action: 'wait', reason: 'nothing names the clone the work is held in' }
+                    : handoffPlan({ workspace: path.join(from, 'repo') });
+            if (plan.action === 'reuse') {
+                // The task's own repository, as the clone was made for it: another one's clone is never worked in.
+                const origin = (await git(['remote', 'get-url', 'origin'], { cwd: path.join(from, 'repo') }).catch(() => '')).trim();
+                if (origin !== job.repo) Object.assign(plan, { action: 'wait', reason: 'the held clone is of another repository' });
+            }
+            if (plan.action === 'reuse') {
+                // Taken over whole (one rename, so two attempts can never both take it): it is this attempt's clone now.
+                try { fs.renameSync(path.join(from, 'repo'), work); } catch { plan.action = 'wait'; plan.reason = 'the held clone could not be taken over'; }
+            }
+            if (plan.action !== 'reuse') {
+                result.recovered = { state: 'pending', reason: plan.action === 'wait' && plan.reason === 'no receipt' ? 'the held clone is not on this machine' : plan.reason };
+                throw new Error(`The earlier attempt's work is not on this machine (${result.recovered.reason}); this attempt waits`);
+            }
+            fs.rmSync(from, { recursive: true, force: true });
+            heldBase = (await git(['rev-parse', '--verify', '-q', HELD_BASE], { cwd: work }).catch(() => '')).trim() || null;
+            startHead = heldBase;
+            result.recovered = { state: 'reused' };
+            say({ t: 'step', text: 'Picked up the earlier attempt\'s clone, held on this machine' });
+        }
         if (job.kind === 'code') {
-            say({ t: 'step', text: `Cloning ${scrub(job.repo)}${job.ref ? ` (${job.ref})` : ''}` });
-            const auth = gitAuthFor(job.repo, env);
-            const local = localGitSource(job.repo, env);
-            try {
-                await git(['clone', '--depth', '50', ...(job.ref ? ['--branch', job.ref] : []), '--', local || job.repo, work], { timeout: 300_000, ...(auth.env ? { env: auth.env } : {}) });
-                if (local) {
-                    await git(['remote', 'set-url', 'origin', job.repo], { cwd: work });
-                    say({ t: 'step', text: 'Cloned from the disk on this host; the branch is pushed over HTTPS' });
-                }
-            } catch (e) { throw new Error(cloneProblem(e.message, job.repo)); }
-            if (auth.env) say({ t: 'step', text: 'Cloned with this machine\'s token for a private repository' });
+            if (!held) {
+                say({ t: 'step', text: `Cloning ${scrub(job.repo)}${job.ref ? ` (${job.ref})` : ''}` });
+                const auth = gitAuthFor(job.repo, env);
+                const local = localGitSource(job.repo, env);
+                try {
+                    await git(['clone', '--depth', '50', ...(job.ref ? ['--branch', job.ref] : []), '--', local || job.repo, work], { timeout: 300_000, ...(auth.env ? { env: auth.env } : {}) });
+                    if (local) {
+                        await git(['remote', 'set-url', 'origin', job.repo], { cwd: work });
+                        say({ t: 'step', text: 'Cloned from the disk on this host; the branch is pushed over HTTPS' });
+                    }
+                } catch (e) { throw new Error(cloneProblem(e.message, job.repo)); }
+                if (auth.env) say({ t: 'step', text: 'Cloned with this machine\'s token for a private repository' });
+            }
             base = (await git(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: work })).trim();
             result.base = base;
             say({ t: 'step', text: `Working on ${base}` });
             // A turn of a conversation starts from the work of the turns before it. A diff that no longer applies
             // (the branch moved under it) is said, and the turn starts from the branch as it is.
-            if (job.base_patch) {
+            if (job.base_patch && !held) {
                 const file = path.join(dir, 'conversation.patch');
                 fs.writeFileSync(file, job.base_patch.endsWith('\n') ? job.base_patch : `${job.base_patch}\n`);
                 try {
@@ -920,7 +962,7 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                     say({ t: 'note', level: 'warning', text: 'The earlier turns\' changes no longer apply to the branch; this turn starts from the branch as it is.' });
                 }
             }
-            if (job.recovery) {
+            if (job.recovery && !held) {
                 result.recovered = store && job.taskId
                     ? restoreReceipt({ cwd: work, store, receipt: job.recovery, task: job.taskId })
                     : { state: 'pending', reason: 'recovery is off on this machine' };
@@ -1033,7 +1075,8 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         }
         // The commit the agent starts from: what it changes is measured from here, committed by it or not.
         const startedAt = job.kind === 'code' ? await headOf(work) : null;
-        startHead = startedAt;
+        // A held clone's receipt sits on the commit its first attempt started from, as a fresh clone's would.
+        startHead = heldBase || startedAt;
         const run = job.plan ? {
             runId: job.taskId || 'plan',
             async *[Symbol.asyncIterator]() {
@@ -1202,11 +1245,14 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
     } finally {
         putBack();
         let keep = false;
-        if (job.recovery && !(result.recovered && result.recovered.state === 'restored')) {
-            // The earlier attempt's work was not picked up, so it still lives only in its receipt: the receipt goes on
-            // to the next attempt as it came, and this attempt's empty clone never stands in for it.
-            result.recovery = { state: 'pending', reason: (result.recovered && result.recovered.reason) || 'not restored', receipt: job.recovery };
-        } else if (store && !result.ok && fs.existsSync(path.join(work, '.git'))) {
+        if (job.recovery && !recoveredWork()) {
+            // The earlier attempt's work was not picked up, so it still lives only in its receipt or its held clone:
+            // that goes on to the next attempt as it came, and this attempt's empty clone never stands in for it.
+            const reason = (result.recovered && result.recovered.reason) || 'not restored';
+            const name = held ? heldNameOf(job.taskId, held.clone) : null;
+            result.recovery = held ? { state: 'pending', reason, ...(name ? { held: name } : {}) } : { state: 'pending', reason, receipt: job.recovery };
+        } else if ((store || (result.recovered && result.recovered.state === 'reused')) && !result.ok && fs.existsSync(path.join(work, '.git'))) {
+            // A clone taken over from a held one is held again if its work cannot be saved, recovery on or off now.
             let reason = 'no durable receipt could be written';
             try {
                 // Only a task's own receipt can be resumed: a job without a task id keeps its clone instead.
@@ -1223,6 +1269,17 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                 result.recovery = { state: 'pending', reason };
                 keep = fs.existsSync(path.join(work, '.git'));
                 for (const name of keep ? fs.readdirSync(dir) : []) if (name !== 'repo') fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+                // Held under its task's name (the folder stays 0700, as mkdtemp made it), so the next attempt of the
+                // same task works in it rather than starting over; the result names it, the site passes the name on.
+                if (keep && job.taskId) {
+                    const name = `${heldPrefix(job.taskId)}${safeName(checkpointRun || env.OPENVIBE_JOB_ID || `run_${started.toString(36)}`)}`;
+                    try {
+                        if (startHead) await git(['update-ref', HELD_BASE, startHead], { cwd: work });
+                        if (fs.existsSync(path.join(tmp, name))) throw new Error('already held');
+                        fs.renameSync(dir, path.join(tmp, name));
+                        result.recovery.held = name;
+                    } catch { /* it stays where it is, still kept; the next attempt waits for it */ }
+                }
                 say({ t: 'note', level: 'warning', text: `The unfinished work could not be saved; ${keep ? 'the clone is kept on this machine' : 'there is no clone to keep'}` });
             }
         }

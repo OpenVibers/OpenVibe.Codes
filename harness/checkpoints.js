@@ -49,6 +49,53 @@ function git(cwd, args, env = {}) {
     }
 }
 
+/** git with its standard output written into an open file (a bundle written to `-`), so the caller owns the file. */
+function gitInto(cwd, args, fd) {
+    try {
+        execFileSync('git', args, {
+            cwd, timeout: 120_000,
+            env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo' },
+            stdio: ['ignore', fd, 'pipe'],
+        });
+    } catch (error) {
+        const said = String(error.stderr || error.message || '').trim().split('\n').slice(-2).join(' ');
+        const err = new Error(`checkpoint: git ${args[0]} failed: ${said}`);
+        err.code = 'checkpoint.git';
+        throw err;
+    }
+}
+
+const ownUid = () => (typeof process.getuid === 'function' ? process.getuid() : null);
+
+/**
+ * Whether a receipts folder (or a bundle in it) is this user's alone: a real folder or file, not a symlink, owned by
+ * this user, with no group or other bits. A receipt is read only from such a store.
+ */
+function isPrivate(target, kind) {
+    let st;
+    try { st = fs.lstatSync(target); } catch { return false; }
+    if (st.isSymbolicLink() || !(kind === 'dir' ? st.isDirectory() : st.isFile())) return false;
+    const uid = ownUid();
+    if (uid !== null && st.uid !== uid) return false;
+    return (st.mode & 0o077) === 0;
+}
+
+/**
+ * The receipts folder, owner-only before anything goes into it: created 0700, and an existing one that is this user's
+ * own is tightened to 0700. A symlink, a file or another user's folder is refused: no receipt is written there.
+ */
+function privateStore(store) {
+    fs.mkdirSync(store, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(store);
+    const refuse = (why) => { throw Object.assign(new Error(`checkpoint: the receipts folder ${why}`), { code: 'checkpoint.receipt' }); };
+    if (st.isSymbolicLink() || !st.isDirectory()) refuse('is not a plain folder');
+    const uid = ownUid();
+    if (uid !== null && st.uid !== uid) refuse('belongs to another user');
+    if (st.mode & 0o077) fs.chmodSync(store, 0o700);
+    if (!isPrivate(store, 'dir')) refuse('could not be made private');
+    return store;
+}
+
 /** A ref path component that git accepts and that a person can read back (a task id is already safe). */
 function safeName(value) {
     return String(value == null ? '' : value).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80) || 'run';
@@ -221,13 +268,22 @@ function createCheckpoints({ cwd, task = 'task', run = 'run', maxTurns = MAX_TUR
     function saveReceipt(store) {
         const entry = last();
         if (!store || !entry) throw Object.assign(new Error('checkpoint: no receipt store or no checkpoint'), { code: 'checkpoint.receipt' });
-        fs.mkdirSync(store, { recursive: true, mode: 0o700 });
+        privateStore(store);
         const file = `${safeName(task)}.${safeName(run)}.${entry.n}.bundle`;
         const full = path.join(store, file);
         const part = `${full}.part`;
         try {
-            git(cwd, ['bundle', 'create', '-q', part, entry.ref, `^${base}`]);
-            fs.chmodSync(part, 0o600);
+            // The file is made here, 0600 and new (never an existing file or a link), before a byte goes into it; git
+            // writes the bundle to it as its standard output, so the work is never readable by others, not even
+            // mid-write.
+            fs.rmSync(part, { force: true });
+            const fd = fs.openSync(part, 'wx', 0o600);
+            try {
+                fs.fchmodSync(fd, 0o600);
+                gitInto(cwd, ['bundle', 'create', '-q', '-', entry.ref, `^${base}`], fd);
+            } finally {
+                fs.closeSync(fd);
+            }
             git(cwd, ['bundle', 'verify', '-q', part]);
             fs.renameSync(part, full);
         } finally {
@@ -263,6 +319,11 @@ function verifyReceipt(store, receipt) {
     if (r.version !== 1 || !HEX.test(String(r.sha)) || !HEX.test(String(r.tree)) || !HEX.test(String(r.base))
         || !/^[A-Za-z0-9._-]{1,300}\.bundle$/.test(String(r.file)) || !String(r.ref).startsWith('refs/codes/checkpoints/')) return { ok: false, reason: 'malformed' };
     if (!store) return { ok: false, reason: 'no store' };
+    // Only an owner-only store and file are trusted: anything another user could have written is not restored.
+    if (!isPrivate(store, 'dir')) return { ok: false, reason: 'not private' };
+    let there = true;
+    try { fs.lstatSync(path.join(store, r.file)); } catch { there = false; }
+    if (there && !isPrivate(path.join(store, r.file), 'file')) return { ok: false, reason: 'not private' };
     let bytes;
     try { bytes = fs.readFileSync(path.join(store, r.file)); } catch { return { ok: false, reason: 'missing' }; }
     if (bytes.length !== r.bytes || crypto.createHash('sha256').update(bytes).digest('hex') !== r.sha256) return { ok: false, reason: 'stale' };
@@ -311,4 +372,4 @@ function restoreReceipt({ cwd, store, receipt, task }) {
     }
 }
 
-module.exports = { createCheckpoints, toolPaths, safeName, verifyReceipt, handoffPlan, restoreReceipt, MAX_TURNS, MAX_FILES };
+module.exports = { createCheckpoints, toolPaths, safeName, verifyReceipt, handoffPlan, restoreReceipt, privateStore, MAX_TURNS, MAX_FILES };

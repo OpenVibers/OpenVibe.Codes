@@ -71,15 +71,22 @@ const presentRoleRuns = (value) => (asArray(value) || []).slice(0, 30).map((run)
 }));
 
 /**
- * The recovery receipt an unfinished attempt's job left (harness/job.js, W1-R01): names and hashes of a bundle on that
- * machine, never a path. Passed back to the next attempt of the same task, which restores it or waits; anything that
- * is not a small plain object is not passed on.
+ * What the next attempt of a task needs to pick up the unfinished work its last attempt left (harness/job.js, W1-R01),
+ * as the job's `recovery`, or null when there is none (recovery off on that machine, or the attempt finished).
+ *
+ * - A receipt (names and hashes of a bundle on that machine, never a path): passed back as it is; the job restores it
+ *   or waits.
+ * - Work that is `saved` or `pending` without a receipt that can be passed on: the work is held in its clone on that
+ *   machine. The next attempt is told which (`{ state: 'held', clone }`, a name, never a path) and works in that clone
+ *   or waits; it never starts over in a fresh clone while the work is somewhere else.
  */
-function recoveryReceiptOf(result) {
-    const recovery = result && typeof result.recovery === 'object' && !Array.isArray(result.recovery) ? result.recovery : null;
-    const receipt = recovery && recovery.receipt;
-    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return null;
-    return JSON.stringify(receipt).length <= 4096 ? receipt : null;
+function recoveryOf(result) {
+    const recovery = result && typeof result.recovery === 'object' && result.recovery && !Array.isArray(result.recovery) ? result.recovery : null;
+    if (!recovery || (recovery.state !== 'saved' && recovery.state !== 'pending')) return null;
+    const receipt = recovery.receipt;
+    if (receipt && typeof receipt === 'object' && !Array.isArray(receipt) && JSON.stringify(receipt).length <= 4096) return receipt;
+    const clone = typeof recovery.held === 'string' && /^codes-held-[A-Za-z0-9._-]{1,200}$/.test(recovery.held) ? recovery.held : null;
+    return { state: 'held', clone };
 }
 
 /** The job's result document (harness/job.js) as codes.task@1's `result`, or undefined. */
@@ -1313,7 +1320,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     function followUpArgs(row, plan) {
-        const receipt = recoveryReceiptOf(asObject(row.result));
+        const recovery = recoveryOf(asObject(row.result));
         const args = parseArgs(JSON.stringify({
             repo: row.repo, ref: row.ref || null, prompt: plan.prompt || row.prompt,
             agent: plan.agent || null, permission: 'edit',
@@ -1321,10 +1328,11 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             ...(plan.effort ? { effort: plan.effort } : {}),
             // The work so far. An unfinished attempt that saved a recovery receipt (harness/job.js, W1-R01) is picked
             // up from it whole, binary files and long diffs included; the receipt holds every earlier turn's changes
-            // too, and the job restores it only into a clean clone, so the diff is not sent beside it. Otherwise the
-            // last turn's diff (against the branch the task started from); a diff cut to fit the result channel would
-            // not apply, so it is not sent.
-            ...(receipt ? { recovery: receipt } : plan.basePatch ? { base_patch: plan.basePatch } : {}),
+            // too, and the job restores it only into a clean clone, so the diff is not sent beside it. One whose work
+            // could not be saved is picked up from the clone it is held in, or the attempt waits. Otherwise the last
+            // turn's diff (against the branch the task started from); a diff cut to fit the result channel would not
+            // apply, so it is not sent.
+            ...(recovery ? { recovery } : plan.basePatch ? { base_patch: plan.basePatch } : {}),
             ...(row.push ? { push: { pull_request: !!row.pull_request } } : {}),
             ...(plan.session ? { resume: plan.session } : {}),
             ...(plan.attachments && plan.attachments.length ? { attachments: plan.attachments } : {}),

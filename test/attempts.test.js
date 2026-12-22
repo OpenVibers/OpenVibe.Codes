@@ -424,6 +424,57 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             }
         });
 
+        await check('work held in its clone (no receipt) is never started over: every follow-up names the clone or waits (W1-R01)', async () => {
+            const lastArgs = () => calls.filter((c) => c[0] === 'submit').slice(-1)[0][1].args;
+            const submitted = () => calls.filter((c) => c[0] === 'submit').length;
+            const patch = 'diff --git a/cache.js b/cache.js\nnew file mode 100644\n--- /dev/null\n+++ b/cache.js\n@@ -0,0 +1 @@\n+module.exports = new Map();\n';
+            const id = await startTask('Add the image and finish the parser.');
+            const clone = 'codes-held-tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2R1-job_1';
+            const lost = {
+                ok: false, summary: 'I will continue with the rest of it', files: [{ path: 'cache.js', added: 1, removed: 0 }], patch,
+                recovery: { state: 'pending', reason: 'no durable receipt could be written', held: clone },
+                log: [{ t: 'done', ok: false, text: 'usage limit reached' }],
+            };
+            // The engine's own retry: the held clone's name, and no diff that would start over in a fresh clone.
+            let before = submitted();
+            await endAttempt(id, { state: 'failed', result: lost, error: 'usage limit reached' });
+            assert.strictEqual(submitted(), before + 1, 'the engine carried the task on');
+            assert.deepStrictEqual(lastArgs().recovery, { state: 'held', clone });
+            assert.strictEqual(lastArgs().base_patch, undefined, 'not the diff: the work is in the held clone');
+            assert.strictEqual(lastArgs().task_id, id);
+            // Whatever ends the later attempts, every one names the held clone, until the task needs a person; then the owner's.
+            for (let i = 0; i < 6 && !(await rowOf(id)).outcome; i++) {
+                before = submitted();
+                await endAttempt(id, { state: 'failed', result: null, error: 'the machine went away' });
+                if (submitted() > before) assert.deepStrictEqual(lastArgs().recovery, { state: 'held', clone });
+            }
+            assert.ok((await rowOf(id)).outcome, 'the task ended');
+            const continued = await call('POST', `/tasks/${id}/continue`, { body: { note: 'Finish it.' } });
+            assert.strictEqual(continued.status, 200, JSON.stringify(continued.json));
+            assert.deepStrictEqual(lastArgs().recovery, { state: 'held', clone });
+            assert.strictEqual(lastArgs().base_patch, undefined);
+
+            // Pending with nothing that says where: the next attempt is told so, and waits rather than starting fresh.
+            const other = await startTask('Another one.');
+            await endAttempt(other, { state: 'failed', result: { ...lost, recovery: { state: 'pending', reason: 'no durable receipt could be written' } }, error: 'usage limit reached' });
+            assert.deepStrictEqual(lastArgs().recovery, { state: 'held', clone: null });
+            assert.strictEqual(lastArgs().base_patch, undefined);
+
+            // Recovery off on that machine (no recovery in the result): the retry is as before, with no recovery.
+            const legacy = await startTask('A third one.');
+            const { recovery: _off, ...plain } = lost;
+            before = submitted();
+            await endAttempt(legacy, { state: 'failed', result: plain, error: 'usage limit reached' });
+            assert.strictEqual(submitted(), before + 1);
+            assert.strictEqual(lastArgs().recovery, undefined);
+            // A finished attempt needs no recovery: the owner's next turn carries the diff, as before.
+            const finished = await startTask('A fourth one.');
+            await endAttempt(finished, { state: 'succeeded', result: { ok: true, summary: 'I added the cache.', files: [{ path: 'cache.js', added: 1, removed: 0 }], patch, log: [{ t: 'done', ok: true, text: 'I added the cache.' }] } });
+            assert.strictEqual((await call('POST', `/tasks/${finished}/continue`, { body: { note: 'Now the tests.' } })).status, 200);
+            assert.strictEqual(lastArgs().recovery, undefined);
+            assert.strictEqual(lastArgs().base_patch, patch);
+        });
+
         await check('the owner needs no token: their own task reads, continues and stops', async () => {
             const id = await startTask();
             const mine = await t.get(`/api/v1/tasks/${id}`, { as: ada });
