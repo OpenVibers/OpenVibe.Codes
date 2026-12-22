@@ -7,9 +7,9 @@
  * The github.* envelopes below are the shape OpenVibe.Events stores for the recorded GitHub payloads in its
  * own test/fixtures/github (same fake repo and PR: OpenVibers/OpenVibe.Codes#999), delivered to /internal/events
  * signed the way Events signs (openvibe-sdk/events, the CODES_EVENTS_SECRET fixture). Those comments carry no
- * author_association (Events reads it from the user object, where GitHub never puts it); whether the author may steer
- * the worker, and whether a stopped PR is still open, is read from a fake api.github.com through the real
- * server/domain/github.js.
+ * author_association (Events reads it from the user object, where GitHub never puts it) and carry the author's stable
+ * account id (author_id) Codes requires; whether that account may steer the worker, and whether a stopped PR is still
+ * open, is read from a fake api.github.com through the real server/domain/github.js.
  */
 const assert = require('assert');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
@@ -53,7 +53,7 @@ const redCheck = () => ghEvent('github.check.completed', SUBJECT, {
 const wrongPr = () => ghEvent('github.check.completed', SUBJECT, { repo: 'openvibers/openvibe.codes', pr_number: 1000, kind: 'check_run', conclusion: 'failure', check_name: 'x', head_sha: 'abc123', html_url: 'https://example.com' });
 const greenCheck = () => ghEvent('github.check.completed', SUBJECT, { repo: 'openvibers/openvibe.codes', kind: 'check_run', conclusion: 'success', check_name: 'codes-ci / tests', head_sha: 'abc123', html_url: 'https://github.com/OpenVibers/OpenVibe.Codes/actions/runs/112' });
 const conflict = () => ghEvent('github.pr.updated', SUBJECT, { repo: 'openvibers/openvibe.codes', pr_number: 999, action: 'synchronize', merged: false, mergeable_state: 'dirty', head_sha: 'abc123', base: 'main', html_url: PR_URL });
-const personComment = (body) => ghEvent('github.pr.commented', SUBJECT, { repo: 'openvibers/openvibe.codes', pr_number: 999, author: 'owner-person', author_type: 'User', state: 'commented', body, html_url: `${PR_URL}#issuecomment-1` });
+const personComment = (body) => ghEvent('github.pr.commented', SUBJECT, { repo: 'openvibers/openvibe.codes', pr_number: 999, author: 'owner-person', author_type: 'User', author_id: 77, state: 'commented', body, html_url: `${PR_URL}#issuecomment-1` });
 const botComment = () => ghEvent('github.pr.commented', SUBJECT, { repo: 'openvibers/openvibe.codes', pr_number: 999, author: 'github-actions[bot]', author_type: 'Bot', state: 'commented', body: 'All checks have passed.', html_url: `${PR_URL}#issuecomment-2` });
 const merged = () => ghEvent('github.pr.updated', SUBJECT, { repo: 'openvibers/openvibe.codes', pr_number: 999, action: 'closed', merged: true, mergeable_state: 'clean', head_sha: 'abc123', base: 'main', html_url: PR_URL });
 
@@ -79,7 +79,7 @@ const merged = () => ghEvent('github.pr.updated', SUBJECT, { repo: 'openvibers/o
             const path = new URL(url).pathname;
             const reply = (status, doc) => new Response(JSON.stringify(doc), { status, headers: { 'content-type': 'application/json' } });
             let m = /^\/repos\/openvibers\/openvibe\.codes\/collaborators\/([^/]+)\/permission$/.exec(path);
-            if (m) return reply(200, { permission: m[1] === 'owner-person' ? 'admin' : 'read' });
+            if (m) return reply(200, { permission: m[1] === 'owner-person' ? 'admin' : 'read', user: { login: m[1], id: m[1] === 'owner-person' ? 77 : 78, type: 'User' } });
             m = /^\/repos\/openvibers\/openvibe\.codes\/pulls\/(\d+)$/.exec(path);
             if (m && prState[m[1]]) return reply(200, { number: Number(m[1]), ...prState[m[1]] });
             return reply(404, { message: 'Not Found' });

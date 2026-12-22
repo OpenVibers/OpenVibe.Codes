@@ -15,11 +15,12 @@
  *     pullRequest(url)          → { url, state, ci, mergeable, checked_at } or { url, problem }
  *     publicRepo(owner, name)  → one public repository, or null
  *     userRepos(login, q)       → a linked account's public repositories, newest first
- *     writeAccess(repo, login)  → whether that login can write to owner/name now (uncached; null: unread)
+ *     writeAccess(repo, login, { id }) → whether that account (login and stable id) can write to owner/name now
+ *                               (uncached; null: unavailable now, retried by the caller)
  *     pullRequestOpen(repo, n)  → whether the pull request is open now (uncached; null: unread)
  *
- * The optional token (CODES_GITHUB_TOKEN) raises GitHub's limits, and writeAccess needs it (without one nobody is
- * a writer, so no comment steers a bound worker); it is never logged, never in an answer and never sent
+ * The optional token (CODES_GITHUB_TOKEN) raises GitHub's limits, and writeAccess needs it (without one the
+ * permission is unavailable, so no comment steers or stops a bound worker until it can be read); it is never logged, never in an answer and never sent
  * anywhere but api.github.com.
  */
 
@@ -245,18 +246,28 @@ function createGitHub({ config = {}, store = null, fetchImpl = globalThis.fetch,
     };
 
     /**
-     * Whether a GitHub login can write to the repository now (permission admin or write; GitHub reports maintain as
-     * write), read from GitHub on every call and never cached: a comment's author_association names a relation
-     * (an org member, a read-only collaborator), not current write access. → true | false | null when it could not
-     * be read (no token, GitHub refused or did not answer); a caller treats null as "no".
+     * Whether the GitHub account that wrote a comment can write to the repository now (permission admin or write;
+     * GitHub reports maintain as write), read from GitHub on every call and never cached: a comment's
+     * author_association names a relation (an org member, a read-only collaborator), not current write access.
+     *
+     * The account is named by its stable numeric id, and the login is only how GitHub's API is asked: a login can be
+     * renamed and claimed by someone else, so the answer counts only when GitHub's own user record for that login
+     * carries the same id and is a person (type User). → true | false | null: null when the evidence is unavailable
+     * now (no token, a refused or rate-limited request, a server error, no answer), which a caller retries later and
+     * never reads as "yes"; false when GitHub answered and the account is not a verified writer.
      */
-    async function writeAccess(repo, login, { timeoutMs = 6000 } = {}) {
+    async function writeAccess(repo, login, { id, timeoutMs = 6000 } = {}) {
         const parts = repoParts(repo);
         if (!parts || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(String(login || ''))) return false;
+        if (!Number.isSafeInteger(id) || id <= 0) return false;
         if (!tokenOf()) return null;
         try {
             const out = await getJson(`/repos/${encodeURIComponent(parts.owner)}/${encodeURIComponent(parts.name)}/collaborators/${encodeURIComponent(login)}/permission`, timeoutMs);
-            if (!out.ok || !out.doc || typeof out.doc !== 'object') return null;
+            // 404: GitHub has no such account (or no relation it will show): an answer, not an outage.
+            if (out.status === 404) return false;
+            if (!out.ok || !out.doc || typeof out.doc !== 'object' || typeof out.doc.permission !== 'string') return null;
+            const user = out.doc.user && typeof out.doc.user === 'object' ? out.doc.user : null;
+            if (!user || user.id !== id || user.type !== 'User') return false;
             return out.doc.permission === 'admin' || out.doc.permission === 'write';
         } catch (e) {
             log.warn(`[Codes] write access on ${parts.owner}/${parts.name} could not be read: ${String(e && e.message).slice(0, 160)}`);
