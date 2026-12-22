@@ -59,6 +59,54 @@ test('test preloader isolates the home and fails even a caught non-loopback conn
     } finally { fs.rmSync(ambient, { recursive: true, force: true }); }
 });
 
+// Run as `node test/<file>` from a folder holding a workstation .env: the guard must be in place before Codes' own
+// modules load, so config never reads that .env. The probe stops the file once server/config.js has loaded.
+for (const file of ['security-secrets.test.js', 'harness-exchange.test.js']) {
+    test(`${file} installs isolation before Codes' modules and never loads a workstation .env`, () => {
+        const ambient = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-dotenv-fixture-'));
+        const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-dotenv-probe-'));
+        try {
+            fs.writeFileSync(path.join(ambient, '.env'), 'CODES_DOTENV_PROBE=from-workstation-env\n');
+            const probe = path.join(probeDir, 'probe.js');
+            fs.writeFileSync(probe, `
+                const Module = require('node:module');
+                const path = require('node:path');
+                const root = ${JSON.stringify(path.join(__dirname, '..'))} + path.sep;
+                const config = root + path.join('server', 'config.js');
+                const guard = ${JSON.stringify(guard)};
+                const load = Module._load;
+                let first = null;
+                Module._load = function (request, parent, isMain) {
+                    let file = null;
+                    try { file = Module._resolveFilename(request, parent, isMain); } catch {}
+                    const own = file && file.startsWith(root) && !file.startsWith(root + 'test' + path.sep) && !file.includes(path.sep + 'node_modules' + path.sep);
+                    if (own && !first) first = { file: path.relative(root, file), guarded: !!require.cache[guard], nodeEnv: process.env.NODE_ENV || null };
+                    const out = load.apply(this, arguments);
+                    if (file === config) {
+                        process.stdout.write(JSON.stringify({ first, dotenv: process.env.CODES_DOTENV_PROBE || null }), () => process.exit(0));
+                        Module._load = load;
+                    }
+                    return out;
+                };
+            `);
+            const env = { ...process.env, HOME: ambient, USERPROFILE: ambient };
+            delete env.NODE_ENV;
+            delete env.CODES_DOTENV_PROBE;
+            const child = spawnSync(process.execPath, ['--require', probe, path.join(__dirname, file)], { cwd: ambient, env, encoding: 'utf8', timeout: 30000 });
+            assert.ifError(child.error);
+            assert.equal(child.status, 0, child.stderr);
+            const seen = JSON.parse(child.stdout);
+            assert.ok(seen.first, 'the file loads a Codes module');
+            assert.equal(seen.first.guarded, true, `${seen.first.file} loaded before the guard`);
+            assert.equal(seen.first.nodeEnv, 'test');
+            assert.equal(seen.dotenv, null, 'the workstation .env was loaded');
+        } finally {
+            fs.rmSync(ambient, { recursive: true, force: true });
+            fs.rmSync(probeDir, { recursive: true, force: true });
+        }
+    });
+}
+
 test('test defaults are inert; production and explicit fixture service origins are unchanged', () => {
     const { load } = require('../server/config');
     const t = load({ NODE_ENV: 'test' });
