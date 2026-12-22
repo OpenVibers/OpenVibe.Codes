@@ -21,6 +21,33 @@ const TOPICS = Object.freeze([
     'codes.task.queued', 'codes.task.running', 'codes.task.succeeded', 'codes.task.failed', 'codes.task.cancelled',
 ]);
 const TOPIC_SET = new Set(TOPICS);
+/** The one public activity event (plan-ai-activity-1217): what the network's AI did, never who or what. */
+const ACTIVITY_TOPIC = 'ai.activity';
+/**
+ * Whether the pinned Contracts release lets Codes produce ai.activity. OpenVibe.Events lets a service publish a type
+ * outside its own namespace only when that service's Contracts manifest declares it (`eventsProduced`), so an
+ * activity sent before the release that declares it is refused (403 events.type_not_allowed) and would die. Until
+ * then the publisher holds the activity rows in the outbox: nothing is sent, nothing dies, and the bump of the pin
+ * releases them.
+ */
+function declaresActivity(lib = require('openvibe-contracts')) {
+    try {
+        const manifest = lib.services.get('codes');
+        return Boolean(manifest && Array.isArray(manifest.eventsProduced) && manifest.eventsProduced.includes(ACTIVITY_TOPIC));
+    } catch (e) {
+        return false;
+    }
+}
+const ACTIVITY_DECLARED = declaresActivity();
+/** The UTC minute an event belongs to: the contract wants the minute, rounded down. */
+const minuteFloor = (iso) => new Date(Math.floor(Date.parse(iso) / 60000) * 60000).toISOString();
+/** A row's own finish time as an ISO string, or null when the row has none. */
+function finishedAt(row) {
+    const value = row && row.finished_at;
+    if (!value) return null;
+    const date = value instanceof Date ? value : new Date(String(value));
+    return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
 /**
  * The one event the Dock's Code tab follows instead of polling (codes.task.updated@1): written on every task state
  * change, alongside the per-state codes.task.* event above. Its payload is the per-state payload with the task's
@@ -206,10 +233,29 @@ function createOutbox({ store, log = console, baseUrl = null } = {}) {
         return eventId;
     }
 
-    return { emitTask, emitAgentStep, emitPr, payloadOf, topicFor, groupOf, PR_TOPICS };
+    /**
+     * One public activity count (plan-ai-activity-1217): what the network's AI did. The payload carries the kind,
+     * the site, the minute it ended, the counts and no name - the consent switches do not exist here yet, so nobody
+     * is named and a future consumer rechecks the consent itself before it shows a highlight.
+     */
+    async function emitActivity(row, { kind, site, counts, at: endedAt = null } = {}) {
+        if (!row || !row.id || !row.subject) return null;
+        const eventId = ids.newId('event', store.now());
+        // The minute the work ended in, not the minute the result was read: a task that finished at 10:04 and was
+        // read at 10:14 belongs to 10:04, or the network's rollups would put the work in the wrong hour. The caller
+        // names the ending it was told (a conductor's turn is not the row's own finish time).
+        const at = finishedAt({ finished_at: endedAt }) || finishedAt(row) || store.iso();
+        const payload = { kind, site, at: minuteFloor(at), counts: counts || { actions: 1 }, actor: null };
+        const sql = 'INSERT INTO codes_outbox (event_id, topic, subject, payload, created_at, next_attempt_at)'
+            + ' VALUES ($1, $2, $3, $4::jsonb, $5::timestamptz, $5::timestamptz)';
+        await db.exec(sql, [eventId, ACTIVITY_TOPIC, row.subject, JSON.stringify(payload), at]);
+        return eventId;
+    }
+
+    return { emitTask, emitActivity, emitAgentStep, emitPr, payloadOf, topicFor, groupOf, PR_TOPICS };
 }
 
-function createPublisher({ config, store, fetchImpl = globalThis.fetch, log = console, intervalMs = (config.events && config.events.intervalMs) || 5000 }) {
+function createPublisher({ config, store, fetchImpl = globalThis.fetch, log = console, intervalMs = (config.events && config.events.intervalMs) || 5000, activityDeclared = ACTIVITY_DECLARED }) {
     const db = store.db;
     const worker = `codes-${process.pid}-${Math.random().toString(16).slice(2, 10)}`;
     const eventsUrl = String((config.events && config.events.url) || '').replace(/\/+$/, '');
@@ -244,12 +290,14 @@ function createPublisher({ config, store, fetchImpl = globalThis.fetch, log = co
                  SELECT o2.event_id FROM codes_outbox o2
                  WHERE o2.published_at IS NULL AND o2.dead_at IS NULL AND o2.next_attempt_at <= $1::timestamptz
                    AND (o2.claimed_at IS NULL OR o2.claimed_at < $3::timestamptz)
+                   AND ($5::boolean OR o2.topic <> $6)
                  ORDER BY o2.created_at ASC, o2.event_id ASC
                  LIMIT $4
                  FOR UPDATE SKIP LOCKED
              )
              RETURNING o.*`,
-            [now, worker, stale, Math.min(100, Math.max(1, limit))],
+            // An activity the pinned contracts do not declare stays in the outbox, held (ACTIVITY_DECLARED above).
+            [now, worker, stale, Math.min(100, Math.max(1, limit)), Boolean(activityDeclared), ACTIVITY_TOPIC],
         );
     }
 
@@ -258,13 +306,16 @@ function createPublisher({ config, store, fetchImpl = globalThis.fetch, log = co
      * three words (critical | important | low), never a word of Codes' own.
      */
     function envelope(row) {
+        // An activity count is the service's own work, not a person: nobody is named in it - not in the payload,
+        // and not in the subject either, which would otherwise carry the account the task belongs to out of Codes.
+        const service = { type: 'service', id: 'codes' };
         return {
             event_id: row.event_id,
             event_type: row.topic,
             version: 1,
             source: 'codes',
-            actor: { type: 'user', id: row.subject },
-            subject: { type: 'user', id: row.subject },
+            actor: row.topic === ACTIVITY_TOPIC ? service : { type: 'user', id: row.subject },
+            subject: row.topic === ACTIVITY_TOPIC ? service : { type: 'user', id: row.subject },
             timestamp: store.iso(),
             priority: 'important',
             visibility: 'internal',
@@ -300,6 +351,7 @@ function createPublisher({ config, store, fetchImpl = globalThis.fetch, log = co
             const text = await res.text().catch(() => '');
             const err = new Error(`events ${res.status}${text ? `: ${text.slice(0, 300)}` : ''}`);
             err.status = res.status;
+            try { const body = JSON.parse(text); if (body && typeof body.code === 'string') err.code = body.code; } catch (e) { /* not problem+json */ }
             throw err;
         }
         await db.exec('UPDATE codes_outbox SET published_at = $1::timestamptz, claimed_at = NULL, claimed_by = NULL, last_error = NULL WHERE event_id = $2',
@@ -328,6 +380,18 @@ function createPublisher({ config, store, fetchImpl = globalThis.fetch, log = co
                     // A refusal (4xx) is the envelope being turned down: it can never pass, so it dies after a fixed
                     // number of tries. Another failure is worth more tries, and dies too in the end.
                     const status = Number(err && err.status) || 0;
+                    // An activity Codes' pinned contracts declare, refused for its type, is OpenVibe.Events still
+                    // running a release that does not declare it: it is held at the longest backoff and never dies,
+                    // so the counts wait for Events instead of being lost.
+                    if (row.topic === ACTIVITY_TOPIC && status === 403 && err.code === 'events.type_not_allowed') {
+                        await db.exec(
+                            `UPDATE codes_outbox SET attempts = attempts + 1, last_error = $1, claimed_at = NULL, claimed_by = NULL,
+                               next_attempt_at = $2::timestamptz WHERE event_id = $3`,
+                            [message, new Date(store.now() + MAX_BACKOFF_MS).toISOString(), row.event_id],
+                        );
+                        log.warn(`[Codes] outbox ${row.event_id}: OpenVibe.Events does not accept ${ACTIVITY_TOPIC} from codes yet; held`);
+                        continue;
+                    }
                     const refused = status >= 400 && status < 500;
                     const deadAfter = refused ? deadAfterRefusals : deadAfterAttempts;
                     if (attempts >= deadAfter) {
@@ -379,4 +443,4 @@ function createPublisher({ config, store, fetchImpl = globalThis.fetch, log = co
     };
 }
 
-module.exports = { createOutbox, createPublisher, TOPICS, TOPIC_SET, UPDATED_TOPIC, PR_TOPICS, AGENT_TOPICS, agentStepOf, topicFor, groupOf, payloadOf, repoSlug, MAX_BACKOFF_MS, DEAD_AFTER_REFUSALS, DEAD_AFTER_ATTEMPTS };
+module.exports = { createOutbox, createPublisher, ACTIVITY_TOPIC, ACTIVITY_DECLARED, declaresActivity, TOPICS, TOPIC_SET, UPDATED_TOPIC, PR_TOPICS, AGENT_TOPICS, agentStepOf, topicFor, groupOf, payloadOf, repoSlug, MAX_BACKOFF_MS, DEAD_AFTER_REFUSALS, DEAD_AFTER_ATTEMPTS };

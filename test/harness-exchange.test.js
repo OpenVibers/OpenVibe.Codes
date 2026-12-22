@@ -5,6 +5,9 @@
  * DeepSeek API is used only for an operator's own key on a self-hosted run (OPENVIBE_CODES_DEEPSEEK_DIRECT=1), and the
  * Exchange's answer's receipt id and reported cost are carried on the run's result.
  */
+// Isolation first: a test home, NODE_ENV=test and no outside connections, before any Codes module (and so config's
+// .env) loads. helpers/boot installs it too, but only once it is required.
+require('./helpers/hermetic-server');
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
