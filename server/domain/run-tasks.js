@@ -70,6 +70,18 @@ const presentRoleRuns = (value) => (asArray(value) || []).slice(0, 30).map((run)
     reason: str(run.reason, 1000),
 }));
 
+/**
+ * The recovery receipt an unfinished attempt's job left (harness/job.js, W1-R01): names and hashes of a bundle on that
+ * machine, never a path. Passed back to the next attempt of the same task, which restores it or waits; anything that
+ * is not a small plain object is not passed on.
+ */
+function recoveryReceiptOf(result) {
+    const recovery = result && typeof result.recovery === 'object' && !Array.isArray(result.recovery) ? result.recovery : null;
+    const receipt = recovery && recovery.receipt;
+    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return null;
+    return JSON.stringify(receipt).length <= 4096 ? receipt : null;
+}
+
 /** The job's result document (harness/job.js) as codes.task@1's `result`, or undefined. */
 function presentResult(d) {
     if (!d || typeof d !== 'object' || Array.isArray(d)) return undefined;
@@ -1301,20 +1313,27 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     function followUpArgs(row, plan) {
-        return parseArgs(JSON.stringify({
+        const receipt = recoveryReceiptOf(asObject(row.result));
+        const args = parseArgs(JSON.stringify({
             repo: row.repo, ref: row.ref || null, prompt: plan.prompt || row.prompt,
             agent: plan.agent || null, permission: 'edit',
             ...(plan.model ? { model: plan.model } : {}),
             ...(plan.effort ? { effort: plan.effort } : {}),
-            // The work so far: the last turn's diff (against the branch the task started from, so it holds every
-            // earlier turn's changes too). A diff cut to fit the result channel would not apply, so it is not sent.
-            ...(plan.basePatch ? { base_patch: plan.basePatch } : {}),
+            // The work so far. An unfinished attempt that saved a recovery receipt (harness/job.js, W1-R01) is picked
+            // up from it whole, binary files and long diffs included; the receipt holds every earlier turn's changes
+            // too, and the job restores it only into a clean clone, so the diff is not sent beside it. Otherwise the
+            // last turn's diff (against the branch the task started from); a diff cut to fit the result channel would
+            // not apply, so it is not sent.
+            ...(receipt ? { recovery: receipt } : plan.basePatch ? { base_patch: plan.basePatch } : {}),
             ...(row.push ? { push: { pull_request: !!row.pull_request } } : {}),
             ...(plan.session ? { resume: plan.session } : {}),
             ...(plan.attachments && plan.attachments.length ? { attachments: plan.attachments } : {}),
             // AL1: every turn of a goal task runs the same check in the workspace it worked in.
             ...(asObject(row.goal) ? { goal: asObject(row.goal) } : {}),
         }));
+        // The task this attempt belongs to, as the first attempt names it: the checkpoint refs carry it, and a receipt
+        // is restored only into the task that wrote it.
+        return { ...args, task_id: row.id };
     }
 
     /**

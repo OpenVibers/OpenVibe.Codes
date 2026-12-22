@@ -78,8 +78,10 @@ function toolPaths(event) {
  * @param {number} [opts.maxTurns] the most refs one run writes
  * @param {number} [opts.maxFiles] the most rows one diff carries
  * @param {() => number} [opts.now]
+ * @param {string} [opts.base] the commit the run started from (default: HEAD at the first capture). A job that only
+ *   starts checkpoints late, after the agent may have committed, names it so a receipt still sits on the clone's start.
  */
-function createCheckpoints({ cwd, task = 'task', run = 'run', maxTurns = MAX_TURNS, maxFiles = MAX_FILES, now = Date.now } = {}) {
+function createCheckpoints({ cwd, task = 'task', run = 'run', maxTurns = MAX_TURNS, maxFiles = MAX_FILES, now = Date.now, base: startBase = null } = {}) {
     const root = `refs/codes/checkpoints/${safeName(task)}/${safeName(run)}`;
     const entries = [];
     const pending = new Set();
@@ -87,7 +89,7 @@ function createCheckpoints({ cwd, task = 'task', run = 'run', maxTurns = MAX_TUR
     // turns the write and the event that reports it fall apart by (a CLI prints the call before or after it runs).
     const named = new Set();
     // The commit the first checkpoint sits on: a receipt's bundle carries only what the run added on top of it.
-    let base = null;
+    let base = startBase || null;
 
     const head = () => git(cwd, ['rev-parse', 'HEAD']).trim();
 
@@ -108,7 +110,7 @@ function createCheckpoints({ cwd, task = 'task', run = 'run', maxTurns = MAX_TUR
             git(cwd, ['read-tree', 'HEAD'], env);
             git(cwd, ['add', '-A'], env);
             const tree = git(cwd, ['write-tree'], env).trim();
-            if (!entries.length) base = head();
+            if (!entries.length && !base) base = head();
             const parent = entries.length ? entries[entries.length - 1].sha : base;
             const sha = git(cwd, [
                 '-c', 'user.name=OpenVibe.Codes', '-c', 'user.email=codes@openvibe.codes',
@@ -243,6 +245,18 @@ function createCheckpoints({ cwd, task = 'task', run = 'run', maxTurns = MAX_TUR
 
 const HEX = /^[0-9a-f]{40,64}$/;
 
+/**
+ * Whether a receipt's ref and bundle file are the ones its task's own run wrote. Both names are derived from the task,
+ * so a receipt relabelled to another task names a file and a ref that are not the bundle's (the sha256 binds the file,
+ * and the restore reads the bundle's own heads), and it is refused rather than restored into the other task.
+ */
+function ownedBy(receipt, task) {
+    const r = receipt || {};
+    if (!task || r.task !== task || !Number.isInteger(r.n) || r.n < 0 || typeof r.run !== 'string' || !r.run) return false;
+    const name = safeName(task);
+    return r.ref === `refs/codes/checkpoints/${name}/${safeName(r.run)}/${r.n}` && r.file === `${name}.${safeName(r.run)}.${r.n}.bundle`;
+}
+
 /** Whether a receipt's bundle is still the one it names: the file in the store, its size and its sha256. */
 function verifyReceipt(store, receipt) {
     const r = receipt && typeof receipt === 'object' ? receipt : {};
@@ -262,7 +276,9 @@ function verifyReceipt(store, receipt) {
 function handoffPlan({ workspace = null, store = null, receipt = null, task = null } = {}) {
     if (workspace && fs.existsSync(path.join(workspace, '.git'))) return { action: 'reuse' };
     if (!receipt) return { action: 'wait', reason: 'no receipt' };
-    if (task && receipt.task !== task) return { action: 'wait', reason: 'another task' };
+    // A receipt is only ever restored into the task that wrote it: without a task there is nothing to check it against.
+    if (!task) return { action: 'wait', reason: 'no task' };
+    if (!ownedBy(receipt, task)) return { action: 'wait', reason: 'another task' };
     const checked = verifyReceipt(store, receipt);
     return checked.ok ? { action: 'restore' } : { action: 'wait', reason: checked.reason };
 }
@@ -272,7 +288,7 @@ function handoffPlan({ workspace = null, store = null, receipt = null, task = nu
  * another commit than the receipt's base, or a bundle that is stale or does not match its receipt leaves the workspace
  * as it was and answers `pending`.
  */
-function restoreReceipt({ cwd, store, receipt, task = null }) {
+function restoreReceipt({ cwd, store, receipt, task }) {
     const plan = handoffPlan({ store, receipt, task });
     if (plan.action !== 'restore') return { state: 'pending', reason: plan.reason };
     try {
@@ -280,6 +296,9 @@ function restoreReceipt({ cwd, store, receipt, task = null }) {
         if (git(cwd, ['rev-parse', 'HEAD']).trim() !== receipt.base) return { state: 'pending', reason: 'the workspace is on another commit' };
         const bundle = path.join(store, receipt.file);
         git(cwd, ['bundle', 'verify', '-q', bundle]);
+        // The bundle carries exactly the task's own checkpoint ref, at the receipt's commit: nothing else comes in.
+        const heads = git(cwd, ['bundle', 'list-heads', bundle]).trim().split('\n').filter(Boolean);
+        if (heads.length !== 1 || heads[0] !== `${receipt.sha} ${receipt.ref}`) return { state: 'pending', reason: 'the bundle does not match its receipt' };
         git(cwd, ['fetch', '-q', '--no-tags', bundle, `+${receipt.ref}:${receipt.ref}`]);
         if (git(cwd, ['rev-parse', receipt.ref]).trim() !== receipt.sha || git(cwd, ['rev-parse', `${receipt.sha}^{tree}`]).trim() !== receipt.tree) {
             return { state: 'pending', reason: 'the bundle does not match its receipt' };

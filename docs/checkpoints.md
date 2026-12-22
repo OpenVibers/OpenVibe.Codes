@@ -62,11 +62,17 @@ machine, a code job that ends without `ok` takes one more checkpoint (`handoff`)
 folder (0700, the file 0600), on top of the commit the run started from. The bundle is read back and its sha256
 checked before the clone is removed; the result's `recovery` is `{ state: 'saved', receipt }` with names and hashes,
 never a path. If no receipt can be written or verified, `recovery` is `{ state: 'pending' }` and the clone (only it)
-stays on the machine instead of being removed. Nothing is pushed or sent anywhere; the folder's retention is the
-machine owner's.
+stays on the machine instead of being removed. Checkpoints that failed earlier in the run are tried once more at that
+point (on the commit the agent started from), so a checkpoint failure never removes the only copy of the work. A job
+that names no task (`task_id`) saves no receipt, since none could be resumed: its recovery is `pending` and the clone
+stays. Nothing is pushed or sent anywhere; the folder's retention is the machine owner's.
 
-The next attempt of the same task passes the receipt back as the job's `recovery`. `handoffPlan()` says what it does:
+The next attempt of the same task passes the receipt back as the job's `recovery`: the site does this for every
+follow-up, the engine's own and the owner's (`server/domain/run-tasks.js`), with the task's `task_id`, and sends the
+receipt instead of the bounded diff. An attempt that could not restore it carries the same receipt on in its own result
+(`recovery: { state: 'pending', reason, receipt }`), so the work is never replaced by an empty clone's receipt. `handoffPlan()` says what it does:
 `reuse` the clone if it is still there (a routine hand-off), `restore` a receipt that verifies, or `wait`.
-`restoreReceipt()` puts the work into the fresh clone only when the clone is clean, on the receipt's base commit, and
-the bundle matches its receipt; otherwise the job stops with `recovered: { state: 'pending', reason }` and overwrites
+`restoreReceipt()` puts the work into the fresh clone only when the receipt's ref and bundle file are the ones its own
+task writes (a receipt relabelled to another task is refused), the clone is clean, on the receipt's base commit, and
+the bundle matches its receipt and holds exactly that ref; otherwise the job stops with `recovered: { state: 'pending', reason }` and overwrites
 nothing. A failed-turn repair still uses `restore(n)` in the same clone; that is a separate path.

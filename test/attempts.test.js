@@ -10,7 +10,14 @@
  * the stop fence, and the auth of every new route.
  */
 const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const { pathToFileURL } = require('url');
 const { boot, check, done } = require('./helpers/boot');
+const { createHarness } = require('../harness');
+const { runJob } = require('../harness/job');
 
 const TASK = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 
@@ -334,8 +341,87 @@ const TASK = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
             const submits = calls.filter((c) => c[0] === 'submit');
             const args = submits[submits.length - 1][1].args;
             assert.strictEqual(args.base_patch, patch, 'the work so far travels as the diff');
+            assert.strictEqual(args.task_id, id, 'the follow-up names its task, as the first attempt does');
             assert.ok(args.prompt.includes('## The conversation so far') && args.prompt.includes('Now the tests.'), 'and the conversation as words');
             assert.ok(args.prompt.indexOf('## The conversation so far') < args.prompt.indexOf('Now the tests.'), 'the history before the new note');
+        });
+
+        await check('every follow-up, automatic or the owner\'s, picks up the receipt the unfinished attempt saved (W1-R01)', async () => {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-att-rcpt-'));
+            const repo = path.join(dir, 'repo');
+            const bin = path.join(dir, 'bin');
+            const tmp = path.join(dir, 'tmp');
+            [repo, bin, tmp].forEach((p) => fs.mkdirSync(p));
+            const sh = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+            fs.writeFileSync(path.join(repo, 'a.js'), 'const a = 1;\n');
+            sh(repo, ['init', '-q']);
+            sh(repo, ['add', '-A']);
+            sh(repo, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']);
+            const binary = Buffer.from(Array.from({ length: 4096 }, (_, i) => (i * 13) % 256));
+            // Codex writes a binary file and a long edit (more than the bounded patch carries), then hits its limit.
+            fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+const fs = require('fs');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'cx-att' }));
+fs.writeFileSync('img.bin', Buffer.from(${JSON.stringify([...binary])}));
+fs.writeFileSync('a.js', 'const a = 2;\\n' + '// line\\n'.repeat(40000));
+console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'You have hit your usage limit.' } }));
+process.exit(1);
+`, { mode: 0o755 });
+            fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
+const out = (o) => console.log(JSON.stringify(o));
+out({ type: 'system', subtype: 'init', session_id: 'cl-att', model: 'fake-claude' });
+out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on', session_id: 'cl-att' });
+`, { mode: 0o755 });
+            const env = {
+                ...process.env, PATH: `${bin}:${path.dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim())}`,
+                OPENVIBE_CODES_HOME: path.join(dir, 'home'), OPENVIBE_CODES_ALLOW_FILE_REPO: '1', OPENVIBE_CODES_RECOVERY_DIR: path.join(dir, 'store'),
+                DEEPSEEK_API_KEY: '', OPENVIBE_AI_TOKEN: '', OPENVIBE_APP_ID: '', OPENVIBE_APP_SECRET: '',
+            };
+            // The job a machine runs from the args the server submitted (only the repository is the local copy).
+            const jobFrom = async (args, agent) => {
+                const { env: _funding, ...rest } = args;
+                let doc = null;
+                await runJob({ input: JSON.stringify({ ...rest, repo: pathToFileURL(repo).href, agent }), harness: createHarness({ env }), env, tmp, emit: () => {}, writeResult: (d) => { doc = d; } });
+                return doc;
+            };
+            const lastArgs = () => calls.filter((c) => c[0] === 'submit').slice(-1)[0][1].args;
+            const submitted = () => calls.filter((c) => c[0] === 'submit').length;
+            try {
+                const id = await startTask('Add the image and finish the parser.');
+                const first = await jobFrom(lastArgs(), 'codex');
+                assert.strictEqual(first.recovery && first.recovery.state, 'saved', JSON.stringify(first.recovery));
+                assert.strictEqual(first.patch_truncated, true, 'the bounded patch cannot carry this work');
+                const receipt = first.recovery.receipt;
+
+                // The engine's own follow-up: the task, and the receipt instead of a diff.
+                let before = submitted();
+                await endAttempt(id, { state: 'failed', result: first, error: 'You have hit your usage limit.' });
+                assert.strictEqual(submitted(), before + 1, 'the engine carried the task on');
+                const auto = lastArgs();
+                assert.strictEqual(auto.task_id, id);
+                assert.deepStrictEqual(auto.recovery, receipt);
+                assert.strictEqual(auto.base_patch, undefined, 'no diff beside the receipt (it would dirty the clone)');
+                // The machine restores it: the binary file and the long edit, byte for byte.
+                const second = await jobFrom(auto, 'claude-code');
+                assert.strictEqual(second.recovered && second.recovered.state, 'restored', JSON.stringify(second.recovered));
+                assert.deepStrictEqual(second.files.map((f) => f.path).sort(), ['a.js', 'img.bin']);
+
+                // Every later automatic attempt carries it too, until the task needs a person; then the owner's.
+                for (let i = 0; i < 6 && !(await rowOf(id)).outcome; i++) {
+                    before = submitted();
+                    await endAttempt(id, { state: 'failed', result: null, error: 'the machine went away' });
+                    if (submitted() > before) assert.deepStrictEqual([lastArgs().task_id, lastArgs().recovery], [id, receipt]);
+                }
+                assert.ok((await rowOf(id)).outcome, 'the task ended');
+                const continued = await call('POST', `/tasks/${id}/continue`, { body: { note: 'Finish it.' } });
+                assert.strictEqual(continued.status, 200, JSON.stringify(continued.json));
+                const owner = lastArgs();
+                assert.strictEqual(owner.task_id, id);
+                assert.deepStrictEqual(owner.recovery, receipt);
+                assert.strictEqual(owner.base_patch, undefined);
+            } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
         });
 
         await check('the owner needs no token: their own task reads, continues and stops', async () => {

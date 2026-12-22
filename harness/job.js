@@ -886,6 +886,9 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
     // store. Off unless OPENVIBE_CODES_RECOVERY_DIR is set; nothing is pushed or sent anywhere.
     const store = job.kind === 'code' && env.OPENVIBE_CODES_RECOVERY_DIR ? env.OPENVIBE_CODES_RECOVERY_DIR : null;
     let checkpoints = null;
+    // The commit the agent started from and the checkpoints' run name, for a receipt taken after the checkpoints failed.
+    let startHead = null;
+    let checkpointRun = null;
     try {
         let adapterOptions = null;
         if (job.kind === 'code') {
@@ -1030,6 +1033,7 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         }
         // The commit the agent starts from: what it changes is measured from here, committed by it or not.
         const startedAt = job.kind === 'code' ? await headOf(work) : null;
+        startHead = startedAt;
         const run = job.plan ? {
             runId: job.taskId || 'plan',
             async *[Symbol.asyncIterator]() {
@@ -1057,7 +1061,8 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         // see the agent's own work apart from what came from elsewhere. A checkpoint failure never fails the run.
         if (job.kind === 'code') {
             try {
-                checkpoints = createCheckpoints({ cwd: work, task: job.taskId || 'task', run: env.OPENVIBE_JOB_ID || run.runId });
+                checkpointRun = env.OPENVIBE_JOB_ID || run.runId;
+                checkpoints = createCheckpoints({ cwd: work, task: job.taskId || 'task', run: checkpointRun, ...(startHead ? { base: startHead } : {}) });
                 checkpoints.capture('start');
             } catch (e) {
                 say({ t: 'note', level: 'warning', text: `Checkpoints are off for this run: ${scrub(e.message)}` });
@@ -1197,15 +1202,25 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
     } finally {
         putBack();
         let keep = false;
-        if (store && checkpoints && !result.ok) {
+        if (job.recovery && !(result.recovered && result.recovered.state === 'restored')) {
+            // The earlier attempt's work was not picked up, so it still lives only in its receipt: the receipt goes on
+            // to the next attempt as it came, and this attempt's empty clone never stands in for it.
+            result.recovery = { state: 'pending', reason: (result.recovered && result.recovered.reason) || 'not restored', receipt: job.recovery };
+        } else if (store && !result.ok && fs.existsSync(path.join(work, '.git'))) {
+            let reason = 'no durable receipt could be written';
             try {
+                // Only a task's own receipt can be resumed: a job without a task id keeps its clone instead.
+                if (!job.taskId) { reason = 'the job names no task, so no receipt could be resumed'; throw new Error(reason); }
+                // Checkpoints that failed (or never started) are tried once more now, on the commit the agent started
+                // from: the clone is about to go, and this is the last chance to save what is in it.
+                if (!checkpoints) checkpoints = createCheckpoints({ cwd: work, task: job.taskId, run: env.OPENVIBE_JOB_ID || checkpointRun || `run_${started.toString(36)}`, ...(startHead ? { base: startHead } : {}) });
                 // The latest tree, or no receipt: an older checkpoint must never stand in for the work.
                 if (!checkpoints.capture('handoff')) throw new Error('no room for a last checkpoint');
                 result.recovery = { state: 'saved', receipt: checkpoints.saveReceipt(store) };
                 say({ t: 'note', level: 'info', text: `The unfinished work is saved for the next attempt (checkpoint ${result.recovery.receipt.n})` });
             } catch {
                 // No durable receipt: keep the checkout (only it) where it is, private to this user, rather than lose it.
-                result.recovery = { state: 'pending', reason: 'no durable receipt could be written' };
+                result.recovery = { state: 'pending', reason };
                 keep = fs.existsSync(path.join(work, '.git'));
                 for (const name of keep ? fs.readdirSync(dir) : []) if (name !== 'repo') fs.rmSync(path.join(dir, name), { recursive: true, force: true });
                 say({ t: 'note', level: 'warning', text: `The unfinished work could not be saved; ${keep ? 'the clone is kept on this machine' : 'there is no clone to keep'}` });
