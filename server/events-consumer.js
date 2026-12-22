@@ -26,7 +26,7 @@ const express = require('express');
 const { http, serviceAuth } = require('openvibe-contracts');
 const { parseDelivery } = require('openvibe-sdk/events');
 const accountDataLib = require('openvibe-sdk/account-data');
-const { TERMINAL, STATES } = require('./domain/run-tasks');
+const { TERMINAL, STATES, matchingTerminalJob } = require('./domain/run-tasks');
 
 const RUN_TOPICS = Object.freeze([
     'run.job.queued', 'run.job.started', 'run.job.succeeded', 'run.job.failed', 'run.job.cancelled', 'run.job.expired',
@@ -104,7 +104,10 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
         // A terminal event reads the job once for the result (run.job.* carry no result). A failure here is retried by
         // Events; the inbox row is only written in the transaction that applies the event.
         let job = null;
-        if (TERMINAL.has(state)) job = await run.read(jobId, tasks.who(row));
+        if (TERMINAL.has(state)) {
+            job = await run.read(jobId, tasks.who(row));
+            if (!matchingTerminalJob(row, state, job)) throw new Error('Run has not supplied matching terminal evidence');
+        }
 
         const applied = await store.tx(async () => {
             const inserted = await db.maybe(
