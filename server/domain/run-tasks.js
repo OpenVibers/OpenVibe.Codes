@@ -500,6 +500,8 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const saved = await store.tx(async () => {
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
             if (!current) return row;
+            if (current.outcome === 'stopped' && current.state === 'cancelled' &&
+                await db.maybe('SELECT wake_id FROM pr_wake_deliveries WHERE wake_id = $1 LIMIT 1', [current.id])) return current;
             if (RANK[state] < RANK[current.state]) return current;
             if (TERMINAL.has(current.state) && current.state !== state) return current;
             const changed = current.state !== state;
@@ -623,14 +625,16 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         return `${base.slice(0, Math.max(0, 16000 - section.length))}${section}`;
     }
 
-    async function start({ subject, project, args, via = null, key = null, actorRef = null, attachmentIds = [], messageId = null, pin = null, mode = null }) {
+    async function start({ subject, project, args, via = null, key = null, actorRef = null, attachmentIds = [], messageId = null, pin = null, mode = null, prWake = null }) {
         if (pin && !/^dev_[0-9A-HJKMNP-TV-Z]{26}$/.test(pin)) throw new Error('the Link machine id is invalid');
         // A shared node takes a task only while the person has free minutes left today (plan new 269); throws a 429.
         if (pin && freeMinutes) await freeMinutes.admit(subject, pin);
         // Where the request started (the Dock's Code tab, codes.task-summary@1 mode): openvibe or repo. Rows from
         // before it, and tasks other callers start without naming one, read back by their repository.
         const startMode = mode === 'openvibe' || mode === 'repo' ? mode : null;
-        const id = store.newId('tsk');
+        const id = prWake ? prWake.id : store.newId('tsk');
+        const existing = prWake ? await db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND subject = $2 AND project_id = $3', [id, subject, project]) : null;
+        if (existing?.job_id) return existing;
         const at = store.now();
         const claims = await claimFiles(subject, attachmentIds);
         const turnId = claims.length ? (messageId || store.newId('msg')) : null;
@@ -701,8 +705,8 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const placementLine = placed ? placed.line : null;
         const placementKey = placed ? placed.option_key : null;
         const placementKind = placed ? `harness.${taskKind}` : null;
-        let inserted;
-        await store.tx(async () => {
+        let inserted = existing;
+        if (!inserted) await store.tx(async () => {
             inserted = await db.one(`INSERT INTO run_tasks (id, subject, project_id, repo, ref, prompt, agent, push, pull_request, state, via, idempotency_key, actor_ref, placement_line, placement_option_key, placement_step_kind, pin, goal, mode, model_plan, plan_source, preset, created_at, updated_at, agent_chosen)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12::jsonb, $13, $14, $15, $16, $17::jsonb, $18, $19::jsonb, $20, $21, $22, $22, $23) RETURNING *`,
             [id, subject, project, runArgs.repo || 'bench://', runArgs.ref, runArgs.prompt, agent, !!runArgs.push, !!(runArgs.push && runArgs.push.pull_request), via, key, actorRefValue, placementLine, placementKey, placementKind, pin, runArgs.goal ? JSON.stringify(runArgs.goal) : null, startMode, runArgs.plan ? JSON.stringify(runArgs.plan) : null, runArgs.plan_source || null, runArgs.preset || null, at, agentChosen]);
@@ -713,7 +717,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         // Sharing (design 2026-11-06): the task is its owner's. The person's default audience for new tasks, then the
         // Share sheet changes just this one. A sharing system that is unavailable leaves the task unreadable to
         // others: every read asks canView, and a missing row answers no.
-        if (sharing) {
+        if (!existing && sharing) {
             try {
                 const audience = await sharing.defaultOf(subject).catch(() => 'private');
                 await sharing.register({ subject }, inserted.id, audience);
@@ -724,33 +728,83 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         // The task's first attempt: every Run job is one attempt, and this one is the task as it was asked.
         // The budget of the attempt: the task's limits (a benchmark's per-task limits) or the person's default.
         const budget = budgetFor(runArgs.limits);
-        const first = await attemptStore.create({
+        const priorAttempt = existing && await db.maybe('SELECT * FROM codes_attempts WHERE task_id = $1 AND n = 1', [id]);
+        const first = priorAttempt ? { attempt: priorAttempt } : await attemptStore.create({
             task: inserted, agent: agent || null, model: model || null, effort: runArgs.effort || null, why,
             kind: 'first', state: 'queued', budget,
         });
         let job;
+        let sent = false;
+        let denied = false;
+        const beforeSend = async () => {
+            const allowed = await prWake.admit();
+            denied = !allowed;
+            sent = allowed;
+            return allowed;
+        };
         try {
             if (refusal) throw Object.assign(new Error(refusal), { code: 'codes.no_agent' });
             // The job's harness runs with a short-lived run token that names the person (Codes C3): the environment
             // travels with the job's input and the machine's worker hands it to the harness.
             const funding = await attemptEnv({ subject, taskId: id, attemptId: first.attempt.id, agent: agent || null, budget, pin });
             await attemptStore.bind(first.attempt.id, { run_mode: funding.mode });
-            job = await run.submit({ subject, project, args: await withEnv(subject, jobArgs, funding.env), key: id, ...(pin ? { node: pin } : {}) });
+            const input = await withEnv(subject, jobArgs, funding.env);
+            // The real Run client waits for its auth token first. Gate at the last step before HTTP,
+            // not before an async credential lookup during which the owner could have stopped the wake.
+            if (prWake && !run.admitsBeforeSubmit && !await beforeSend()) {
+                const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [id]);
+                return current?.job_id ? current : { ...current, wakeOutcome: 'stopped' };
+            }
+            job = await run.submit({ subject, project, args: input, key: id, ...(pin ? { node: pin } : {}),
+                ...(prWake && run.admitsBeforeSubmit ? { beforeSend } : {}) });
+            if (prWake && (!/^job_[0-9A-HJKMNP-TV-Z]{26}$/.test(job?.id || '') || !STATES.has(job.state)
+                || (job.idempotency_key != null && job.idempotency_key !== id))) throw new Error('Run did not confirm this wake');
         } catch (e) {
-            const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
-            await attemptStore.end(first.attempt.id, { state: 'failed', reason: refusal ? 'refused' : 'error', finished_at: store.iso() });
-            const failed = await store.tx(async () => {
-                const row = await db.one(`UPDATE run_tasks SET state = 'failed', error = $2, outcome = 'unfinished', outcome_note = $3, end_state = CASE WHEN goal IS NOT NULL THEN 'failed' ELSE end_state END, finished_at = $4::timestamptz, updated_at = $5
-                    WHERE id = $1 RETURNING *`, [id, why, `the task could not start: ${why}`, store.iso(), store.now()]);
-                await taskOutbox.emitTask(row, 'queued');
-                if (benchAttemptEnded && actorRef && asObject(actorRef).bench) {
-                    await benchAttemptEnded(row).catch((publishError) => log.warn(`[Codes] benchmark publish failed for task ${row.id}: ${String(publishError && publishError.message).slice(0, 200)}`));
+            if (prWake) {
+                job = null; // an unvalidated response is not a receipt
+                const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [id]);
+                if (current?.job_id) return current; // a scoped Run event can win even if the reply was lost
+                if (denied) return { ...current, wakeOutcome: 'stopped' };
+                // Short-lived preparation can change between retries. A conflict may name the original
+                // job; match its existing delegated receipt before settling, without retaining credentials.
+                if (sent && prWake.uncertain && e instanceof RunError && e.status === 409 && e.code === 'run.idempotency.conflict') {
+                    const prefix = 'idempotency_key ' + id + ' was first used by ';
+                    const match = e.message.startsWith(prefix) && /^(job_[0-9A-HJKMNP-TV-Z]{26}) with a different body$/.exec(e.message.slice(prefix.length));
+                    if (match) {
+                        const original = await run.read(match[1], { subject, project }).catch(() => null);
+                        if (original?.id === match[1] && original.idempotency_key === id && original.requester?.id === subject &&
+                            original.project_id === project && STATES.has(original.state)) job = original;
+                    }
                 }
-                return row;
-            });
-            if (notices) await notices.needs(failed, `the task could not start: ${why}`);
-            await recordPlacementOutcome(failed);
-            return failed;
+                if (!job) {
+                    const refused = !sent || (e instanceof RunError && (e.code === 'run.unconfigured'
+                        || (e.status >= 400 && e.status < 500 && e.status !== 408
+                            && (e.status !== 409 || e.code === 'run.job.node_offline'))));
+                    if (!refused || prWake.uncertain) return { ...current, wakeOutcome: 'unknown' };
+                    return { ...current, wakeOutcome: 'refused', wakeError: e instanceof RunError ? `${e.code}: ${e.message}` : e.message };
+                }
+            } else {
+                const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
+                await attemptStore.end(first.attempt.id, { state: 'failed', reason: refusal ? 'refused' : 'error', finished_at: store.iso() });
+                const failed = await store.tx(async () => {
+                    const row = await db.one(`UPDATE run_tasks SET state = 'failed', error = $2, outcome = 'unfinished', outcome_note = $3, end_state = CASE WHEN goal IS NOT NULL THEN 'failed' ELSE end_state END, finished_at = $4::timestamptz, updated_at = $5
+                        WHERE id = $1 RETURNING *`, [id, why, `the task could not start: ${why}`, store.iso(), store.now()]);
+                    await taskOutbox.emitTask(row, 'queued');
+                    if (benchAttemptEnded && actorRef && asObject(actorRef).bench) {
+                        await benchAttemptEnded(row).catch((publishError) => log.warn(`[Codes] benchmark publish failed for task ${row.id}: ${String(publishError && publishError.message).slice(0, 200)}`));
+                    }
+                    return row;
+                });
+                if (notices) await notices.needs(failed, `the task could not start: ${why}`);
+                await recordPlacementOutcome(failed);
+                return failed;
+            }
+        }
+        if (prWake) {
+            const attached = await prWake.accept(job);
+            if (!attached) return { ...inserted, wakeOutcome: 'unknown' };
+            // The event may already have recorded a newer or terminal state. Use the normal monotonic path.
+            return await applyJob(attached, job);
         }
         await attemptStore.bind(first.attempt.id, { job_id: job.id, state: 'queued' });
         return await store.tx(async () => {
@@ -761,6 +815,32 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             await taskOutbox.emitTask(updated, 'queued');
             return updated;
         });
+    }
+
+    /** Associate a PR wake receipt without overwriting an event that arrived first. Called in the claim transaction. */
+    async function attachWakeJob(taskId, jobId) {
+        const row = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [taskId]);
+        if (!row || (row.job_id && row.job_id !== jobId)) return null;
+        if (row.job_id) return row;
+        const first = await db.maybe('SELECT id FROM codes_attempts WHERE task_id = $1 AND n = 1', [taskId]);
+        if (!first) return null;
+        await attemptStore.bind(first.id, { job_id: jobId });
+        return db.one('UPDATE run_tasks SET job_id = $2, updated_at = $3 WHERE id = $1 RETURNING *', [taskId, jobId, store.now()]);
+    }
+
+    /** Settle only the proven refusal (or ended pre-send wake) that owns the released lease. */
+    async function rejectWake(taskId, outcome, error) {
+        const stopped = outcome === 'stopped';
+        const state = stopped ? 'cancelled' : 'failed';
+        const at = store.iso();
+        const row = await db.maybe(`UPDATE run_tasks SET state = $2, error = $3, outcome = $4, outcome_note = $5,
+            finished_at = $6::timestamptz, updated_at = $7 WHERE id = $1 AND job_id IS NULL AND state = 'queued' RETURNING *`,
+        [taskId, state, error || null, stopped ? 'stopped' : 'unfinished',
+            stopped ? 'the pull request binding ended before submission' : `the task could not start: ${error}`, at, store.now()]);
+        if (!row) return;
+        const first = await db.maybe('SELECT id FROM codes_attempts WHERE task_id = $1 AND n = 1', [taskId]);
+        if (first) await attemptStore.end(first.id, { state, reason: stopped ? 'stopped' : 'refused', finished_at: at });
+        await taskOutbox.emitTask(row, 'queued');
     }
 
     /** A Run job document (run.job-read-result@1) as the task row. */
@@ -1343,6 +1423,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             return { row: updated };
         });
         if (stopped.error) return stopped;
+        // Do not invert the binding -> task lock order while writing the local Stop above.
+        if (prBindings?.stopWake) await prBindings.stopWake(row.id);
         if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
         return { row: stopped.row, attempt: running || null };
     }
@@ -1376,7 +1458,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     return {
-        start, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
+        start, attachWakeJob, rejectWake, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
         latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,
