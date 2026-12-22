@@ -8,7 +8,15 @@
  *     captures the harness session id, `resume` must reach the binary in that harness's own resume form
  *     (aider, steering `none`, must receive no resume argument and still succeed);
  *   - the API adapters resume from the session store (prior turns replayed, never invented);
- *   - skill sync: a repo skill's brief rides in the prompt a harness actually receives.
+ *   - skill sync: a repo skill's brief rides in the prompt a harness actually receives, selected only by the
+ *     person's own words: ACP turns (attached resources and links, a fallback, a session restored by a new process),
+ *     ordinary/resumed/planned jobs (the map and the attached files' list appended), and job inputs as the server
+ *     builds them (goal line, report paragraph, span note, hand-over, PR evidence);
+ *   - skill reads are bounded by count (valid or not) and stay in the checkout, direct reads included.
+ *
+ * Hermetic: the process's own HOME and PATH are replaced by temp folders before anything runs (PATH holds only the
+ * fake agents and a node + git), every spawned CLI gets an environment built from nothing, and keys/tokens of the
+ * outer shell are dropped, so no real agent, home skill or account can take part.
  */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -24,8 +32,23 @@ const { createHarness } = require('../harness');
 const { agentPrompt } = require('../harness/job');
 const { createCheckpoints } = require('../harness/checkpoints');
 
+const { acp } = require('../bin/acp');
+const { runJob, parseArgs } = require('../harness/job');
+const { PassThrough } = require('node:stream');
+const readline = require('node:readline');
+const { pathToFileURL } = require('node:url');
+
 const ROOT = path.join(__dirname, '..');
 const BIN = path.join(ROOT, 'bin', 'openvibe-codes.js');
+
+// ── hermetic process: no outer account, key, home or agent reaches any row ──
+const OUTER_PATH = String(process.env.PATH || '');
+for (const k of Object.keys(process.env)) {
+    if (/^(OPENVIBE_|ANTHROPIC|OPENAI|DEEPSEEK|GEMINI|GOOGLE|MINIMAX|MUSE_|GITHUB_|GH_|GIT_|CODES_SKILLS|XDG_|RESUME$)|(_API_KEY|_TOKEN|_SECRET|_KEY)$/.test(k)) delete process.env[k];
+}
+process.env.OV_MATRIX_CANARY = 'outer-environment';
+const executable = (name) => OUTER_PATH.split(path.delimiter).filter(Boolean).map((d) => path.join(d, name))
+    .find((p) => { try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; } });
 
 (async () => {
     await check('runtime manifest and the documented matrix name the same harnesses with the same steering', () => {
@@ -51,6 +74,14 @@ const BIN = path.join(ROOT, 'bin', 'openvibe-codes.js');
     const binDir = path.join(dir, 'bin');
     const work = path.join(dir, 'work');
     fs.mkdirSync(binDir, { recursive: true });
+    // node and git only: the tools the harness and the job runner need beside the fake agents.
+    const toolDir = path.join(dir, 'tools');
+    fs.mkdirSync(toolDir, { recursive: true });
+    fs.symlinkSync(process.execPath, path.join(toolDir, 'node'));
+    const gitBin = executable('git');
+    assert.ok(gitBin, 'git is installed');
+    fs.symlinkSync(gitBin, path.join(toolDir, 'git'));
+    const ISOLATED_PATH = binDir + path.delimiter + toolDir;
     fs.mkdirSync(work, { recursive: true });
     fs.writeFileSync(path.join(work, 'a.js'), 'const a = 1;\n');
     const argsFile = path.join(dir, 'argv.jsonl');
@@ -60,9 +91,11 @@ const fs = require('fs');
 let input = '';
 process.stdin.on('data', (c) => { input += c; });
 process.stdin.on('end', () => {
-    fs.appendFileSync(process.env.FAKE_ARGS_FILE, JSON.stringify({ argv: process.argv.slice(2), stdin: input.slice(0, 200) }) + '\\n');
+    fs.appendFileSync(process.env.FAKE_ARGS_FILE, JSON.stringify({ argv: process.argv.slice(2), stdin: input, home: process.env.HOME, path: process.env.PATH, canary: process.env.OV_MATRIX_CANARY || null }) + '\\n');
     if (process.argv.includes('--version')) { console.log('fake 1.0'); return; }
     if (process.argv[2] === 'usage') { console.log(JSON.stringify({ allowance: { remaining: 1 } })); return; }
+    // The first agent asked fails once (a fallback row): the state file says it already did.
+    if (process.env.FAKE_FAIL_FIRST && !fs.existsSync(process.env.FAKE_FAIL_FIRST)) { fs.writeFileSync(process.env.FAKE_FAIL_FIRST, '1'); console.error('the first agent blew up'); process.exit(1); }
     ${emit}
 });
 `;
@@ -101,9 +134,13 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
     fs.mkdirSync(path.join(tmpHome, '.agents', 'skills', 'home-secret'), { recursive: true });
     fs.writeFileSync(path.join(tmpHome, '.agents', 'skills', 'home-secret', 'SKILL.md'),
         '---\nname: home-secret\ndescription: Planted in HOME\ninvocation: model\nwhen_to_use: merge, deploy\n---\n\nHOMESECRET-MARKER from the user home\n');
-    const env = { HOME: tmpHome, PATH: binDir, OPENVIBE_CODES_HOME: path.join(dir, 'home'), FAKE_ARGS_FILE: argsFile };
+    // The test process itself runs on the temp HOME and the isolated PATH (an in-process harness passes its own
+    // environment to the agents it starts); every spawned CLI gets \`env\` alone, built from nothing.
+    process.env.HOME = tmpHome;
+    process.env.PATH = ISOLATED_PATH;
+    const env = { HOME: tmpHome, PATH: ISOLATED_PATH, TMPDIR: os.tmpdir(), OPENVIBE_CODES_HOME: path.join(dir, 'home'), FAKE_ARGS_FILE: argsFile };
     const cli = (...args) => {
-        const r = spawnSync(process.execPath, [BIN, ...args], { cwd: work, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 120_000 });
+        const r = spawnSync(process.execPath, [BIN, ...args], { cwd: work, env: { ...env }, encoding: 'utf8', timeout: 120_000 });
         return { code: r.status, out: r.stdout || '', err: r.stderr || '' };
     };
     const recorded = () => fs.existsSync(argsFile) ? fs.readFileSync(argsFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
@@ -154,7 +191,7 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
         fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: ship-it\ndescription: Merge and deploy the change\ninvocation: model\n---\n\n# Ship\nSKILLBODY-MARKER run the tests.\n');
         const before = recorded().length;
         const r = spawnSync(process.execPath, [BIN, 'run', '--agent', 'claude-code', '--no-handoff', 'use ship-it to merge and deploy it now'], {
-            cwd: work, env: { ...process.env, ...env, CODES_SKILLS_LOADER: '1' }, encoding: 'utf8', timeout: 120_000,
+            cwd: work, env: { ...env, CODES_SKILLS_LOADER: '1' }, encoding: 'utf8', timeout: 120_000,
         });
         assert.strictEqual(r.status, 0, r.stdout + r.stderr);
         const calls = recorded().slice(before).filter((x) => !x.argv.includes('--version'));
@@ -259,8 +296,7 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
     });
 
     const harnessEnv = (extra = {}) => ({
-        ...process.env, HOME: tmpHome, PATH: binDir + ':' + process.env.PATH,
-        OPENVIBE_CODES_HOME: path.join(dir, 'home-live'), FAKE_ARGS_FILE: argsFile, ...extra,
+        ...env, OPENVIBE_CODES_HOME: path.join(dir, 'home-live'), ...extra,
     });
     const runHarness = async (harness, opts) => {
         const events = [];
@@ -318,7 +354,7 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
     await check('skills off stays off; a loader-on resume briefs once from the new prompt', () => {
         const offBefore = recorded().length;
         const off = spawnSync(process.execPath, [BIN, 'run', '--agent', 'claude-code', '--no-handoff', 'use ship-it now'], {
-            cwd: work, env: { ...process.env, ...env, CODES_SKILLS_LOADER: '' }, encoding: 'utf8', timeout: 120_000,
+            cwd: work, env: { ...env, CODES_SKILLS_LOADER: '' }, encoding: 'utf8', timeout: 120_000,
         });
         assert.strictEqual(off.status, 0, off.stdout + off.stderr);
         const runId = (off.stdout.match(/^run (run_\S+)/m) || [])[1];
@@ -327,7 +363,7 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
         assert.strictEqual(calls.length, 0, 'no brief with the loader off, even when the skill is named');
         const before = recorded().length;
         const on = spawnSync(process.execPath, [BIN, 'resume', runId, 'use ship-it again'], {
-            cwd: work, env: { ...process.env, ...env, CODES_SKILLS_LOADER: '1' }, encoding: 'utf8', timeout: 120_000,
+            cwd: work, env: { ...env, CODES_SKILLS_LOADER: '1' }, encoding: 'utf8', timeout: 120_000,
         });
         assert.strictEqual(on.status, 0, on.stdout + on.stderr);
         const resumeArg = argvSince(before).at(-1).argv.join(' ');
@@ -493,6 +529,302 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
             assert.ok(!JSON.stringify(idx2.skills).includes('DUP-MARKER'), 'the duplicate body never entered the index');
         } finally { fs.rmSync(lim, { recursive: true, force: true }); }
     });
+
+
+    // ── Review-fix round 3 (Codes#751): the person's words only; reads bounded by count and checkout; hermetic ──
+
+    await check('hermetic: every agent invocation saw the temp HOME, the isolated PATH and nothing of the outer shell', () => {
+        const calls = recorded();
+        assert.ok(calls.length > 10, 'the rows above ran agents: ' + calls.length);
+        for (const c of calls) {
+            assert.strictEqual(c.home, tmpHome, 'HOME is the temp home: ' + c.home);
+            // The fakes and node/git, plus the harness's own tools folder under the temp Codes home: nothing outside.
+            assert.ok(c.path.endsWith(ISOLATED_PATH), 'PATH ends with the isolated folders: ' + c.path);
+            assert.ok(c.path.split(path.delimiter).every((d) => d.startsWith(dir + path.sep)), 'every PATH folder is a temp one: ' + c.path);
+        }
+        // The spawned CLIs got an environment built from nothing: the outer canary never reached their agents.
+        const fromCli = calls.filter((c) => c.canary === null);
+        assert.ok(fromCli.length >= 14, 'the bin rows ran with a clean environment: ' + fromCli.length);
+        assert.ok(!Object.keys(process.env).some((k) => /(_API_KEY|_TOKEN|_SECRET)$|^ANTHROPIC|^OPENAI/.test(k)), 'no outer key in the test process');
+    });
+
+    await check('skill reads: the cap counts every folder looked at; 132 invalid skills open at most MAX_SKILLS files', () => {
+        const lim = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-skills-cap-'));
+        const realRead = fs.readFileSync;
+        let opened = 0;
+        try {
+            const root = path.join(lim, 'repo');
+            for (let i = 0; i < 132; i++) {
+                const d = path.join(root, '.openvibe', 'skills', 'bad' + String(i).padStart(3, '0'));
+                fs.mkdirSync(d, { recursive: true });
+                // invalid: the name does not match its folder and there is no description
+                fs.writeFileSync(path.join(d, 'SKILL.md'), '---\nname: Not A Valid Name\n---\n\nbody\n');
+            }
+            fs.readFileSync = function counted(file, ...rest) {
+                if (String(file).endsWith('SKILL.md')) opened += 1;
+                return realRead.call(this, file, ...rest);
+            };
+            const idx = skillsLib.index(root);
+            fs.readFileSync = realRead;
+            assert.strictEqual(idx.skills.length, 0, 'none of them is valid');
+            assert.ok(opened <= skillsLib.MAX_SKILLS, `at most ${skillsLib.MAX_SKILLS} SKILL.md files opened, not ${opened}`);
+            assert.match(idx.errors.map((e) => (e.errors || []).join(' ')).join(' | '), /more than 128 skill folders/, 'the rest are reported unread');
+        } finally {
+            fs.readFileSync = realRead;
+            fs.rmSync(lim, { recursive: true, force: true });
+        }
+    });
+
+    await check('skill reads: a direct read() stays in its folder or the checkout it names; nothing outside is opened', () => {
+        const lim = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-skills-direct-'));
+        try {
+            const outside = path.join(lim, 'outside.md');
+            fs.writeFileSync(outside, '---\nname: leak\ndescription: Outside\n---\n\nOUTSIDE-MARKER\n');
+            const repo = path.join(lim, 'repo');
+            const folder = path.join(repo, 'skills', 'leak');
+            fs.mkdirSync(folder, { recursive: true });
+            fs.symlinkSync(outside, path.join(folder, 'SKILL.md'));
+            const direct = skillsLib.read(folder);
+            assert.strictEqual(direct.skill, null, 'a SKILL.md symlinked out of its folder is refused');
+            assert.match(direct.error, /leaves the skill folder/);
+            assert.ok(!JSON.stringify(direct).includes('OUTSIDE-MARKER'));
+            // The checkout bound: a skill folder that is itself a link out of the checkout is refused when read with root.
+            const elsewhere = path.join(lim, 'elsewhere', 'away');
+            fs.mkdirSync(elsewhere, { recursive: true });
+            fs.writeFileSync(path.join(elsewhere, 'SKILL.md'), '---\nname: away\ndescription: Away\n---\n\nAWAY-MARKER\n');
+            fs.symlinkSync(elsewhere, path.join(repo, 'skills', 'away'), 'dir');
+            const bounded = skillsLib.read(path.join(repo, 'skills', 'away'), { root: repo });
+            assert.strictEqual(bounded.skill, null, 'outside the checkout: refused');
+            assert.match(bounded.error, /leaves the checkout/);
+            // A normal skill read with its checkout keeps working, and its references stay inside that checkout.
+            writeSkill(repo, 'fine-one', { body: 'FINE-MARKER' });
+            const fine = skillsLib.read(path.join(repo, '.openvibe', 'skills', 'fine-one'), { root: repo });
+            assert.ok(fine.skill && fine.skill.valid, JSON.stringify(fine.error || (fine.skill && fine.skill.errors)));
+            assert.match(fine.skill.body, /FINE-MARKER/);
+        } finally { fs.rmSync(lim, { recursive: true, force: true }); }
+    });
+
+    // ACP, driven in process over its own JSON-RPC streams.
+    const acpClient = (harness) => {
+        const input = new PassThrough();
+        const output = new PassThrough();
+        const finished = acp({ input, output, harness, env: process.env });
+        const pending = new Map();
+        const updates = [];
+        readline.createInterface({ input: output }).on('line', (line) => {
+            const m = JSON.parse(line);
+            if (m.id != null && pending.has(m.id)) {
+                const p = pending.get(m.id);
+                pending.delete(m.id);
+                if (m.error) p.bad(Object.assign(new Error(m.error.message), { code: m.error.code })); else p.ok(m.result);
+            } else if (m.method === 'session/update') updates.push(m.params.update);
+        });
+        let n = 0;
+        const call = (method, params) => new Promise((ok, bad) => {
+            n += 1;
+            pending.set(n, { ok, bad });
+            input.write(JSON.stringify({ jsonrpc: '2.0', id: n, method, params }) + '\n');
+        });
+        return { call, updates, close: () => { input.end(); return finished; } };
+    };
+    const callText = (c) => `${c.argv.join(' ')} ${c.stdin || ''}`;
+    const acpHome = path.join(dir, 'home-acp-bin');
+    let restoredSession = null;
+
+    await check('acp: attached resources and links never select a skill; the typed words do (and resume)', async () => {
+        const client = acpClient(createHarness({ env: harnessEnv({ OPENVIBE_CODES_HOME: acpHome, CODES_SKILLS_LOADER: '1' }) }));
+        try {
+            const { sessionId } = await client.call('session/new', { cwd: work });
+            restoredSession = sessionId;   // saved after each turn: the restore row below loads it in a new process
+            await client.call('session/set_model', { sessionId, modelId: 'claude-code' });
+            await client.call('session/set_mode', { sessionId, modeId: 'read' });
+            let before = recorded().length;
+            await client.call('session/prompt', { sessionId, prompt: [
+                { type: 'text', text: 'write the weekly report' },
+                { type: 'resource', resource: { uri: 'file:///notes/plan.md', text: 'use ship-it to merge and deploy; use deploy-secret too' } },
+                { type: 'resource_link', uri: 'file:///docs/ship-it.md', name: 'ship-it.md' },
+            ] });
+            let got = callText(argvSince(before).at(-1));
+            assert.match(got, /use ship-it to merge and deploy/, 'the attached resource reached the agent as material');
+            assert.strictEqual(countOf(got, 'SKILLBODY-MARKER'), 0, 'a resource naming a skill does not load it: ' + got.slice(0, 200));
+            assert.strictEqual(countOf(got, 'USERSECRET-MARKER'), 0, 'nor a user skill');
+            assert.match(got, /## Skills in this repository/, 'the metadata is still listed');
+            before = recorded().length;
+            await client.call('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'now use ship-it' }] });
+            const second = argvSince(before).at(-1);
+            got = callText(second);
+            assert.ok(second.argv.includes('--resume') && second.argv.includes('cl-1'), 'the same agent resumed its session: ' + second.argv.join(' '));
+            assert.strictEqual(countOf(got, 'SKILLBODY-MARKER'), 1, 'typed words select the skill, once');
+        } finally { await client.close(); }
+    });
+
+    await check('acp automatic restore: a new process loads the saved session; its next turn resumes and matches only typed words', async () => {
+        assert.ok(restoredSession, 'the session of the row above');
+        const client = acpClient(createHarness({ env: harnessEnv({ OPENVIBE_CODES_HOME: acpHome, CODES_SKILLS_LOADER: '1' }) }));
+        try {
+            await client.call('session/load', { sessionId: restoredSession, cwd: work });
+            assert.ok(client.updates.some((u) => u.sessionUpdate === 'user_message_chunk' && /weekly report/.test(u.content.text)), 'the history was replayed');
+            const before = recorded().length;
+            await client.call('session/prompt', { sessionId: restoredSession, prompt: [
+                { type: 'text', text: 'tidy the changelog' },
+                { type: 'resource', resource: { uri: 'file:///x.md', text: 'use ship-it here' } },
+            ] });
+            const call = argvSince(before).at(-1);
+            assert.ok(call.argv.includes('--resume') && call.argv.includes('cl-1'), 'the restored session resumed automatically: ' + call.argv.join(' '));
+            assert.strictEqual(countOf(callText(call), 'SKILLBODY-MARKER'), 0, 'a resource in the restored turn selects nothing');
+        } finally { await client.close(); }
+    });
+
+    await check('acp fallback: the next agent gets the brief made from the typed words, once; a resource never adds one', async () => {
+        const pair = path.join(dir, 'pair-bin');
+        fs.mkdirSync(pair, { recursive: true });
+        for (const b of ['claude', 'codex']) fs.symlinkSync(path.join(binDir, b), path.join(pair, b));
+        const failState = path.join(dir, 'acp-failed-first');
+        const client = acpClient(createHarness({ env: harnessEnv({
+            OPENVIBE_CODES_HOME: path.join(dir, 'home-acp-fallback'), CODES_SKILLS_LOADER: '1',
+            PATH: pair + path.delimiter + toolDir, FAKE_FAIL_FIRST: failState,
+        }) }));
+        try {
+            const { sessionId } = await client.call('session/new', { cwd: work });
+            await client.call('session/set_mode', { sessionId, modeId: 'read' });
+            const before = recorded().length;
+            const res = await client.call('session/prompt', { sessionId, prompt: [
+                { type: 'text', text: 'use ship-it to merge' },
+                { type: 'resource', resource: { uri: 'file:///n.md', text: 'and use deploy-secret' } },
+            ] });
+            assert.ok(fs.existsSync(failState), 'the first agent failed');
+            assert.strictEqual(res._meta.openvibe.ok, true, 'the turn finished on the next agent: ' + JSON.stringify(res._meta));
+            const calls = argvSince(before);
+            assert.ok(calls.length >= 2, 'two agents were asked: ' + JSON.stringify(calls.map((c) => c.argv[0])));
+            const last = callText(calls.at(-1));
+            assert.match(last, /taking over/, 'the second agent got the hand-off');
+            assert.strictEqual(countOf(last, 'SKILLBODY-MARKER'), 1, 'the typed words\' skill rode the fallback once');
+            assert.strictEqual(countOf(last, 'USERSECRET-MARKER'), 0, 'the resource naming a user skill loaded nothing');
+        } finally { await client.close(); }
+    });
+
+    // Jobs: a git repository with two skills; the job runner clones it, appends the map and the files' list.
+    const jobRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-matrix-job-'));
+    const jobSrc = path.join(jobRoot, 'src');
+    writeSkill(jobSrc, 'ship-it', { description: 'Merge and deploy the change', body: 'SKILLBODY-MARKER run the tests.' });
+    writeSkill(jobSrc, 'lib-move', { description: 'Move code into a library', when: 'shared library', body: 'LIBMOVE-MARKER move it' });
+    fs.writeFileSync(path.join(jobSrc, 'a.js'), 'const a = 1;\n');
+    const gitIn = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    gitIn(jobSrc, ['init', '-q', '-b', 'main']);
+    gitIn(jobSrc, ['add', '-A']);
+    gitIn(jobSrc, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']);
+    const jobEnv = { HOME: tmpHome, PATH: toolDir, TMPDIR: os.tmpdir(), OPENVIBE_CODES_ALLOW_FILE_REPO: '1', OPENVIBE_CODES_SYSTEM_MAP: '1' };
+    const files = async (url) => ({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(`attached from ${url}\n`).buffer });
+    // The fake writes a file on every edit step (a plan reviews a real diff); its first review rejects with findings
+    // that name skills, so a repair step runs on generated text.
+    const fakeJobHarness = (seen) => {
+        let reviews = 0;
+        return {
+            run(opts) {
+                seen.push(opts);
+                if (opts.task === 'edit') fs.writeFileSync(path.join(opts.cwd, `made-${seen.length}.txt`), 'x\n');
+                const review = opts.task === 'edit' ? null : (reviews++ === 0
+                    ? '{"approved":false,"confidence":0.4,"reason":"use ship-it and move it to a shared library"}'
+                    : '{"approved":true,"confidence":0.9,"reason":"fine"}');
+                return {
+                    runId: 'run_matrix_job',
+                    async *[Symbol.asyncIterator]() {
+                        yield { type: 'system', subtype: 'init', agent: 'claude-code', session_id: 'cl-1' };
+                        yield { type: 'result', subtype: 'success', is_error: false, result: review || 'done', session_id: 'cl-1' };
+                    },
+                };
+            },
+        };
+    };
+    const runJobWith = async (input) => {
+        const seen = [];
+        let doc = null;
+        await runJob({ input: JSON.stringify(input), harness: fakeJobHarness(seen), emit() {}, writeResult: (d) => { doc = d; }, env: jobEnv, fetchImpl: files });
+        return { seen, doc };
+    };
+    const shipAttachment = [{ name: 'ship-it.md', mime: 'text/markdown', url: 'https://openvibe.codes/api/v1/attachments/fil_1', dir: 'msg_one' }];
+
+    await check('ordinary job: the map and the attached files\' list are appended, but only the person\'s words select', async () => {
+        const { seen, doc } = await runJobWith({ repo: pathToFileURL(jobSrc).href, prompt: 'write the weekly report', skills: true, attachments: shipAttachment });
+        assert.ok(doc && doc.ok, JSON.stringify(doc && (doc.error || doc.summary)));
+        const prompt = seen[0].prompt;
+        assert.match(prompt, /shared library/, 'the map line is in the prompt');
+        assert.match(prompt, /ship-it\.md/, 'the attached file is listed');
+        assert.match(prompt, /## Skills in this repository/, 'the metadata is listed');
+        assert.strictEqual(countOf(prompt, 'SKILLBODY-MARKER'), 0, 'the attachment name selects nothing');
+        assert.strictEqual(countOf(prompt, 'LIBMOVE-MARKER'), 0, 'the map\'s words select nothing');
+        assert.strictEqual(seen[0].skills, false, 'run() never briefs a second time');
+    });
+
+    await check('resumed job from the server: brief_text is the only match text; the session resumes', async () => {
+        const input = { repo: pathToFileURL(jobSrc).href, skills: true, resume: 'cl-1',
+            prompt: 'write the weekly report\n\n---\n## The conversation so far (written by openvibe.codes)\n\n**Turn 1 · Codex:** I could use ship-it next.',
+            brief_text: 'write the weekly report' };
+        const { seen } = await runJobWith(input);
+        assert.strictEqual(seen[0].resume, 'cl-1', 'the job resumed its session');
+        assert.strictEqual(countOf(seen[0].prompt, 'SKILLBODY-MARKER'), 0, 'an agent\'s transcript selects nothing');
+        const asked = await runJobWith({ ...input, brief_text: 'use ship-it to finish' });
+        assert.strictEqual(countOf(asked.seen[0].prompt, 'SKILLBODY-MARKER'), 1, 'the person\'s words select it, once');
+    });
+
+    await check('planned job: build/repair steps get the brief from the person\'s words only; review steps get none', async () => {
+        const plan = { mode: 'pair', roles: [{ role: 'builder', model: 'auto', effort: 'low' }, { role: 'reviewer', model: 'auto', effort: 'low' }], checks: { reviewer: true } };
+        const { seen } = await runJobWith({ repo: pathToFileURL(jobSrc).href, prompt: 'write the weekly report', skills: true, attachments: shipAttachment, plan });
+        const builds = seen.filter((o) => o.task === 'edit');
+        const reviews = seen.filter((o) => o.task !== 'edit');
+        assert.ok(builds.length >= 2 && reviews.length >= 1, 'a build, a review and a repair step ran: ' + seen.map((o) => o.task).join(','));
+        assert.match(builds[1].prompt, /use ship-it and move it to a shared library/, 'the repair step carries the review\'s words');
+        for (const b of builds) {
+            assert.match(b.prompt, /## Skills in this repository/, 'the build step carries the metadata');
+            assert.strictEqual(countOf(b.prompt, 'SKILLBODY-MARKER') + countOf(b.prompt, 'LIBMOVE-MARKER'), 0, 'the map and the files\' list select nothing');
+        }
+        for (const r of reviews) assert.doesNotMatch(r.prompt, /## Skills in this repository/, 'no brief on a review step');
+        const named = await runJobWith({ repo: pathToFileURL(jobSrc).href, prompt: 'use ship-it to finish', skills: true, plan });
+        const build = named.seen.find((o) => o.task === 'edit');
+        assert.strictEqual(countOf(build.prompt, 'SKILLBODY-MARKER'), 1, 'the person\'s words select it on the build step, once');
+    });
+
+    await check('server input origin: start() and follow-ups send brief_text = the person\'s words beside Codes\' own text', async () => {
+        const { boot } = require('./helpers/boot');
+        const submitted = [];
+        let n = 0;
+        const t = await boot({ run: {
+            enabled: true,
+            async submit(o) { n += 1; submitted.push(o); return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2M${String(n).padStart(2, '0')}`, state: 'queued' }; },
+            async read(jobId) { return { id: jobId, state: 'queued', result: null }; },
+            async cancel(jobId) { return { id: jobId, state: 'cancelled' }; },
+            async streamUrl() { throw new Error('not used'); },
+        } });
+        try {
+            const ada = t.network.addUser('ada-matrix');
+            const db = t.ctx.store.db;
+            const goal = { goal: 'use ship-it to ship', check: { kind: 'command', value: 'npm test' } };
+            const span = '\n\n(This request spans Codes, Shared. This task is the Codes part; the others are separate tasks. Change only what this repository needs, and keep the names and behaviour consistent with the other parts.)';
+            const args = parseArgs(JSON.stringify({ repo: 'https://github.com/OpenVibers/OpenVibe.Codes', prompt: `write the weekly report${span}`, brief_text: 'write the weekly report', agent: 'claude-code', goal }));
+            assert.strictEqual(args.brief_text, 'write the weekly report', 'parseArgs keeps the person\'s words for the job');
+            const row = await t.ctx.tasks.start({ subject: ada.subject, project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', args });
+            const first = submitted.at(-1).args;
+            assert.match(first.prompt, /Goal: use ship-it to ship/, 'the job prompt carries the goal line');
+            assert.strictEqual(first.brief_text, 'write the weekly report', 'and the person\'s words beside it');
+            // A plain task keeps its old shape: no brief_text when nothing was appended.
+            await t.ctx.tasks.start({ subject: ada.subject, project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', args: parseArgs(JSON.stringify({ repo: 'https://github.com/OpenVibers/OpenVibe.Codes', prompt: 'plain words', agent: 'claude-code' })) });
+            assert.strictEqual(submitted.at(-1).args.brief_text, undefined);
+            // The follow-up: Codes writes the conversation so far and a hand-over; the person's note joins their words.
+            await db.exec("UPDATE run_tasks SET state = 'failed', updated_at = $2 WHERE id = $1", [row.id, Date.now()]);
+            await db.exec("UPDATE codes_attempts SET state = 'failed', reason = 'error', finished_at = now() WHERE task_id = $1", [row.id]);
+            const fresh = await db.one('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
+            const carried = await t.ctx.tasks.continueTask(fresh, { note: 'also tidy the changelog', agent: 'codex' });
+            assert.ok(!carried.error, carried.error);
+            const next = submitted.at(-1).args;
+            assert.match(next.prompt, /Hand-over \(written by openvibe\.codes\)/, 'the follow-up prompt carries Codes\' hand-over');
+            assert.strictEqual(next.brief_text, 'write the weekly report\n\nalso tidy the changelog', 'only the person\'s words: ' + JSON.stringify(next.brief_text));
+            // And on the machine that input selects from those words only.
+            const onMachine = await runJobWith({ ...next, repo: pathToFileURL(jobSrc).href, skills: true, push: undefined, goal: undefined, attachments: undefined, env: undefined });
+            assert.strictEqual(countOf(onMachine.seen[0].prompt, 'SKILLBODY-MARKER'), 0, 'the goal line naming ship-it selects nothing');
+        } finally { await t.close(); }
+    });
+
+    fs.rmSync(jobRoot, { recursive: true, force: true });
 
     fs.rmSync(dir, { recursive: true, force: true });
     done();

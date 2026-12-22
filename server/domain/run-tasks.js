@@ -57,6 +57,35 @@ const asObject = (v) => {
     if (typeof v === 'string') { try { const p = JSON.parse(v); return p && typeof p === 'object' && !Array.isArray(p) ? p : null; } catch { return null; } }
     return null;
 };
+
+/** The goal line start() adds to a goal task's prompt (and personWords() takes off again). */
+const goalLine = (goal) => `\n\nGoal: ${goal.goal}\nCheck (${goal.check.kind}): ${goal.check.value}\nWork toward this outcome, show the check output as evidence, and propose completion when ready. The independent verifier decides whether the task is accepted.`;
+/** The report paragraph start() adds to a conductor child's prompt. */
+const reportLine = (conductor) => `\n\n${childReport.instruction(typeof conductor.report_path === 'string' && conductor.report_path ? conductor.report_path : childReport.DEFAULT_PATH)}`;
+/** The note the composer and the Dock add to each part of a request that spans several repositories. */
+const SPAN_NOTE = /\n\n\(This request spans [^\n]*\)$/;
+const MAX_BRIEF_TEXT = 16_000;
+
+/**
+ * The person's own words in a task's stored prompt: the row keeps what the caller sent plus the lines start() wrote
+ * (the goal line, a conductor child's report paragraph) and, for one part of a multi-repository request, the span
+ * note. The skills brief on the person's machine is matched against these words only (job input `brief_text`), never
+ * against text Codes wrote.
+ */
+function personWords(row) {
+    let text = String((row && row.prompt) || '');
+    const ref = asObject(row && row.actor_ref);
+    if (ref && ref.conductor && typeof ref.conductor === 'object') {
+        const tail = reportLine(ref.conductor);
+        if (text.endsWith(tail)) text = text.slice(0, -tail.length);
+    }
+    const goal = asObject(row && row.goal);
+    if (goal && typeof goal.goal === 'string' && goal.check && typeof goal.check === 'object') {
+        const tail = goalLine(goal);
+        if (text.endsWith(tail)) text = text.slice(0, -tail.length);
+    }
+    return text.replace(SPAN_NOTE, '');
+}
 const asArray = (v) => {
     if (Array.isArray(v)) return v;
     if (typeof v === 'string') { try { const p = JSON.parse(v); return Array.isArray(p) ? p : null; } catch { return null; } }
@@ -653,12 +682,15 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             else refusal = attemptStore.whyNoAgent(f);
         }
         const runArgs = { ...args, agent, model };
-        if (runArgs.goal) runArgs.prompt = `${runArgs.prompt}\n\nGoal: ${runArgs.goal.goal}\nCheck (${runArgs.goal.check.kind}): ${runArgs.goal.check.value}\nWork toward this outcome, show the check output as evidence, and propose completion when ready. The independent verifier decides whether the task is accepted.`;
+        // The person's words, before start() writes anything after them: the caller's brief_text (the part of a
+        // multi-repository request without its span note), or the prompt as it came in.
+        const spoken = typeof args.brief_text === 'string' && args.brief_text ? args.brief_text : String(args.prompt || '');
+        if (runArgs.goal) runArgs.prompt = `${runArgs.prompt}${goalLine(runArgs.goal)}`;
         // A conductor's child writes its full output where the parent named it and ends with the shaped return
         // (server/domain/child-report.js). After routing, like the goal: the router reads the parent's own words.
         if (actorRef && actorRef.conductor && typeof actorRef.conductor === 'object') {
             const reportPath = typeof actorRef.conductor.report_path === 'string' && actorRef.conductor.report_path ? actorRef.conductor.report_path : childReport.DEFAULT_PATH;
-            runArgs.prompt = `${runArgs.prompt}\n\n${childReport.instruction(reportPath)}`;
+            runArgs.prompt = `${runArgs.prompt}${reportLine({ report_path: reportPath })}`;
         }
         // Know K5: the lessons and facts earlier runs learned, in the prompt this run's harness gets. A store that
         // cannot be read is skipped, never an error: a run must not fail because the memory is unavailable. The
@@ -682,6 +714,10 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             // The harness's per-turn checkpoint refs name the task they belong to: refs/codes/checkpoints/<task>/<run>/<n>
             task_id: id,
         };
+        // A prompt Codes added to (a goal, a report paragraph, the files' paths) carries the person's words beside it,
+        // so the skills brief is never selected by Codes' own text. An untouched prompt keeps its old shape.
+        if (jobArgs.prompt !== spoken) jobArgs.brief_text = spoken.slice(0, MAX_BRIEF_TEXT);
+        else delete jobArgs.brief_text;
         const actorRefValue = actorRef && typeof actorRef === 'object' && !Array.isArray(actorRef) ? JSON.stringify(actorRef) : null;
         // Placement A1: the task's kind, its harness, and why the placer put it there. The person's rules, Bench priors
         // and learned counts are read once here; the placement itself is pure. A task whose task kind is review is
@@ -1017,7 +1053,10 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         // Marked delivered only once the job is submitted; a follow-up that never starts leaves the queue for the
         // owner's next press, and a message arriving after this read stays queued for the attempt after that.
         const riding = await pendingMessages(row.id);
-        if (riding.length) plan.prompt = `${plan.prompt || ''}${notesSection(riding)}`;
+        if (riding.length) {
+            plan.prompt = `${plan.prompt || ''}${notesSection(riding)}`;
+            plan.ownerWords = [...(plan.ownerWords || []), ...riding.map((m) => String(m.text || ''))];
+        }
         // The goal's budgets are checked before the next turn starts: a spent budget ends the task here, with its reason.
         if (goal) {
             const hit = goalBudgetHit(attempts, asObject(row.goal) || goal, row);
@@ -1207,6 +1246,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
                 prompt: `${row.prompt}${soFar}${text ? `\n\n---\n## A note from the owner\n\n${text}\n` : ''}`,
                 why: text ? `carried on by the owner: ${text.slice(0, 200)}` : 'carried on by the owner',
             };
+        // What the person said for this turn, beside the generated hand-over and transcript (followUpArgs' brief_text).
+        plan.ownerWords = text ? [text] : [];
         const claims = await claimFiles(row.subject, attachmentIds);
         const turnId = claims.length ? (messageId || store.newId('msg')) : null;
         if (claims.length) {
@@ -1239,6 +1280,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             const waiting = await takeMessages(row.id);
             if (waiting.length) {
                 plan.prompt += notesSection(waiting);
+                plan.ownerWords.push(...waiting.map((m) => String(m.text || '')));
                 if (!text) plan.why = `carried on by the owner: ${String(waiting[0].text).slice(0, 200)}`;
             }
             const made = await attemptStore.create({
@@ -1301,8 +1343,12 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     function followUpArgs(row, plan) {
+        // A follow-up's prompt is the task's words plus what Codes wrote (the conversation so far, a hand-over, a
+        // continuation note, the files' paths); the skills brief is matched only against what the person said.
+        const spoken = [personWords(row), ...(plan.ownerWords || [])].map((t) => String(t || '').trim()).filter(Boolean).join('\n\n');
         return parseArgs(JSON.stringify({
             repo: row.repo, ref: row.ref || null, prompt: plan.prompt || row.prompt,
+            ...(spoken ? { brief_text: spoken.slice(0, MAX_BRIEF_TEXT) } : {}),
             agent: plan.agent || null, permission: 'edit',
             ...(plan.model ? { model: plan.model } : {}),
             ...(plan.effort ? { effort: plan.effort } : {}),
@@ -1382,4 +1428,4 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     };
 }
 
-module.exports = { createRunTasks, presentResult, TERMINAL, STATE_LABEL, STATES, RANK, STALE_MS, sessionLogOf, errorOf, asObject, ATTEMPT_STATE, reasonOf, usageOf };
+module.exports = { createRunTasks, presentResult, TERMINAL, STATE_LABEL, STATES, RANK, STALE_MS, sessionLogOf, errorOf, asObject, personWords, ATTEMPT_STATE, reasonOf, usageOf };

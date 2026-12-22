@@ -548,7 +548,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         }
         // A pull request at the end, as the composer promises (12-11: the page's messenger starts tasks here, and Codex's
         // Run test on ov-node-01 made its change and left it uncommitted twice); a caller that says push: false keeps it.
-        const jobInput = (repo, prompt) => JSON.stringify({ repo, prompt, permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}),
+        const jobInput = (repo, prompt, briefText = null) => JSON.stringify({ repo, prompt, ...(briefText ? { brief_text: briefText } : {}), permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}),
             ...(b.push === false ? {} : { push: { pull_request: b.pull_request !== false } }) });
         // The person's computer: Link checks it is theirs and can run coding tasks, then the task is pinned to it.
         let pin = null;
@@ -566,7 +566,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
                 const names = targets.map((x) => x.repository.replace(/^OpenVibers\//, ''));
                 for (const [i, x] of targets.entries()) {
                     const note = `\n\n(This request spans ${names.join(', ')}. This task is the ${names[i]} part; the others are separate tasks. Change only what this repository needs, and keep the names and behaviour consistent with the other parts.)`;
-                    const each = { ...parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000))),
+                    // The span note is Codes' own text: the person's words travel beside it for the skills brief.
+                    const each = { ...parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000), text)),
                         ...(args.plan ? { plan: args.plan, plan_source: args.plan_source, preset: args.preset, model_fallbacks: args.model_fallbacks } : {}) };
                     const row = await taskStore.start({ subject: p.subject, project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
                     if (!firstRow) firstRow = row;

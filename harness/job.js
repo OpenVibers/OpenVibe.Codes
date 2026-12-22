@@ -299,9 +299,13 @@ function parseArgs(raw, env = process.env) {
             no_progress_limit: Number.isInteger(rawGoal.no_progress_limit) ? rawGoal.no_progress_limit : 3,
         } : null;
     const plan = a.plan == null ? null : validatePlan(a.plan);
+    // The person's own words, when the server's prompt also carries text it wrote (a hand-over, the conversation so
+    // far, a goal line, the attached files' paths): the skills brief is matched against these alone.
+    const briefText = typeof a.brief_text === 'string' && a.brief_text.trim() ? a.brief_text.trim().slice(0, MAX_PROMPT) : null;
     const planSource = ['task', 'project', 'account'].includes(a.plan_source) ? a.plan_source : 'task';
     return {
         kind, repo: repo ? repo.toString() : null, ref, prompt, permission, push,
+        ...(briefText ? { brief_text: briefText } : {}),
         // Code mode (2026-11-18, harness/code-mode.js): the agent may run one script for many steps.
         ...(codeModeArg(a) ? { codeMode: codeModeArg(a) } : {}),
         // The task this job is an attempt of, when the server names it: the checkpoint refs carry it.
@@ -801,6 +805,11 @@ async function pushBranch(dir, job, { env, fetchImpl, base }) {
     return out;
 }
 
+/** The text a job's skills are matched against: the person's own words, never what was appended to them. */
+function personText(job) {
+    return typeof job.brief_text === 'string' && job.brief_text ? job.brief_text : String(job.prompt || '');
+}
+
 /**
  * The prompt the agent gets: the knowledge block the server recalled (when there is one), the person's brief, and — for
  * a code task — the one line that lets the next run learn from this one. Every adapter takes the prompt as its brief,
@@ -812,11 +821,12 @@ function agentPrompt(job, cwd = null, { skipSkills = false } = {}) {
     parts.push(job.prompt);
     // Skills live in the checkout; discovery runs after the clone. A skill body is loaded only when the task names
     // the skill or matches its when-to-use words, and references stay files the agent opens itself. This is the one
-    // place a server job's prompt gets the brief (matched against the person's original text, job.prompt);
+    // place a server job's prompt gets the brief, matched against the person's own words (personText: the server's
+    // brief_text, or the prompt as the job received it, before runJob appended the map and the attached files);
     // plan jobs defer it to their build/repair steps (skipSkills + runModelPlan's briefBlock).
     if (job.skills && cwd && !skipSkills && job.kind !== 'conductor') {
         try {
-            const loaded = skills.brief(skills.index(cwd).skills, { prompt: job.prompt, root: cwd });
+            const loaded = skills.brief(skills.index(cwd).skills, { prompt: personText(job), root: cwd });
             if (loaded.block) parts.push(loaded.block);
         } catch { /* an unreadable skills folder never fails the task */ }
     }
@@ -868,6 +878,9 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
     let job;
     try {
         job = parseArgs(input, env);
+        // The person's words are fixed here, before the map, the attached files' list or anything else is appended
+        // to job.prompt: the skills brief (ordinary, resumed and planned jobs alike) is matched against them only.
+        job = { ...job, brief_text: personText(job) };
     } catch (e) {
         const doc = { protocol: JOB_PROTOCOL, ok: false, error: e.message };
         say({ t: 'note', text: e.message });
@@ -1026,7 +1039,7 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                 // and no step re-matches it against text that already contains the block.
                 let briefBlock = '';
                 if (job.skills && job.kind !== 'conductor') {
-                    try { briefBlock = skills.brief(skills.index(work).skills, { prompt: job.prompt, root: work }).block || ''; } catch { briefBlock = ''; }
+                    try { briefBlock = skills.brief(skills.index(work).skills, { prompt: personText(job), root: work }).block || ''; } catch { briefBlock = ''; }
                 }
                 yield await runModelPlan({
                     plan: job.plan, task: agentPrompt(job, work, { skipSkills: true }), briefBlock, harness, cwd: work,

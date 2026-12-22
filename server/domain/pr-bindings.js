@@ -26,6 +26,7 @@
  *   await bindings.handleGithubEvent(envelope);   // → { outcome, task_ids, followed_up }
  */
 const { parseArgs } = require('../../harness/job');
+const { personWords } = require('./run-tasks');
 
 const ROLES = new Set(['review', 'verify', 'fix']);
 const MAX_FIXES_PER_PR = 3;
@@ -138,6 +139,9 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         const resume = last && typeof last.session === 'string' && last.session ? last.session : null;
         const args = parseArgs(JSON.stringify({
             repo: parent.repo, ref: binding.branch, prompt, agent,
+            // The PR's evidence (comments, checks) is not the person's: only the original task's own words select
+            // the repository's skills on the machine.
+            ...(personWords(parent).trim() ? { brief_text: personWords(parent) } : {}),
             permission: 'edit',
             push: { branch: binding.branch, pull_request: false, update: true },
             ...(resume ? { resume } : {}),

@@ -723,7 +723,7 @@ function createChatRoutes(ctx) {
         const { parseArgs } = require('../../harness/job');
         // A pull request at the end, as the line under the box promises (12-10: Codex's first Run test made its change
         // and left it uncommitted, because the composer never asked for the push).
-        const jobInput = (repo, prompt) => JSON.stringify({ repo, prompt, agent: agent || null, ...(who.model ? { model: who.model } : {}), permission: 'edit', ...(b.effort ? { effort: String(b.effort) } : {}), push: { pull_request: true } });
+        const jobInput = (repo, prompt, briefText = null) => JSON.stringify({ repo, prompt, ...(briefText ? { brief_text: briefText } : {}), agent: agent || null, ...(who.model ? { model: who.model } : {}), permission: 'edit', ...(b.effort ? { effort: String(b.effort) } : {}), push: { pull_request: true } });
         try {
             args = parseArgs(jobInput(repoUrl, text));
         } catch (e) { return back(`Check the repository: ${e.message}.`); }
@@ -744,7 +744,8 @@ function createChatRoutes(ctx) {
             let first = null;
             for (const [i, x] of targets.entries()) {
                 const note = `\n\n(This request spans ${names.join(', ')}. This task is the ${names[i]} part; the others are separate tasks. Change only what this repository needs, and keep the names and behaviour consistent with the other parts.)`;
-                const each = parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000)));
+                // The span note is Codes' own text: the person's words travel beside it for the skills brief.
+                const each = parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000), text));
                 const row = await tasks.start({ subject: req.viewer.subject, project: project.id || project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
                 if (!first) first = row;
             }

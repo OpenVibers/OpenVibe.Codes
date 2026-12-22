@@ -46,7 +46,7 @@ const MAX_LOADED = 3;
 const MAX_LOADED_CHARS = 24_000;
 const MAX_SKILL_BYTES = 256 * 1024;   // a SKILL.md larger than this is never read (index() enforces it before read())
 const MAX_REFERENCE_BYTES = 256 * 1024; // a reference/script file larger than this is never read either
-const MAX_SKILLS = 128;               // one index() loads at most this many skills; the rest are reported, not read
+const MAX_SKILLS = 128;               // one index() looks at most at this many skill folders (valid or not); the rest are never opened
 const NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const INVOCATIONS = ['model', 'user'];
 const POINTER = /(?:^|[\s(`'"[<])((?:references|scripts)\/[A-Za-z0-9._/-]+)/g;
@@ -128,23 +128,42 @@ function filesOf(dir, meta, body) {
     return out;
 }
 
+/** Is the real path `real` the folder `within` (already real) or under it? */
+function contained(real, within) {
+    return real === within || real.startsWith(within.endsWith(path.sep) ? within : within + path.sep);
+}
+
 /**
  * Read one skill folder (or one SKILL.md path) into a record. A thin folder with no SKILL.md is an error and not a
  * skill.
  *
+ * Every read is bounded, whoever calls it: the SKILL.md must be a regular file within the size cap, and its real path
+ * must stay inside the checkout (`root`) — or, for a direct read with no root, inside the folder the caller named. A
+ * symlink out of it is refused unread. The file opened is the checked real path, so a swap after the check reads
+ * nothing outside either.
+ *
  * @param {string} file the SKILL.md (or its folder)
+ * @param {object} [opts]
+ * @param {string} [opts.root] the checkout the file must stay in
  * @returns {{ skill: object|null, error: string|null }} the record or why there is none
  */
-function read(file) {
+function read(file, { root = null } = {}) {
     const p = path.resolve(String(file || ''));
     const skillFile = fs.existsSync(p) && fs.statSync(p).isDirectory() ? path.join(p, 'SKILL.md') : p;
-    // Limits before any read: only a regular file within the size cap is opened, whatever called read().
+    // Limits before any read: only a regular file within the size cap, inside the checkout, is opened.
+    let within;
+    let real;
+    try {
+        within = fs.realpathSync(root ? path.resolve(String(root)) : path.dirname(skillFile));
+        real = fs.realpathSync(skillFile);
+    } catch (err) { return { skill: null, error: `cannot read ${skillFile}: ${err.message}` }; }
+    if (!contained(real, within)) return { skill: null, error: `${skillFile} leaves the ${root ? 'checkout' : 'skill folder'} — it was not read` };
     let fst;
-    try { fst = fs.statSync(skillFile); } catch (err) { return { skill: null, error: `cannot read ${skillFile}: ${err.message}` }; }
+    try { fst = fs.statSync(real); } catch (err) { return { skill: null, error: `cannot read ${skillFile}: ${err.message}` }; }
     if (!fst.isFile()) return { skill: null, error: `${skillFile} is not a regular file` };
     if (fst.size > MAX_SKILL_BYTES) return { skill: null, error: `SKILL.md is ${fst.size} bytes; the limit is ${MAX_SKILL_BYTES} — it was not read` };
     let text;
-    try { text = fs.readFileSync(skillFile, 'utf8'); } catch (err) { return { skill: null, error: `cannot read ${skillFile}: ${err.message}` }; }
+    try { text = fs.readFileSync(real, 'utf8'); } catch (err) { return { skill: null, error: `cannot read ${skillFile}: ${err.message}` }; }
     const dir = path.dirname(skillFile);
     const parsed = parse(text);
     const meta = parsed.meta;
@@ -163,6 +182,8 @@ function read(file) {
         files: filesOf(dir, meta, parsed.body),
         meta,
         parse_errors: parsed.errors,
+        // The folder every later read of this skill (its references and scripts) must stay in.
+        checkout: within,
     };
     const check = validate(skill);
     skill.valid = check.valid;
@@ -213,6 +234,7 @@ function index(root, { roots = [] } = {}) {
     let baseReal = base;
     try { baseReal = fs.realpathSync(base); } catch { /* unresolved base: the per-file checks below still run */ }
     let capped = false;
+    let examined = 0;
     const seenFolders = new Set();
     for (const rel of dirs) {
         if (capped) break;
@@ -227,13 +249,16 @@ function index(root, { roots = [] } = {}) {
         let names = [];
         try { names = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.isSymbolicLink()).map((e) => e.name).sort(); } catch { continue; }
         for (const name of names) {
-            if (skills.length >= MAX_SKILLS) {
-                errors.push({ file: dir, name, errors: [`more than ${MAX_SKILLS} skills in this checkout — the rest were not read`] });
+            // The cap counts every folder looked at, valid or not: a checkout full of broken skills costs at most
+            // MAX_SKILLS stats and reads, never one per folder.
+            if (examined >= MAX_SKILLS) {
+                errors.push({ file: dir, name, errors: [`more than ${MAX_SKILLS} skill folders in this checkout — the rest were not read`] });
                 capped = true;
                 break;
             }
             // Size, regular-file and in-checkout limits are enforced BEFORE read() opens anything:
             // an oversized, symlinked-out or non-file SKILL.md is reported and never read.
+            examined += 1;
             const skillMd = path.join(dir, name, 'SKILL.md');
             let refused = null;
             try {
@@ -246,7 +271,7 @@ function index(root, { roots = [] } = {}) {
             // A duplicate folder name (the same skill in two roots) is refused before its file is opened;
             // the first valid copy wins, exactly as the post-read dedupe below decided.
             if (seenFolders.has(name)) { errors.push({ file: path.join(dir, name), name, errors: [`duplicate skill folder ${name} — skipped, not read`] }); continue; }
-            const got = read(path.join(dir, name));
+            const got = read(path.join(dir, name), { root: baseReal });
             if (!got.skill) { errors.push({ file: path.join(dir, name), errors: [got.error] }); continue; }
             if (!got.skill.valid) { errors.push({ file: got.skill.file, name: got.skill.name, errors: got.skill.errors }); continue; }
             if (found.includes(got.skill.name)) { errors.push({ file: got.skill.file, name: got.skill.name, errors: [`name ${got.skill.name} is used by two skills`] }); continue; }
@@ -266,7 +291,8 @@ function load(skill) {
 
 /** One reference or script, on demand; null when the skill did not declare it or the file is gone.
  *  Bounded like SKILL.md reads: only a regular file within the size cap whose real path stays inside the
- *  skill's own folder is opened — a symlinked-out or oversized reference is never read. */
+ *  skill's own folder (and the checkout it was read from) is opened — a symlinked-out or oversized reference is
+ *  never read. */
 function readReference(skill, name) {
     if (!skill || !skill.valid) return null;
     const f = (skill.files || []).find((x) => x.name === name && x.exists && x.path);
@@ -276,8 +302,9 @@ function readReference(skill, name) {
         if (!st.isFile() || st.size > MAX_REFERENCE_BYTES) return null;
         const folderReal = fs.realpathSync(path.dirname(skill.file || skill.path));
         const real = fs.realpathSync(f.path);
-        if (real !== folderReal && !real.startsWith(folderReal + path.sep)) return null;
-        return fs.readFileSync(f.path, 'utf8');
+        if (!contained(real, folderReal)) return null;
+        if (skill.checkout && !contained(real, skill.checkout)) return null;
+        return fs.readFileSync(real, 'utf8');
     } catch { return null; }
 }
 
