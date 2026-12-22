@@ -231,7 +231,7 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
                 cur._lists.push(a.windows);
                 const room = a.installed && a.signed_in && !a.windows.some((w) => windowFull(w, now()));
                 cur._room = cur._room || room;
-                cur.machines.push({ machine: machine.id, node_id: machine.node_id, name: machine.name, online: machine.online, room });
+                cur.machines.push({ machine: machine.id, node_id: machine.node_id, name: machine.name, online: machine.online, room, reported_at: machine.reported_at });
                 if (room && !cur._best) cur._best = machine.id;
             }
         }
@@ -270,10 +270,12 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             const offer = harnesses && harnesses.get ? harnesses.get(agent) : null;
             const state = stateOf(row);
             const used = row.windows.reduce((max, w) => Math.max(max, w.pct == null ? 0 : w.pct), 0);
+            // When the newest of its machines last read its plan: the spare planner trusts no older reading.
+            const read_at = row.machines.map((m) => m.reported_at).filter(Boolean).sort().pop() || null;
             return {
                 agent, name: (offer && offer.name) || agent, state, installed: row.installed, signed_in: row.signed_in,
                 windows: row.windows, machines: row.machines, machine: row.machine, used,
-                balance_usd: row.balance_usd ?? null, balance_at: row.balance_at ?? null,
+                balance_usd: row.balance_usd ?? null, balance_at: row.balance_at ?? null, read_at,
             };
         });
         return rows.sort((a, b) => (STATE[a.state] ?? 9) - (STATE[b.state] ?? 9) || a.used - b.used || a.name.localeCompare(b.name));

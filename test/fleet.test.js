@@ -67,6 +67,7 @@ const answer = (doc) => ({ ok: true, status: 200, json: async () => doc });
             assert.equal(by.deepseek.state, 'absent');
             assert.equal(rows[0].agent, 'minimax-code', 'the one with the most room comes first');
             assert.equal(by['minimax-code'].machines[0].machine, 'dev_ada_laptop');
+            assert.equal(by['minimax-code'].read_at, new Date(NOW).toISOString(), 'when its machines last read its plan');
         });
 
         await check('roadFacts: the fleet as the coding ladder\'s facts; roads picks the agent with room, signed in, online', async () => {

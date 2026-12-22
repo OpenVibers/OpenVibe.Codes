@@ -18,7 +18,9 @@
  *                      about to reset with much left and nothing on the list can use it (a WATCH_TRIGGERED notification:
  *                      the bell on every OpenVibe site); the job runs it every 5 minutes
  *
- * A reading older than its window's reset counts as that window reset (nothing used). A task the list started is an
+ * Only a known, fresh reading counts (W3-USAGE-04): a reading its machines took more than READING_MAX_AGE_MS ago, a
+ * window with no usable number or reset time, or a window past its reset with no new reading (providers reset late, and
+ * a refill is never assumed) stops the agent, and the planner says which. A task the list started is an
  * ordinary Codes task (via 'spare'): its level, its approvals and its pull request are the person's as for any other.
  */
 const { windowFull } = require('../../engine/router');
@@ -31,16 +33,35 @@ const MAX_TASKS = 100;
 const NUDGE_LEFT_PCT = 40;
 const ENDED = new Set(['succeeded', 'failed', 'cancelled', 'expired']);   // run-tasks TERMINAL
 const OK_END = new Set(['succeeded']);
+// How old a reading may be: the planner refreshes the fleet every 10 minutes (fleet.refreshAsService).
+const READING_MAX_AGE_MS = 30 * 60_000;
 
 const iso = (v) => (v instanceof Date ? v.toISOString() : v == null ? null : String(v));
 const clampInt = (v, [lo, hi]) => (Number.isInteger(Number(v)) ? Math.max(lo, Math.min(hi, Number(v))) : null);
 
-/** A window's percent used, or null; a reading past its own reset is a reset window. */
+const num = (v) => (v == null || v === '' ? NaN : Number(v));
+const inTime = (ms) => (ms < 3600e3 ? `${Math.max(1, Math.round(ms / 60e3))} min` : `${Math.round(ms / 3600e3)} h`);
+
+/** A window's percent used, or null when it is not known now: no number, or past its reset with no new reading. */
 function usedOf(w, now) {
     if (!w) return null;
-    if (w.resets_at && Date.parse(w.resets_at) <= now) return 0;
-    if (w.pct != null) return Number(w.pct);
-    if (w.used != null && w.limit) return (Number(w.used) / Number(w.limit)) * 100;
+    if (w.resets_at && !(Date.parse(w.resets_at) > now)) return null;
+    const p = Number.isFinite(num(w.pct)) ? num(w.pct) : num(w.limit) > 0 ? (num(w.used) / num(w.limit)) * 100 : NaN;
+    return Number.isFinite(p) ? Math.max(0, Math.min(100, p)) : null;
+}
+
+/** Why an agent's reading is not a known, fresh one, or null when it is. */
+function readingProblem(a, now) {
+    const at = Date.parse(a.read_at || '');
+    if (!Number.isFinite(at)) return 'its computers have not said when they read its plan';
+    if (now - at > READING_MAX_AGE_MS) return `its last reading is ${inTime(now - at)} old: waiting for a fresh one`;
+    for (const w of a.windows || []) {
+        if (!w) continue;
+        const resets = w.resets_at ? Date.parse(w.resets_at) : null;
+        if (resets != null && !Number.isFinite(resets)) return `its ${w.name} window has no readable reset time`;
+        if (resets != null && resets <= now) return `its ${w.name} window was due to reset ${inTime(now - resets)} ago and has no new reading yet`;
+        if (usedOf(w, now) == null) return `its ${w.name} window reports no usable number`;
+    }
     return null;
 }
 
@@ -60,10 +81,12 @@ function plan({ settings, tasks, agents, busy = new Set(), running = 0, now = Da
         const say = (why, take = false, window = null) => out.agents.push({ agent: a.agent, take, why, window });
         if (allowed && !allowed.has(a.agent)) { say('not on your list of agents'); continue; }
         if (!a.signed_in) { say('not signed in on any of your computers'); continue; }
+        const unknown = readingProblem(a, now);
+        if (unknown) { say(unknown); continue; }
         const windows = (a.windows || []).filter((w) => w && w.resets_at);
         if (!windows.length) { say('its plan reports no window with a reset time'); continue; }
         // A shorter window that is full stops it whatever the long one says.
-        if ((a.windows || []).some((w) => usedOf(w, now) != null && usedOf(w, now) > 0 && windowFull({ ...w, pct: usedOf(w, now) }, now))) { say('a window of its plan is full right now'); continue; }
+        if ((a.windows || []).some((w) => w && windowFull({ ...w, pct: usedOf(w, now) }, now))) { say('a window of its plan is full right now'); continue; }
         // The window that resets soonest with room left is the one to use up.
         const usable = windows.map((w) => ({ w, hours: (Date.parse(w.resets_at) - now) / 3600e3, left: 100 - (usedOf(w, now) ?? 100) }))
             .filter((x) => x.hours > 0)
@@ -81,7 +104,7 @@ function plan({ settings, tasks, agents, busy = new Set(), running = 0, now = Da
     let slots = Math.max(0, s.max_running - running);
     for (const c of candidates) {
         const task = slots > 0 ? queue.find((t) => !taken.has(t.id) && (t.agent === 'any' || t.agent === c.agent)) : null;
-        const why = `${Math.round(c.left)}% of its ${c.window} window left, resetting in ${c.hours < 1 ? `${Math.round(c.hours * 60)} min` : `${Math.round(c.hours)} h`}`;
+        const why = `${Math.round(c.left)}% of its ${c.window} window left, resetting in ${inTime(c.hours * 3600e3)}`;
         if (task) {
             taken.add(task.id);
             slots--;
@@ -219,7 +242,7 @@ function createSpare({ store, fleet = null, harnesses = null, tasks = null, noti
         const running = rows.filter((t) => t.state === 'running').length;
         const p = plan({ settings, tasks: rows, agents, busy, running, now: now() });
         const meters = agents.map((a) => ({
-            agent: a.agent, name: a.name, state: a.state,
+            agent: a.agent, name: a.name, state: a.state, read_at: a.read_at || null,
             windows: (a.windows || []).map((w) => ({ name: w.name, used_pct: usedOf(w, now()) == null ? null : Math.round(usedOf(w, now())), resets_at: w.resets_at || null })),
             ...(p.agents.find((x) => x.agent === a.agent) || {}),
         }));
@@ -279,7 +302,7 @@ function createSpare({ store, fleet = null, harnesses = null, tasks = null, noti
             const done = Array.isArray(row.nudged) ? row.nudged : [];
             const next = [...done];
             for (const a of agents) {
-                if (taking.has(a.agent) || busy.has(a.agent) || !a.signed_in) continue;
+                if (taking.has(a.agent) || busy.has(a.agent) || !a.signed_in || readingProblem(a, now())) continue;
                 for (const w of a.windows || []) {
                     if (!w || !w.resets_at) continue;
                     const hours = (Date.parse(w.resets_at) - now()) / 3600e3;
@@ -316,4 +339,4 @@ function createSpare({ store, fleet = null, harnesses = null, tasks = null, noti
     };
 }
 
-module.exports = { createSpare, plan, present, taskFields, usedOf, DEFAULTS, LIMITS };
+module.exports = { createSpare, plan, present, taskFields, usedOf, readingProblem, DEFAULTS, LIMITS, READING_MAX_AGE_MS };
