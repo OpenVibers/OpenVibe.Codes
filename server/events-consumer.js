@@ -198,11 +198,12 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
                     try { raceResult = await races.handleGithubEvent(event); }
                     catch (err) { log.warn(`[Codes] race judgement for ${event.event_id} failed: ${String(err && err.message).slice(0, 200)}`); }
                 }
-                const result = bindings ? await bindings.handleGithubEvent(event, { retryOnly })
+                const result = bindings ? await bindings.handleGithubEvent(event)
                     : { outcome: raceResult && String(raceResult.outcome).startsWith('race:') ? raceResult.outcome : 'ignored:no_bindings' };
                 const retry = result.retry || result.outcome === 'ignored:fix_unknown';
                 await db.exec("UPDATE codes_events_inbox SET outcome = $2 WHERE event_id = $1 AND outcome = 'wake' AND processed_at = $3::timestamptz",
                     [event.event_id, retry ? 'wake_unknown' : result.outcome, claimedAt]);
+                if (retry && result.outcome === 'ignored:fix_waiting') return problem(503, 'codes.wake_waiting', 'The earlier wake is still settling; this delivery remains separate and will be retried');
                 if (retry) return problem(503, 'codes.wake_unconfirmed', 'Run did not confirm the wake; retrying keeps the same task');
                 if (String(result.outcome).startsWith('ignored:')) stats.ignored++; else stats.applied++;
                 return res.json({ event_id: event.event_id, duplicate: false, outcome: result.outcome,

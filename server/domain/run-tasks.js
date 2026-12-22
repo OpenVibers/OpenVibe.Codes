@@ -500,6 +500,8 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const saved = await store.tx(async () => {
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
             if (!current) return row;
+            if (current.outcome === 'stopped' && current.state === 'cancelled' &&
+                await db.maybe('SELECT wake_id FROM pr_wake_deliveries WHERE wake_id = $1 LIMIT 1', [current.id])) return current;
             if (RANK[state] < RANK[current.state]) return current;
             if (TERMINAL.has(current.state) && current.state !== state) return current;
             const changed = current.state !== state;
@@ -747,36 +749,54 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             const input = await withEnv(subject, jobArgs, funding.env);
             // The real Run client waits for its auth token first. Gate at the last step before HTTP,
             // not before an async credential lookup during which the owner could have stopped the wake.
-            if (prWake && !run.admitsBeforeSubmit && !await beforeSend()) return { ...inserted, wakeOutcome: 'stopped' };
+            if (prWake && !run.admitsBeforeSubmit && !await beforeSend()) {
+                const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [id]);
+                return current?.job_id ? current : { ...current, wakeOutcome: 'stopped' };
+            }
             job = await run.submit({ subject, project, args: input, key: id, ...(pin ? { node: pin } : {}),
                 ...(prWake && run.admitsBeforeSubmit ? { beforeSend } : {}) });
             if (prWake && (!/^job_[0-9A-HJKMNP-TV-Z]{26}$/.test(job?.id || '') || !STATES.has(job.state)
                 || (job.idempotency_key != null && job.idempotency_key !== id))) throw new Error('Run did not confirm this wake');
         } catch (e) {
             if (prWake) {
+                job = null; // an unvalidated response is not a receipt
                 const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [id]);
-                if (denied) return { ...current, wakeOutcome: 'stopped' };
                 if (current?.job_id) return current; // a scoped Run event can win even if the reply was lost
-                const refused = !sent || (e instanceof RunError && (e.code === 'run.unconfigured'
-                    || (e.status >= 400 && e.status < 500 && e.status !== 408
-                        && (e.status !== 409 || e.code === 'run.job.node_offline'))));
-                if (!refused || prWake.uncertain) return { ...current, wakeOutcome: 'unknown' };
-                return { ...current, wakeOutcome: 'refused', wakeError: e instanceof RunError ? `${e.code}: ${e.message}` : e.message };
-            }
-            const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
-            await attemptStore.end(first.attempt.id, { state: 'failed', reason: refusal ? 'refused' : 'error', finished_at: store.iso() });
-            const failed = await store.tx(async () => {
-                const row = await db.one(`UPDATE run_tasks SET state = 'failed', error = $2, outcome = 'unfinished', outcome_note = $3, end_state = CASE WHEN goal IS NOT NULL THEN 'failed' ELSE end_state END, finished_at = $4::timestamptz, updated_at = $5
-                    WHERE id = $1 RETURNING *`, [id, why, `the task could not start: ${why}`, store.iso(), store.now()]);
-                await taskOutbox.emitTask(row, 'queued');
-                if (benchAttemptEnded && actorRef && asObject(actorRef).bench) {
-                    await benchAttemptEnded(row).catch((publishError) => log.warn(`[Codes] benchmark publish failed for task ${row.id}: ${String(publishError && publishError.message).slice(0, 200)}`));
+                if (denied) return { ...current, wakeOutcome: 'stopped' };
+                // Short-lived preparation can change between retries. A conflict may name the original
+                // job; match its existing delegated receipt before settling, without retaining credentials.
+                if (sent && prWake.uncertain && e instanceof RunError && e.status === 409 && e.code === 'run.idempotency.conflict') {
+                    const prefix = 'idempotency_key ' + id + ' was first used by ';
+                    const match = e.message.startsWith(prefix) && /^(job_[0-9A-HJKMNP-TV-Z]{26}) with a different body$/.exec(e.message.slice(prefix.length));
+                    if (match) {
+                        const original = await run.read(match[1], { subject, project }).catch(() => null);
+                        if (original?.id === match[1] && original.idempotency_key === id && original.requester?.id === subject &&
+                            original.project_id === project && STATES.has(original.state)) job = original;
+                    }
                 }
-                return row;
-            });
-            if (notices) await notices.needs(failed, `the task could not start: ${why}`);
-            await recordPlacementOutcome(failed);
-            return failed;
+                if (!job) {
+                    const refused = !sent || (e instanceof RunError && (e.code === 'run.unconfigured'
+                        || (e.status >= 400 && e.status < 500 && e.status !== 408
+                            && (e.status !== 409 || e.code === 'run.job.node_offline'))));
+                    if (!refused || prWake.uncertain) return { ...current, wakeOutcome: 'unknown' };
+                    return { ...current, wakeOutcome: 'refused', wakeError: e instanceof RunError ? `${e.code}: ${e.message}` : e.message };
+                }
+            } else {
+                const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
+                await attemptStore.end(first.attempt.id, { state: 'failed', reason: refusal ? 'refused' : 'error', finished_at: store.iso() });
+                const failed = await store.tx(async () => {
+                    const row = await db.one(`UPDATE run_tasks SET state = 'failed', error = $2, outcome = 'unfinished', outcome_note = $3, end_state = CASE WHEN goal IS NOT NULL THEN 'failed' ELSE end_state END, finished_at = $4::timestamptz, updated_at = $5
+                        WHERE id = $1 RETURNING *`, [id, why, `the task could not start: ${why}`, store.iso(), store.now()]);
+                    await taskOutbox.emitTask(row, 'queued');
+                    if (benchAttemptEnded && actorRef && asObject(actorRef).bench) {
+                        await benchAttemptEnded(row).catch((publishError) => log.warn(`[Codes] benchmark publish failed for task ${row.id}: ${String(publishError && publishError.message).slice(0, 200)}`));
+                    }
+                    return row;
+                });
+                if (notices) await notices.needs(failed, `the task could not start: ${why}`);
+                await recordPlacementOutcome(failed);
+                return failed;
+            }
         }
         if (prWake) {
             const attached = await prWake.accept(job);
@@ -1401,6 +1421,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             return { row: updated };
         });
         if (stopped.error) return stopped;
+        // Do not invert the binding -> task lock order while writing the local Stop above.
+        if (prBindings?.stopWake) await prBindings.stopWake(row.id);
         if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
         return { row: stopped.row, attempt: running || null };
     }

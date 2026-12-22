@@ -14,7 +14,7 @@ const SLUG = 'openvibers/openvibe.codes';
 const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
 const ACTOR = { type: 'service', id: 'fixture' };
 let time = Date.now();
-const at = () => new Date(++time).toISOString();
+const at = () => new Date(time = Math.max(time + 1, Date.now())).toISOString();
 const ev = (event_type, source, subject, payload, timestamp = at()) => ({
     event_id: ids.newId('event'), event_type, version: 1, source, actor: ACTOR, timestamp, subject, payload,
 });
@@ -198,6 +198,136 @@ const deadline = (promise) => {
             await finishWake(actual);
             assert.equal(await count(n), 1);
             assert.equal((await task(o.key)).result.summary, 'the real fixture result');
+        });
+
+        await check('lost acknowledgement settles the existing receipt when request preparation changed', async () => {
+            const n = 2150; await seed(n); const i = sent.length;
+            const first = red(n);
+            next = o => { mint(o); throw new RunError(503, 'run.unavailable'); };
+            assert.equal((await deadline(deliver(first))).status, 503);
+            const original = sent[i].key;
+            const actual = byKey.get(original);
+            t.ctx.tasks.setForge({ async jobEnv() { return { FIXTURE_SETUP: 'updated harmless label' }; } });
+            try {
+                next = o => {
+                    assert.equal(o.key, original);
+                    assert.equal(o.args.env.FIXTURE_SETUP, 'updated harmless label');
+                    throw new RunError(409, 'run.idempotency.conflict',
+                        'idempotency_key ' + original + ' was first used by ' + actual.id + ' with a different body');
+                };
+                await outcome(first, 'woke');
+                assert.equal((await task(original)).job_id, actual.id);
+                assert.equal(await count(n), 1);
+                assert.equal(byKey.get(original), actual);
+                assert.equal((await deliver(first)).json().duplicate, true);
+            } finally { t.ctx.tasks.setForge(null); }
+        });
+
+        await check('the same delivery can recover an interrupted inbox claim before it reserved a binding', async () => {
+            const n = 2151; await seed(n); const i = sent.length;
+            const event = red(n);
+            const many = db.many;
+            let failed = false;
+            db.many = async (...args) => {
+                if (!failed && args[0].startsWith('SELECT id FROM pr_bindings WHERE repo') && args[1][1] === n) {
+                    failed = true;
+                    throw new Error('fixture storage unavailable before durable reservation');
+                }
+                return many(...args);
+            };
+            try {
+                assert.equal((await deadline(deliver(event))).status, 503);
+                assert.ok(failed); assert.equal(sent.length, i);
+            } finally { db.many = many; }
+            await outcome(event, 'woke');
+            assert.equal(sent.length, i + 1);
+            assert.equal(await count(n), 1);
+            assert.equal((await deliver(event)).json().duplicate, true);
+        });
+
+        await check('accepted wake repeats do not allocate another task even after inbox finalization is lost', async () => {
+            const n = 2152; await seed(n); const i = sent.length;
+            const event = red(n);
+            const exec = db.exec;
+            let failed = false;
+            db.exec = async (...args) => {
+                if (!failed && args[0].startsWith("UPDATE codes_events_inbox SET outcome = $2") && args[1][0] === event.event_id) {
+                    failed = true;
+                    throw new Error('fixture storage unavailable after the known acceptance');
+                }
+                return exec(...args);
+            };
+            try {
+                assert.equal((await deadline(deliver(event))).status, 503);
+                assert.ok(failed); assert.equal(await count(n), 1);
+                await finishWake(byKey.get(sent[i].key));
+            } finally { db.exec = exec; }
+            const replay = await deadline(deliver(event));
+            assert.equal(replay.status, 200, replay.text);
+            assert.equal(sent.length, i + 1);
+            assert.equal(await count(n), 1);
+        });
+
+        await check('independent feedback retains its words and does not consume an automatic slot', async () => {
+            const n = 2153; await seed(n); const i = sent.length;
+            const first = red(n);
+            const feedback = comment(n, 'Please keep my independent feedback.');
+            next = o => { mint(o); throw new RunError(503, 'run.unavailable'); };
+            assert.equal((await deadline(deliver(first))).status, 503);
+            assert.equal((await deadline(deliver(feedback))).status, 503);
+            assert.equal(sent.length, i + 1);
+            const firstJob = byKey.get(sent[i].key);
+            await outcome(runEvent(firstJob), 'queued');
+            assert.equal((await deadline(deliver(feedback))).status, 503, 'accepted but unfinished old work is not safe to replace');
+            assert.equal(sent.length, i + 1);
+            await finishWake(firstJob);
+            await outcome(feedback, 'woke');
+            assert.notEqual(sent[i + 1].key, sent[i].key);
+            assert.match(sent[i + 1].args.prompt, /Please keep my independent feedback/);
+            assert.equal(await count(n), 1);
+            assert.equal((await deliver(feedback)).json().duplicate, true);
+        });
+
+        await check('a local pending Stop before admission is terminal and cannot later send', async () => {
+            const n = 2154; await seed(n); const i = sent.length;
+            const barrier = gate();
+            t.ctx.tasks.setForge({ async jobEnv() { await barrier.wait(); return null; } });
+            const started = deliver(red(n));
+            try {
+                await deadline(barrier.entered);
+                const claim = (await row(n)).wake_claim;
+                const stopped = await t.ctx.tasks.stopTask(await task(claim.id));
+                assert.equal(stopped.row.state, 'cancelled');
+                barrier.open();
+                assert.equal((await deadline(started)).status, 200);
+                assert.equal(sent.length, i);
+                assert.equal((await row(n)).state, 'ended');
+                await outcome(red(n), 'ignored:ended');
+                assert.equal(await count(n), 0);
+            } finally { barrier.open(); await deadline(started).catch(() => {}); t.ctx.tasks.setForge(null); }
+        });
+
+        await check('an unanswered late receipt after local Stop remains terminal and counts only once', async () => {
+            const n = 2155; await seed(n); const i = sent.length;
+            const first = red(n);
+            next = o => { mint(o); throw new RunError(503, 'run.unavailable'); };
+            assert.equal((await deadline(deliver(first))).status, 503);
+            const original = sent[i].key;
+            const stopped = await t.ctx.tasks.stopTask(await task(original));
+            assert.equal(stopped.row.state, 'cancelled');
+            await outcome(red(n), 'ignored:ended');
+            assert.equal(sent.length, i + 1);
+            await finishWake(byKey.get(original));
+            assert.equal((await task(original)).state, 'cancelled');
+            assert.equal((await row(n)).state, 'ended');
+            assert.equal(await count(n), 1);
+            assert.equal((await row(n)).wake_claim, null);
+            const followup = await db.many("SELECT event_id FROM codes_outbox WHERE topic = 'codes.pr.followup' AND payload->>'task_id' = $1", [original]);
+            assert.equal(followup.length, 0);
+            await outcome(comment(n, 'Please reopen with this new feedback.'), 'reopened');
+            assert.equal((await row(n)).state, 'active');
+            assert.equal(await count(n), 1);
+            assert.notEqual(sent[i + 1].key, original);
         });
 
         for (const order of ['event first', 'response first']) await check(`terminal proof stays terminal when ${order}`, async () => {

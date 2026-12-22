@@ -143,6 +143,10 @@ function create({ db, log = console }) {
                     add(erased, 'pr_wake_claims', await t.exec(
                         "UPDATE pr_bindings SET wake_claim = NULL WHERE task_id = ANY($1::text[]) AND wake_claim IS NOT NULL", [ids]));
                 }
+                if (await exists(t, 'pr_wake_deliveries')) {
+                    add(erased, 'pr_wake_deliveries', await t.exec(
+                        'DELETE FROM pr_wake_deliveries WHERE wake_id = ANY($1::text[]) OR binding_id IN (SELECT id FROM pr_bindings WHERE task_id = ANY($1::text[]))', [ids]));
+                }
                 for (const k of TASK_KEYED) {
                     if (!(await exists(t, k.table))) continue;
                     add(erased, k.kind, await t.exec(`DELETE FROM ${k.table} WHERE task_id = ANY($1::text[])`, [ids]));
@@ -176,6 +180,7 @@ function create({ db, log = console }) {
 // The sharing system's own tables carry a person (a member, an access request). Their subject column is jsonb, so
 // the table map cannot express them: they are erased in extraErase, with the rest of the person's rows.
 const EXEMPT = {
+    pr_wake_deliveries: 'operational event and task identifiers for PR delivery deduplication; erased in extraErase',
     share_members: 'the sharing system own member rows: the subject is a jsonb subject, so they are erased in extraErase',
     share_access_requests: 'the sharing system own access requests: the subject is a jsonb subject, so they are erased in extraErase',
     // created_by is the author of a version, not the person whose account is being erased: a record's versions leave

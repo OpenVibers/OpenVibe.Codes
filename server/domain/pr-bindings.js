@@ -109,7 +109,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                 if (b.last_control_at != null && at < Number(b.last_control_at)) continue;
                 if (b.state === 'ended') {
                     // A closed/merged PR must not become active on a comment, even if already stopped.
-                    if (reason !== 'stopped_by_person' && b.ended_reason === 'stopped_by_person') {
+                    if (b.ended_reason === 'stopped_by_person') {
                         await db.exec('UPDATE pr_bindings SET ended_reason = $2, updated_at = $3, last_control_at = $4 WHERE id = $1', [b.id, reason, store.now(), at]);
                     }
                     continue;
@@ -137,7 +137,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     // A reclaimed lease reuses the task and the Run key, even after a restart. Never release a possibly
     // accepted job just because a later request was refused (e.g. credentials changed in the meantime).
     const LEASE_MS = 30_000; // Run's submit timeout is 15 seconds; admission refreshes this clock after preparation.
-    async function claimWake(b, { evidence, automatic, eventId, eventAt, retryOnly }) {
+    async function claimWake(b, { evidence, automatic, eventId, eventAt }) {
         return store.tx(async () => {
             await lockPr(b.repo, b.pr_number);
             const rows = await forPr(b.repo, b.pr_number);
@@ -145,15 +145,21 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             if (!current || current.state !== 'active' || current.task_id !== b.task_id
                 || (current.last_control_at != null && eventAt < Number(current.last_control_at))) return {};
             const old = current.wake_claim;
-            if (retryOnly && (!old || old.eventId !== eventId)) return {};
+            const prior = await db.maybe('SELECT wake_id, settled FROM pr_wake_deliveries WHERE binding_id = $1 AND event_id = $2', [b.id, eventId]);
+            if (prior?.settled || (prior && prior.wake_id !== old?.id)) return {};
+            const sameDelivery = old && (old.eventId === eventId || prior?.wake_id === old.id);
+            // A distinct manual comment must not submit or be consumed by an old wake. Another automatic
+            // event may recover only an existing automatic slot, preserving that slot's original input.
+            if (old && !sameDelivery && (!automatic || !old.automatic)) return { waiting: !automatic };
             const now = store.now();
-            if (old && old.phase !== 'unknown' && now - old.at < LEASE_MS) return {};
+            if (old && old.phase !== 'unknown' && now - old.at < LEASE_MS) return { waiting: Boolean(sameDelivery) };
             const fixes = rows.reduce((n, r) => n + Number(r.fix_count), 0);
             if (!old && automatic && fixes >= MAX_FIXES_PER_PR) return { capped: true };
             // One unresolved automatic slot per PR. This also keeps its "N of 3" stable over a refusal/retry.
             if (!old && automatic && rows.some((r) => r.wake_claim?.automatic)) return {};
             const parent = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [b.task_id]);
-            if (!parent || !TERMINAL.has(parent.state) || !current.branch) return {};
+            if (!parent || !current.branch) return {};
+            if (!TERMINAL.has(parent.state)) return { waiting: !automatic };
             const claim = old ? { ...old, uncertain: old.uncertain || old.phase !== 'reserved' } : {
                 id: store.newId('tsk'), eventId, automatic, fixN: fixes + 1, reason: evidence.slice(0, 120),
                 args: await followupArgs(current, parent, evidence, { automatic, fixN: fixes + 1 }),
@@ -162,6 +168,10 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             claim.at = now;
             claim.phase = 'reserved';
             await db.exec('UPDATE pr_bindings SET wake_claim = $2::jsonb WHERE id = $1', [b.id, JSON.stringify(claim)]);
+            for (const delivery of new Set([claim.eventId, eventId])) {
+                await db.exec('INSERT INTO pr_wake_deliveries (binding_id, event_id, wake_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+                    [b.id, delivery, claim.id]);
+            }
             return { claim, parent, binding: current };
         });
     }
@@ -177,13 +187,38 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         }));
     }
 
-    async function admit(binding, claim) {
-        // This is the dispatch decision, after all async preparation. A Stop/close/merge committed first wins.
+    async function endStoppedWake(binding, owner) {
+        if (!binding || binding.state !== 'active') return;
         const now = store.now();
-        const sent = { ...claim, phase: 'sent', at: now };
-        return !!await db.maybe(`UPDATE pr_bindings SET wake_claim = $4::jsonb
-            WHERE id = $1 AND state = 'active' AND task_id = $2 AND wake_claim->>'lease' = $3
-                AND wake_claim->>'phase' = 'reserved' RETURNING id`, [binding.id, binding.task_id, claim.lease, JSON.stringify(sent)]);
+        const ended = await db.maybe("UPDATE pr_bindings SET state = 'ended', ended_reason = 'stopped_by_person', updated_at = $2, last_control_at = GREATEST(last_control_at, $2) WHERE id = $1 AND state = 'active' RETURNING id",
+            [binding.id, now]);
+        if (ended) await emit('codes.pr.ended', owner, { task_id: binding.task_id, repo: binding.repo, pr_number: binding.pr_number, reason: 'stopped_by_person' });
+    }
+
+    async function stopWake(taskId) {
+        return store.tx(async () => {
+            const binding = await db.maybe(`SELECT b.* FROM pr_bindings b WHERE b.wake_claim->>'id' = $1 OR
+                (b.task_id = $1 AND EXISTS (SELECT 1 FROM pr_wake_deliveries d WHERE d.binding_id = b.id AND d.wake_id = $1))
+                FOR UPDATE OF b`, [taskId]);
+            if (!binding) return;
+            const task = await db.maybe('SELECT subject, outcome FROM run_tasks WHERE id = $1 FOR UPDATE', [taskId]);
+            if (task?.outcome === 'stopped') await endStoppedWake(binding, task.subject);
+        });
+    }
+
+    async function admit(binding, claim) {
+        // The same binding -> task lock order as acceptance. Local Stop, close or merge wins before admission.
+        return store.tx(async () => {
+            const current = await db.maybe('SELECT * FROM pr_bindings WHERE id = $1 FOR UPDATE', [binding.id]);
+            if (!current || current.state !== 'active' || current.task_id !== binding.task_id ||
+                current.wake_claim?.lease !== claim.lease || current.wake_claim.phase !== 'reserved') return false;
+            const task = await db.maybe('SELECT state, outcome, subject FROM run_tasks WHERE id = $1 FOR UPDATE', [claim.id]);
+            if (task?.outcome === 'stopped') await endStoppedWake(current, task.subject);
+            if (!task || task.state !== 'queued' || task.outcome) return false;
+            const sent = { ...claim, phase: 'sent', at: store.now() };
+            await db.exec('UPDATE pr_bindings SET wake_claim = $2::jsonb WHERE id = $1', [binding.id, JSON.stringify(sent)]);
+            return true;
+        });
     }
 
     async function accept(taskId, jobId) {
@@ -192,11 +227,13 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             const attached = await tasks.attachWakeJob(taskId, jobId);
             if (!attached || !b) return attached; // an earlier receipt may already have settled this claim
             const w = b.wake_claim;
+            if (attached.outcome === 'stopped') await endStoppedWake(b, attached.subject);
+            await db.exec('UPDATE pr_wake_deliveries SET settled = true WHERE wake_id = $1', [taskId]);
             await db.exec(`UPDATE pr_bindings SET task_id = $2, fix_count = fix_count + $3, last_wake_at = $4,
                 last_wake_reason = $5, updated_at = $4, wake_claim = NULL WHERE id = $1`,
             [b.id, taskId, w.automatic ? 1 : 0, store.now(), w.reason]);
             // Acceptance after the end is still counted, but never emits a new active binding after its end.
-            if (b.state === 'active') await emit('codes.pr.followup', attached.subject,
+            if (b.state === 'active' && attached.outcome !== 'stopped') await emit('codes.pr.followup', attached.subject,
                 { task_id: taskId, parent_task_id: b.task_id, repo: b.repo, pr_number: b.pr_number, fix_n: w.fixN, automatic: w.automatic });
             return attached;
         });
@@ -232,23 +269,28 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             await store.tx(async () => {
                 const released = await db.maybe("UPDATE pr_bindings SET wake_claim = NULL WHERE id = $1 AND wake_claim->>'lease' = $2 RETURNING id",
                     [binding.id, claim.lease]);
-                if (released) await tasks.rejectWake(claim.id, outcome, error);
+                if (released) {
+                    await db.exec('UPDATE pr_wake_deliveries SET settled = true WHERE wake_id = $1', [claim.id]);
+                    await tasks.rejectWake(claim.id, outcome, error);
+                }
             });
         }
     }
 
     /** One wake across the PR's bindings of the given roles; each claim is rechecked immediately before send. */
-    async function wake(rows, { roles, evidence, reason, eventId, eventAt, automatic = true, retryOnly = false }) {
+    async function wake(rows, { roles, evidence, reason, eventId, eventAt, automatic = true }) {
         const started = [];
         if (!enabled) return { started, disabled: true };
         let capped = false;
         let unknown = false;
         let refused = false;
+        let waiting = false;
         // When resuming, settle the outstanding slot before considering any other binding.
         for (const b of [...rows].sort((a, b) => Number(!!b.wake_claim) - Number(!!a.wake_claim))) {
             if (!roles.has(b.role)) continue;
-            const picked = await claimWake(b, { evidence, automatic, eventId, eventAt, retryOnly });
+            const picked = await claimWake(b, { evidence, automatic, eventId, eventAt });
             if (picked.capped) capped = true;
+            if (picked.waiting) waiting = true;
             if (!picked.claim) continue;
             const { claim, parent, binding } = picked;
             try {
@@ -258,7 +300,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                     prWake: { id: claim.id, uncertain: claim.uncertain, admit: () => admit(binding, claim), accept: (job) => accept(claim.id, job.id) },
                 });
                 if (task.job_id) {
-                    started.push(task.id);
+                    if (task.outcome !== 'stopped') started.push(task.id);
                     log.info(`[Codes] pr-follow ${b.repo}#${b.pr_number} woke ${task.id} (${reason}, ${eventId})`);
                 } else {
                     await settleUnaccepted(binding, claim, task.wakeOutcome, task.wakeError);
@@ -272,16 +314,16 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                 log.warn(`[Codes] pr-follow ${b.repo}#${b.pr_number} could not confirm a wake`);
             }
         }
-        return { started, capped, unknown, refused };
+        return { started, capped, unknown, refused, waiting };
     }
 
-    const wakeOutcome = (r) => r.unknown ? 'ignored:fix_unknown' : r.refused ? 'ignored:fix_refused' : r.capped ? 'ignored:max_fixes' : 'ignored:fix_running';
+    const wakeOutcome = (r) => r.unknown ? 'ignored:fix_unknown' : r.waiting ? 'ignored:fix_waiting' : r.refused ? 'ignored:fix_refused' : r.capped ? 'ignored:max_fixes' : 'ignored:fix_running';
 
     /**
      * A github.* envelope (already inbox-deduped by the consumer). → { outcome, task_ids, followed_up }.
      * outcome is what the consumer records: woke, stopped, reopened, ended:<reason>, ignored:<why>.
      */
-    async function handleGithubEvent(event, { retryOnly = false } = {}) {
+    async function handleGithubEvent(event) {
         if (!event || typeof event.event_type !== 'string') return { outcome: 'ignored:payload', task_ids: [], followed_up: [] };
         const subject = event.subject && typeof event.subject === 'object' ? event.subject : null;
         const m = subject && typeof subject.id === 'string' ? /^([a-z0-9-]+(?:\/[a-z0-9._-]+))#(\d+)$/.exec(subject.id) : null;
@@ -313,9 +355,9 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             if (payload.details_url) parts.push(`details: ${String(payload.details_url).slice(0, 500)}`);
             parts.push('— find why it failed on this branch and fix it.');
             const evidence = parts.join('\n').slice(0, MAX_EVIDENCE);
-            const r = await wake(active, { roles: new Set(['verify', 'fix']), evidence, reason: 'red-check', eventId: event.event_id, eventAt, retryOnly });
+            const r = await wake(active, { roles: new Set(['verify', 'fix']), evidence, reason: 'red-check', eventId: event.event_id, eventAt });
             if (r.disabled) return { outcome: 'ignored:follow_disabled', task_ids: active.map((b) => b.task_id), followed_up: [] };
-            return { outcome: r.started.length ? 'woke' : wakeOutcome(r), task_ids: active.map((b) => b.task_id), followed_up: r.started, retry: r.unknown };
+            return { outcome: r.started.length ? 'woke' : wakeOutcome(r), task_ids: active.map((b) => b.task_id), followed_up: r.started, retry: r.unknown || r.waiting };
         }
 
         if (event.event_type === 'github.pr.updated') {
@@ -334,9 +376,9 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                     payload.files_url ? `the changed files: ${payload.files_url}` : null,
                     '— fetch the base branch, run `git merge-tree` (or a local merge) to list the conflicted files, resolve them on this branch, and push it again.']
                     .filter(Boolean).join('\n').slice(0, MAX_EVIDENCE);
-                const r = await wake(active, { roles: new Set(['fix']), evidence, reason: 'conflict', eventId: event.event_id, eventAt, retryOnly });
+                const r = await wake(active, { roles: new Set(['fix']), evidence, reason: 'conflict', eventId: event.event_id, eventAt });
                 if (r.disabled) return { outcome: 'ignored:follow_disabled', task_ids: active.map((b) => b.task_id), followed_up: [] };
-                    return { outcome: r.started.length ? 'woke' : wakeOutcome(r), task_ids: active.map((b) => b.task_id), followed_up: r.started, retry: r.unknown };
+                    return { outcome: r.started.length ? 'woke' : wakeOutcome(r), task_ids: active.map((b) => b.task_id), followed_up: r.started, retry: r.unknown || r.waiting };
             }
             return { outcome: 'ignored:no_conflict', task_ids: rows.map((b) => b.task_id), followed_up: [] };
         }
@@ -344,9 +386,8 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         if (event.event_type === 'github.pr.commented') {
             const body = str(payload.body, MAX_BODY) || '';
             if (STOP_RE.test(body) && isPerson) {
-                if (!active.length) return { outcome: 'ignored:ended', task_ids: rows.map((b) => b.task_id), followed_up: [] };
                 await endAll(repo, number, 'stopped_by_person', eventAt);
-                return { outcome: 'stopped', task_ids: rows.map((b) => b.task_id), followed_up: [] };
+                return { outcome: active.length ? 'stopped' : 'ignored:ended', task_ids: rows.map((b) => b.task_id), followed_up: [] };
             }
             if (!isPerson) return { outcome: active.length ? 'ignored:bot' : 'ignored:ended', task_ids: rows.map((b) => b.task_id), followed_up: [] };
             // A person's comment: on an ended binding it re-opens the ticket and wakes it once; otherwise it is
@@ -354,7 +395,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             let targets = active;
             let reopened = false;
             if (!targets.length) {
-                if (retryOnly || !enabled) return { outcome: retryOnly ? 'ignored:ended' : 'ignored:follow_disabled', task_ids: rows.map((b) => b.task_id), followed_up: [] };
+                if (!enabled) return { outcome: 'ignored:follow_disabled', task_ids: rows.map((b) => b.task_id), followed_up: [] };
                 const revived = await store.tx(async () => {
                     await lockPr(repo, number);
                     const current = await forPr(repo, number);
@@ -362,19 +403,25 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                     if (activeNow.length) return { targets: activeNow, reopened: false };
                     const last = current[current.length - 1];
                     if (last?.ended_reason !== 'stopped_by_person' || eventAt < Number(last.last_control_at || 0)) return { targets: [], reopened: false };
+                    // A delivery that already owned a reservation cannot undo a later Stop on replay.
+                    if (await db.maybe('SELECT wake_id FROM pr_wake_deliveries WHERE binding_id = $1 AND event_id = $2', [last.id, event.event_id])) {
+                        return { targets: [], reopened: false };
+                    }
+                    if (last.wake_claim) return { targets: [], reopened: false, waiting: true };
                     const b = await db.one("UPDATE pr_bindings SET state = 'active', ended_reason = NULL, updated_at = $2, last_control_at = $3 WHERE id = $1 RETURNING *", [last.id, store.now(), eventAt]);
                     return { targets: [b], reopened: true };
                 });
                 ({ targets, reopened } = revived);
+                if (revived.waiting) return { outcome: 'ignored:fix_waiting', task_ids: [], followed_up: [], retry: true };
                 if (!targets.length) return { outcome: 'ignored:ended', task_ids: rows.map((b) => b.task_id), followed_up: [] };
             }
             const where = payload.path ? ` on ${payload.path}${payload.line ? `:${payload.line}` : ''}` : '';
             const evidence = `${payload.author || 'someone'} commented${where} on the pull request${payload.html_url ? ` (${payload.html_url})` : ''}:\n${body}\n— address it on the branch and push it again.`;
             // A person's comment is manual: it can start a fix past the automatic cap.
-            const r = await wake(targets, { roles: new Set(['review', 'fix']), evidence, reason: 'comment', eventId: event.event_id, eventAt, automatic: false, retryOnly });
+            const r = await wake(targets, { roles: new Set(['review', 'fix']), evidence, reason: 'comment', eventId: event.event_id, eventAt, automatic: false });
             if (r.disabled) return { outcome: 'ignored:follow_disabled', task_ids: targets.map((b) => b.task_id), followed_up: [] };
-            if (!r.started.length) return { outcome: wakeOutcome(r), task_ids: targets.map((b) => b.task_id), followed_up: [] };
-            return { outcome: reopened ? 'reopened' : 'woke', task_ids: targets.map((b) => b.task_id), followed_up: r.started, retry: r.unknown };
+            if (!r.started.length) return { outcome: wakeOutcome(r), task_ids: targets.map((b) => b.task_id), followed_up: [], retry: r.unknown || r.waiting };
+            return { outcome: reopened ? 'reopened' : 'woke', task_ids: targets.map((b) => b.task_id), followed_up: r.started, retry: r.unknown || r.waiting };
         }
 
         return { outcome: 'ignored:type', task_ids: rows.map((b) => b.task_id), followed_up: [] };
@@ -383,7 +430,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     /** This ticket's bindings, newest first (for pages and the portal). */
     const listForTask = (taskId) => db.many('SELECT * FROM pr_bindings WHERE task_id = $1 ORDER BY created_at DESC', [taskId]);
 
-    return { maybeBind, handleGithubEvent, recoverRunJob, listForTask, forPr, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS };
+    return { maybeBind, handleGithubEvent, recoverRunJob, stopWake, listForTask, forPr, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS };
 }
 
 module.exports = { createPrBindings, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS, STOP_RE };
