@@ -120,4 +120,16 @@ function applyPrefs(args, settings = {}, { name = null } = {}) {
     return out;
 }
 
-module.exports = { cleanOne, present, merge, patchFields, applyPrefs, CODE_MODES, FIELDS, MAX_INSTRUCTIONS };
+/**
+ * applyPrefs applied in place, deletions included: a caller that builds args first and
+ * fills them after (the conductor's turns) gets exactly the run-tasks outcome, instead of
+ * Object.assign keeping a preset code_mode that applyPrefs meant to remove (off).
+ */
+function applyPrefsInPlace(args, settings = {}, opts = {}) {
+    const out = applyPrefs(args, settings, opts);
+    for (const key of Object.keys(args)) if (!(key in out)) delete args[key];
+    Object.assign(args, out);
+    return args;
+}
+
+module.exports = { cleanOne, present, merge, patchFields, applyPrefs, applyPrefsInPlace, CODE_MODES, FIELDS, MAX_INSTRUCTIONS };

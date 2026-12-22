@@ -158,6 +158,22 @@ const { boot, check, done } = require('./helpers/boot');
             const map = await prefsOf();
             assert.deepStrictEqual([map.codex, map['claude-code']], [{ skills: false }, { skills: true }]);
         });
+
+        await check('the field-level patch and the conductor\'s in-place apply are both in the prefs module', async () => {
+            const prefs = require('../server/domain/harness-prefs');
+            assert.strictEqual(typeof prefs.patchFields, 'function');
+            assert.strictEqual(typeof prefs.applyPrefsInPlace, 'function');
+            assert.ok(prefs.FIELDS.includes('skills'));
+            // A field patch keeps what it does not name, and its result is what the in-place apply carries.
+            const next = prefs.patchFields({ codex: { code_mode: 'off', model: 'o4', skills: false } }, { codex: { model: 'o5' } });
+            assert.deepStrictEqual(next.codex, { code_mode: 'off', model: 'o5', skills: false });
+            const args = { agent: 'codex', prompt: 'x', code_mode: true };
+            const same = prefs.applyPrefsInPlace(args, { code_mode: true, harness_prefs: next });
+            assert.strictEqual(same, args, 'the same object is changed');
+            assert.ok(!('code_mode' in args), 'a preset code mode is removed when the agent\'s own choice is off');
+            assert.strictEqual(args.model, 'o5');
+            assert.strictEqual(args.skills, false, 'the saved Off is carried');
+        });
     } catch (e) {
         console.error(e);
         process.exitCode = 1;
