@@ -1,14 +1,16 @@
 'use strict';
 // Public metadata is applied to HTML and Markdown through the same layout.
 const META = {
-    '/': ['OpenVibe.Codes: code with any agent', 'Run coding agents with your own plans and keys. Start tasks from any browser, follow their work, and review the changes with OpenVibe Codes.'],
-    '/start': ['Get started with coding agents', 'Install the OpenVibe Codes harness, connect your coding agents, and run tasks locally with permissions, hand-offs and a saved event stream.'],
-    '/run': ['Run locally', 'Run coding agents locally from any browser. Connect your computer, describe a task, and watch your agents return a patch, branch or pull request.'],
-    '/harnesses': ['The coding agents', 'Compare the coding agents available in OpenVibe Codes, including their models, capabilities, prices and limits, and learn how tasks are routed.'],
-    '/skills': ['Skills for coding agents', 'Browse public skills, rules and MCP servers for coding agents. Version and sync them into Claude Code, Codex, OpenCode and Command Code.'],
-    '/improve': ['Improve OpenVibe', 'Choose an open-source OpenVibe repository, describe a change, and use a coding agent on your computer to prepare a reviewed pull request.'],
-    '/updates': ['What shipped', 'Read the OpenVibe Codes update log for changes to coding agents, local runs, the harness, skills and the browser workspace.'],
-    '/policy': ['Community', 'Read the OpenVibe contributor guides and community policies, including the code of conduct, contributor ladder and moderation process.'],
+    '/': ['Code with Any AI Agent, One Harness', 'Run coding tasks on Claude Code, Codex, OpenCode, Aider or your own model: one open harness routes, hands off when stuck, and keeps every run.'],
+    '/start': ['Get started with AI coding agents', 'Install the OpenVibe Codes harness, connect your coding agents, and run tasks locally with permissions, hand-offs and a saved event stream.'],
+    '/run': ['Run AI Coding Tasks on Your Own Machine', 'Start a coding task from any browser and your own computer runs it with the agents and keys you have: watch live, get a patch, a branch or a pull request.'],
+    '/harnesses': ['AI Coding Agent Catalog & Prices', 'Every coding agent OpenVibe.Codes routes tasks to — Claude Code, Codex, OpenCode, Aider, DeepSeek and your own models — with prices and limits.'],
+    '/skills': ['Skills, Rules & MCP Servers for Coding Agents', 'Browse public skills, rules and MCP servers for coding agents. Version and sync them into Claude Code, Codex, OpenCode and Command Code.'],
+    '/improve': ['Contribute to Open Source (OpenVibe)', 'Pick an open-source OpenVibe repository, describe a change, and run it on your machine to a reviewed pull request.'],
+    '/loops': ['Product Loops: Checks That Keep Software Right', 'Evergreen checks (accessibility, security, speed, tests, docs) that measure with real tools, fix what matters, prove it and open a pull request.'],
+    '/model-plans': ['AI Model Plans for Coding Tasks', 'Model plans choose how a coding task uses OpenVibe.AI models: single, pair, council or escalate modes with budgets, checked against the AI registry.'],
+    '/updates': ['OpenVibe.Codes Changelog: What Shipped', 'Read the OpenVibe Codes update log for changes to coding agents, local runs, the harness, skills and the browser workspace.'],
+    '/policy': ['Community Policy & Contributor Guide', 'Read the OpenVibe contributor guides and community policies, including the code of conduct, contributor ladder and moderation process.'],
 };
 function metadata(path, o) {
     const fixed = META[path];
