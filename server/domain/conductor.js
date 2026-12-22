@@ -408,6 +408,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             const task = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [taskId]);
             if (!task || task.kind !== 'conductor') return { error: 'not a conductor' };
             if (task.outcome === 'stopped') return { stopped: true };
+            if (tasks.stopHoldsWork(task)) return { held: true };
             const running = await db.maybe("SELECT id FROM codes_conductor_messages WHERE task_id = $1 AND state = 'running' LIMIT 1", [taskId]);
             if (running) return { running: true };
             const next = await db.maybe("SELECT * FROM codes_conductor_messages WHERE task_id = $1 AND state = 'queued' ORDER BY n ASC LIMIT 1", [taskId]);
@@ -415,14 +416,14 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             const attempt = await attemptOf(taskId);
             const message = await db.one("UPDATE codes_conductor_messages SET state = 'running', started_at = $2::timestamptz WHERE id = $1 RETURNING *", [next.id, store.iso()]);
             await db.exec(
-                `UPDATE run_tasks SET state = 'queued', job_id = NULL, result = NULL, stop_job_id = NULL, conductor_stop_requests = 0,
+                `UPDATE run_tasks SET state = 'queued', job_id = NULL, result = NULL, stop_job_id = NULL, conductor_stop_requests = 0, stop_reply_deadline_ms = NULL,
                     outcome = NULL, outcome_note = NULL, error = NULL, finished_at = NULL,
                     session_complete_at = NULL, updated_at = $2 WHERE id = $1`,
                 [taskId, store.now()],
             );
             return { task, message, attempt };
         });
-        if (taken.error || taken.running || taken.idle || taken.stopped) return taken;
+        if (taken.error || taken.running || taken.idle || taken.stopped || taken.held) return taken;
 
         const { task, message: turn, attempt } = taken;
         // The agent this turn runs on (failover), the session it resumes, and — when it is not the agent of the last
@@ -573,7 +574,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
         const result = await store.tx(async () => {
             const task = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [taskId]);
             if (!task || task.kind !== 'conductor') return { skip: true };
-            if (task.outcome === 'stopped') return { row: task };
+            if (task.outcome === 'stopped' || tasks.stopHoldsWork(task)) return { row: task };
             if (jobId && task.job_id !== jobId) return { skip: true, stale: true };
             await landTurn(task);
             const queued = await db.maybe("SELECT id FROM codes_conductor_messages WHERE task_id = $1 AND state = 'queued' LIMIT 1", [taskId]);

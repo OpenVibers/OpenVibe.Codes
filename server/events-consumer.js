@@ -126,7 +126,7 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
         // follow-up starts a Run job. A failure here is logged, not fatal: the delivery is applied, and the decision
         // is made again by the fallback (the read of Run after 10 quiet minutes).
         if (!applied.duplicate) {
-            try { await tasks.afterEnd(applied.task_id); } catch (err) { log.warn(`[Codes] task ${applied.task_id} decision failed: ${err.message}`); }
+            try { await tasks.afterEnd(applied.task_id, jobId); } catch (err) { log.warn(`[Codes] task ${applied.task_id} decision failed: ${err.message}`); }
         }
         return applied;
     }

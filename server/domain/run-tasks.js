@@ -67,7 +67,15 @@ function matchingTerminalJob(row, state, job) {
     if (job.requester != null && job.requester.id !== row.subject) return false;
     const result = asObject(job.result);
     if (job.result != null && result === null) return false;
-    return state !== 'succeeded' || (result !== null && Object.keys(result).length > 0);
+    if (state !== 'succeeded') return true;
+    // The runner writes a terminal answer even when it has no text (summary: ''). Older results may carry a
+    // completed transcript or only proof. Session/model/usage metadata on its own cannot complete a turn.
+    // Run succeeded means the runner delivered its document; the contained work can still have ok: false.
+    return typeof result?.ok === 'boolean' && (
+        typeof result.summary === 'string'
+        || (Array.isArray(result.log) && result.log.some((line) => line?.t === 'done' && line.ok === result.ok))
+        || (Array.isArray(result.proof?.items) && result.proof.items.some((item) => typeof item?.kind === 'string' && typeof item.label === 'string' && typeof item.ok === 'boolean'))
+    );
 }
 const asArray = (v) => {
     if (Array.isArray(v)) return v;
@@ -504,10 +512,9 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
     }
 
 
-    function stopHoldsWork(row) {
-        return (row.stop_job_id != null && row.stop_job_id === row.job_id)
-            || (row.kind !== 'conductor' && row.conductor_stop_requests > 0 && Number(row.stop_reply_deadline_ms) > store.now());
-    }
+    const acceptedStop = (row) => row.stop_job_id != null && row.stop_job_id === row.job_id;
+    const pendingStop = (row, now = store.now()) => row.conductor_stop_requests > 0 && Number(row.stop_reply_deadline_ms) > now;
+    const stopHoldsWork = (row) => acceptedStop(row) || pendingStop(row);
 
     // This is a fence for future automatic work, not proof that Run cancelled this job.
     function acceptStop(row) {
@@ -607,8 +614,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             if (TERMINAL.has(updated.state) && prBindings) {
                 try { await prBindings.maybeBind(updated); } catch (e) { log.warn(`[Codes] pr-bind ${updated.id}: ${String((e && e.message) || e).slice(0, 200)}`); }
             }
-            const stopping = next.stop || (current.kind === 'conductor' && current.conductor_stop_requests > 0)
-                || (current.stop_job_id && current.stop_job_id === current.job_id);
+            const stopping = next.stop || acceptedStop(current);
             if (stopping && TERMINAL.has(state) && (state === 'cancelled' || current.kind === 'conductor')) {
                 return await finishStop(updated);
             }
@@ -823,7 +829,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         });
         if (updated.job_id !== job.id) return updated;
         // The attempt ended: the engine decides, and the row carries the outcome (or the next attempt).
-        return (await afterEnd(updated.id)) || updated;
+        return (await afterEnd(updated.id, job.id)) || updated;
     }
 
     /**
@@ -836,7 +842,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             // The task has ended. Its decision (the outcome, or the attempt that follows) is made once, when the
             // attempt ended; if that failed, it is made here, as the fallback reads Run after 10 quiet minutes.
             if (!row.outcome && (force || store.now() - Number(row.updated_at) >= STALE_MS)) {
-                return (await afterEnd(row.id)) || row;
+                return (await afterEnd(row.id, row.job_id)) || row;
             }
             return row;
         }
@@ -967,13 +973,15 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
      * finds the attempt the first one wrote and starts no second job (the portal's 10-30 bug, where two racing ticks
      * carried one job on twice).
      */
-    async function afterEnd(taskId) {
+    async function afterEnd(taskId, expectedJobId = null) {
         let row = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [taskId]);
         if (!row) return null;
-        if (!TERMINAL.has(row.state)) return row;
-        if (row.outcome === 'stopped' || stopHoldsWork(row)) return row; // a Stop owns the automatic successor, not the result
-        // The conductor's turns are its own: a turn that ended lands its message and the next one starts.
-        if (row.kind === 'conductor') return conductorTurns ? conductorTurns.onTurnEnd(row.id, row.job_id) : row;
+        if (!TERMINAL.has(row.state) || (expectedJobId && row.job_id !== expectedJobId)) return row;
+        const noSuccessor = acceptedStop(row);
+        if (row.outcome === 'stopped' || (!noSuccessor && pendingStop(row))) return row;
+        if (noSuccessor && row.outcome) return row;
+        // A conductor closes its turn queue only after an accepted Stop. An unconfirmed Stop held that work above.
+        if (row.kind === 'conductor') return !noSuccessor && conductorTurns ? conductorTurns.onTurnEnd(row.id, row.job_id) : row;
         const actorRef = asObject(row.actor_ref);
         // A race side is exactly one run: its ending is the comparison's receipt, never a follow-up attempt.
         if (actorRef && actorRef.race) return row;
@@ -996,7 +1004,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         // AL1: a goal task's "done" is a completion proposal. The check already ran in the task's workspace; an
         // independent verifier now accepts or rejects it, and the task cannot be ready without an acceptance.
         const goal = asObject(row.goal);
-        if (goal && config.goals && config.goals.enabled && ending.state === 'done') {
+        const verify = goal && config.goals && config.goals.enabled && ending.state === 'done';
+        if (verify && !noSuccessor) {
             const checked = await verifyGoalEnding(row, ending, goal);
             if (checked.skipped) return row;
             row = checked.row;
@@ -1023,7 +1032,14 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         }
         // The proof this attempt's machine collected: the items are kept, and each one is an event on the stream.
         const collected = await recordProof(row, ending);
-        const plan = await attemptStore.decide({ task: row, attempts, ending, result: row.result, fleet: await fleetFor(row.subject) });
+        let plan = await attemptStore.decide({ task: row, attempts, ending, result: row.result, fleet: await fleetFor(row.subject) });
+        if (noSuccessor) {
+            const verdict = goal && (asObject(row.goal_verdict) || asObject(goal.verdict));
+            if (verify && (verdict?.status !== 'accepted' || verdict.attempt_id !== ending.id)) {
+                plan = { outcome: 'unfinished', note: 'the work ended; Stop kept its independent verification from starting' };
+            }
+            else if (!plan.outcome) plan = { outcome: 'unfinished', note: 'the work ended; Stop kept the next attempt from starting' };
+        }
         if (plan.outcome) {
             // The outcome in plain words: what the engine decided, and what the proof says about it. A goal task also
             // carries its honest end state: ready only with an accepted verdict, stopped by budget when the budget ran out.
@@ -1040,8 +1056,10 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
                         : plan.outcome === 'stopped' ? 'dropped'
                             : plan.outcome === 'unfinished' ? 'waiting' : 'failed')
                 : null;
-            const saved = await db.one('UPDATE run_tasks SET outcome = $2, outcome_note = $3, end_state = $4, updated_at = $5 WHERE id = $1 RETURNING *',
-                [row.id, outcome.state, outcome.note, endState, store.now()]);
+            const saved = await db.maybe(`UPDATE run_tasks SET outcome = $2, outcome_note = $3, end_state = $4, updated_at = $5
+                WHERE id = $1 AND (NOT $6::boolean OR (outcome IS NULL AND job_id IS NOT DISTINCT FROM $7)) RETURNING *`,
+            [row.id, outcome.state, outcome.note, endState, store.now(), noSuccessor, row.job_id]);
+            if (!saved) return await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
             await notifyOutcome(saved);
             await recordPlacementOutcome(saved);
             // Agent Streams S3: the finished task's report, from its proof. A report that cannot be written never
@@ -1051,7 +1069,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             }
             // A message sent while the attempt ran carries the task on after all: the engine is done, the person is
             // not. This is the manual continue the owner would press next, with the waiting notes taken into it.
-            const waiting = await pendingMessages(row.id);
+            const waiting = noSuccessor ? [] : await pendingMessages(row.id);
             if (waiting.length) {
                 const fresh = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
                 const carried = fresh ? await continueTask(fresh, { automaticAfterJob: row.job_id }) : { error: 'no such task' };
@@ -1428,51 +1446,56 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
                 updated_at = $3 WHERE id = $1 RETURNING *`, [row.id, 'the task was stopped on purpose', store.now()]);
     }
 
-    function releaseStopRequest(row) {
-        return db.maybe(
-            `UPDATE run_tasks SET conductor_stop_requests = GREATEST(0, conductor_stop_requests - 1),
-                stop_reply_deadline_ms = CASE WHEN conductor_stop_requests <= 1 THEN NULL ELSE stop_reply_deadline_ms END
-             WHERE id = $1 AND job_id = $2 RETURNING *`, [row.id, row.job_id],
+    async function releaseStopRequest(row, deadline) {
+        const released = await db.maybe(
+            `UPDATE run_tasks SET conductor_stop_requests = conductor_stop_requests - 1,
+                stop_reply_deadline_ms = CASE WHEN conductor_stop_requests = 1 THEN NULL ELSE stop_reply_deadline_ms END
+             WHERE id = $1 AND job_id = $2 AND stop_reply_deadline_ms = $3 AND conductor_stop_requests > 0 RETURNING *`,
+            [row.id, row.job_id, deadline],
         );
+        return released || await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
     }
 
     async function stopTask(row) {
         if (!row || !row.id) return { error: 'no such task' };
         // Claim the particular live job before contacting Run. Its terminal evidence can land during the
         // POST; it must not dispatch a successor before we know whether Run accepted the Stop.
-        const closed = await store.tx(async () => {
+        const claim = await store.tx(async () => {
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
             if (!current) return { error: 'no such task' };
             if (current.job_id !== row.job_id) return { error: 'the task has started another attempt; try again', row: current };
             if (current.outcome === 'stopped') return { error: 'the task has already ended', row: current };
-            if (TERMINAL.has(current.state)) return current.kind === 'conductor'
-                ? { row: await finishStop(current) } : { error: 'the task has already ended', row: current };
+            if (TERMINAL.has(current.state)) {
+                if (pendingStop(current)) return { pending: true, row: current };
+                return current.kind === 'conductor'
+                    ? { row: await finishStop(current) } : { error: 'the task has already ended', row: current };
+            }
             if (!current.job_id) return { error: current.kind === 'conductor' ? 'the turn is still starting; try again' : 'Run did not confirm the stop', row: current };
             const now = store.now();
-            const deadline = current.kind === 'conductor' ? null : now + STOP_REPLY_WINDOW_MS;
-            // The counter predates standalone Stop; its deadline only bounds unconfirmed standalone requests.
+            // Both task kinds can survive a restart or a missing reply. Keep one deadline for the set of requests
+            // on this job, so a late refusal cannot release a request that was made after an expired hold.
+            const alreadyWaiting = pendingStop(current, now);
+            const deadline = alreadyWaiting ? Number(current.stop_reply_deadline_ms) : now + STOP_REPLY_WINDOW_MS;
             await db.exec(
-                `UPDATE run_tasks SET conductor_stop_requests = CASE
-                    WHEN $2::bigint IS NOT NULL AND COALESCE(stop_reply_deadline_ms, 0) <= $3 THEN 1
-                    ELSE conductor_stop_requests + 1 END, stop_reply_deadline_ms = $2 WHERE id = $1`,
-                [row.id, deadline, now],
+                'UPDATE run_tasks SET conductor_stop_requests = $2, stop_reply_deadline_ms = $3 WHERE id = $1',
+                [row.id, alreadyWaiting ? Number(current.conductor_stop_requests) + 1 : 1, deadline],
             );
-            return null;
+            return { deadline };
         });
-        if (closed) return closed;
+        if (!claim.deadline) return claim;
         const job = await requestRunCancel(row);
         if (!job || job.state === 'queued') {
-            const current = await releaseStopRequest(row);
-            if (current && current.outcome === 'stopped') return { row: current };
+            const current = await releaseStopRequest(row, claim.deadline);
+            if (current && current.job_id === row.job_id && current.outcome === 'stopped') return { row: current };
             if (current && !TERMINAL.has(current.state) && current.stop_job_id === row.job_id) return { pending: true, row: current };
             // A refusal does not cancel an already-ended job or lose the follow-up the event had to hold.
-            if (current && current.kind !== 'conductor' && TERMINAL.has(current.state) && !stopHoldsWork(current)) {
-                try { await afterEnd(current.id); } catch (e) { log.warn('[Codes] task ' + current.id + ' decision failed: ' + e.message); }
+            if (current && current.job_id === row.job_id && TERMINAL.has(current.state) && (!pendingStop(current) || acceptedStop(current))) {
+                try { await afterEnd(current.id, row.job_id); } catch (e) { log.warn('[Codes] task ' + current.id + ' decision failed: ' + e.message); }
             }
             return { error: 'Run did not confirm the stop', row: current || row };
         }
         if (row.kind !== 'conductor' && TERMINAL.has(job.state) && job.state !== 'cancelled') {
-            await releaseStopRequest(row);
+            await releaseStopRequest(row, claim.deadline);
             return { error: 'the task has already ended', row: await applyJob(row, job) };
         }
         const saved = await applyJob(row, job, { stop: true });
@@ -1512,7 +1535,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
 
     return {
         start, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, cancelTask, stopTask, proof: taskProof,
-        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, attachApprovals, fundTurn,
+        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, attachApprovals, fundTurn, stopHoldsWork,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,
         setForge(f) { forge = f || null; },
