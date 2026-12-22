@@ -165,7 +165,7 @@ function usageOf(result) {
     };
 }
 
-function createRunTasks({ store, run, config, log = console, userSettings = null, sessions = null, outbox = null, runTokens = null, connections = null, attempts = null, proof = null, benchAttemptEnded = null, conductor = null, fleet = null, notices = null, placementContext = null, harnesses = null, knowledge = null, report = null, sharing = null, attachments: filesStore = null, modelPlans = null, goalVerifier = null, raceSideEnded = null }) {
+function createRunTasks({ store, run, config, log = console, userSettings = null, sessions = null, outbox = null, runTokens = null, connections = null, attempts = null, proof = null, benchAttemptEnded = null, conductor = null, fleet = null, notices = null, placementContext = null, harnesses = null, knowledge = null, report = null, sharing = null, attachments: filesStore = null, modelPlans = null, goalVerifier = null, raceSideEnded = null, freeMinutes = null }) {
     const db = store.db;
     const who = (row) => ({ subject: row.subject, project: row.project_id });
     // Lazily, so a caller that only reads tasks does not need the session/outbox modules (and there is no cycle).
@@ -625,6 +625,8 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
 
     async function start({ subject, project, args, via = null, key = null, actorRef = null, attachmentIds = [], messageId = null, pin = null, mode = null }) {
         if (pin && !/^dev_[0-9A-HJKMNP-TV-Z]{26}$/.test(pin)) throw new Error('the Link machine id is invalid');
+        // A shared node takes a task only while the person has free minutes left today (plan new 269); throws a 429.
+        if (pin && freeMinutes) await freeMinutes.admit(subject, pin);
         // Where the request started (the Dock's Code tab, codes.task-summary@1 mode): openvibe or repo. Rows from
         // before it, and tasks other callers start without naming one, read back by their repository.
         const startMode = mode === 'openvibe' || mode === 'repo' ? mode : null;
