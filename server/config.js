@@ -186,7 +186,9 @@ function load(env = process.env) {
         // The task's timeline (stage C2): how many automatic continues one task may have before it needs a person.
         task: { maxContinues: Math.max(0, int(env.CODES_TASK_MAX_CONTINUES, 2)) },
         // The task bridge (plan new 268): owner-scoped tasks a person's own worker claims on a lease. Off unless set.
-        taskBridge: { enabled: env.CODES_TASK_BRIDGE_ENABLED === '1' },
+        // Claims are an HMAC under CODES_TASK_BRIDGE_SECRET (32+ characters), so a retried claim answers the same claims
+        // after a restart; switched on without it, every bridge route answers 503.
+        taskBridge: { enabled: env.CODES_TASK_BRIDGE_ENABLED === '1', secret: String(env.CODES_TASK_BRIDGE_SECRET || '') },
         // Goal and independent-verification flow (AL1) stays opt-in: a task without a goal behaves exactly as before.
         // The verifier is a cheap fast model on OpenVibe.AI; CODES_GOALS_MODEL may name another rung.
         goals: {
