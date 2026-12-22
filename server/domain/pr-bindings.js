@@ -8,7 +8,9 @@
  * a review comment on the PR wakes the SAME worker: a follow-up Run job on the PR branch, with the failing
  * evidence in its prompt. At most 3 automatic fixes per PR; a person's "stop" ends the binding; a merged or
  * closed PR ends it too. A bot's comment or a CI result never wakes an ended binding; a person's comment can
- * (it re-opens the binding and wakes it once). The worker never merges its own PR: a follow-up pushes the
+ * (it re-opens the binding and wakes it once). Only a person with write access (GitHub's author_association
+ * OWNER, MEMBER or COLLABORATOR) steers or stops the worker: anyone else's comment is recorded as
+ * ignored:not_eligible, since its text would become the worker's prompt. The worker never merges its own PR: a follow-up pushes the
  * same branch again (push.update, never a force push) and opens no new pull request; the harness has no merge
  * step at all.
  *
@@ -19,7 +21,7 @@
  * so the portal can show the ticket without reading this table.
  *
  * The switch is default-off: with CODES_PR_FOLLOW_ENABLED unset, red checks are recorded (ignored:
- * follow_disabled) and no follow-up starts.
+ * follow_disabled), no follow-up starts and an ended binding is not re-opened.
  *
  *   const bindings = createPrBindings({ store, tasks, outbox, config, log });
  *   await bindings.maybeBind(taskRow);            // after a task ends with a PR: idempotent, in-tx safe
@@ -34,6 +36,8 @@ const RED_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required']);
 /** A person's comment that is only "stop" (or starts "stop:" / "stop —") ends the binding instead of waking it.
  *  A sentence that happens to begin with the word ("stop the flaky retry loop") is a normal comment. */
 const STOP_RE = /^\s*stop\s*(?:[:—–-]\s*.*)?[.!]?\s*$/i;
+/** GitHub's author_association values that hold write access to the repository. */
+const ELIGIBLE_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const MAX_PROMPT = 16000;
 const MAX_BODY = 4000;
 const MAX_EVIDENCE = 6000;
@@ -241,12 +245,15 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
 
         if (event.event_type === 'github.pr.commented') {
             const body = str(payload.body, MAX_BODY) || '';
-            if (STOP_RE.test(body) && isPerson) {
+            if (!isPerson) return { outcome: active.length ? 'ignored:bot' : 'ignored:ended', task_ids: rows.map((b) => b.task_id), followed_up: [] };
+            if (!ELIGIBLE_ASSOCIATIONS.has(payload.author_association)) return { outcome: 'ignored:not_eligible', task_ids: rows.map((b) => b.task_id), followed_up: [] };
+            if (STOP_RE.test(body)) {
                 if (!active.length) return { outcome: 'ignored:ended', task_ids: rows.map((b) => b.task_id), followed_up: [] };
                 await endAll(active, 'stopped_by_person');
                 return { outcome: 'stopped', task_ids: rows.map((b) => b.task_id), followed_up: [] };
             }
-            if (!isPerson) return { outcome: active.length ? 'ignored:bot' : 'ignored:ended', task_ids: rows.map((b) => b.task_id), followed_up: [] };
+            // With the switch off nothing wakes, so an ended binding stays ended (the portal still shows it ended).
+            if (!enabled) return { outcome: 'ignored:follow_disabled', task_ids: rows.map((b) => b.task_id), followed_up: [] };
             // A person's comment: on an ended binding it re-opens the ticket and wakes it once; otherwise it is
             // review feedback for the active bindings. Never past the per-PR fix cap.
             let targets = active;
@@ -276,4 +283,4 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     return { maybeBind, handleGithubEvent, listForTask, startFollowup, forPr, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS };
 }
 
-module.exports = { createPrBindings, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS, STOP_RE };
+module.exports = { createPrBindings, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS, STOP_RE, ELIGIBLE_ASSOCIATIONS };
