@@ -121,10 +121,20 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
         });
     }
 
+    /**
+     * A task an interrupted hand-off made but never gave to Run (still queued, no job) would hold a slot forever and
+     * never run: it ends as could not start, as a cell Run refused does. Only called once its hand-off is over (the
+     * claim was stale, far past Run's answer time, or this worker's own start threw).
+     */
+    async function settle(task) {
+        if (!task || task.job_id || task.state !== 'queued') return task;
+        return (await tasks.failUnsent(task, 'its start was interrupted before Run had the job')) || task;
+    }
+
     /** Start the claimed cell's task, or find the one an interrupted hand-off already started. */
     async function handOff(subject, cell) {
         const seen = await taskOf(subject, cell.id);
-        if (seen) return seen;
+        if (seen) return settle(seen);
         try {
             return await tasks.start({ subject, project: cell.project_id, args: object(cell.args), via: cell.via, key: cellKey(cell.id), actorRef: object(cell.actor_ref) });
         } catch (e) {
@@ -146,10 +156,16 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
             try {
                 task = await handOff(subject, cell);
             } catch (e) {
-                // Not started: the cell keeps its place at the front of the line for the next end or sweep.
-                await db.exec('UPDATE codes_bench_waiting SET claim = NULL, claimed_at = NULL WHERE id = $1 AND claim = $2 AND task_id IS NULL', [cell.id, token]);
+                // The start threw after it made the task: that task is the cell's (settled if Run never had it).
+                // A lookup that fails throws on with the claim held, and the claim is taken over once stale.
+                const made = await taskOf(subject, cell.id);
+                if (made) task = await settle(made);
                 log.warn(`[Codes] a waiting benchmark task did not start: ${String(e && e.message).slice(0, 200)}`);
-                break;
+                if (!task) {
+                    // Not started: the cell keeps its place at the front of the line for the next end or sweep.
+                    await db.exec('UPDATE codes_bench_waiting SET claim = NULL, claimed_at = NULL WHERE id = $1 AND claim = $2 AND task_id IS NULL', [cell.id, token]);
+                    break;
+                }
             }
             // The cell records its task and lets go of its prompt; the row stays a day for a retried request.
             const kept = await db.maybe(`UPDATE codes_bench_waiting SET task_id = $2, claim = NULL, claimed_at = NULL, args = '{}'::jsonb, actor_ref = '{}'::jsonb

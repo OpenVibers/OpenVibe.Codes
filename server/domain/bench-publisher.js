@@ -36,14 +36,16 @@ function createBenchPublisher({ config, store, fetchImpl = globalThis.fetch, log
             "SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref->'bench'->>'run_id' = $2 ORDER BY created_at, id",
             [row.subject, key]);
         if (rows.some((x) => !['succeeded', 'failed', 'cancelled', 'expired'].includes(x.state))) return;
-        // Each task of the run once (the first row of a task id): the run is published when every one of its tasks
-        // has ended, never with a task twice or one missing.
-        const byTask = new Map();
+        // Each cell of the run once (the first row of a cell): the run is published when every one of its cells has
+        // ended, never with a cell twice or one missing. A cell is its start key (bench:<cell id>, bench-queue.js), or
+        // the row itself for a task started before the waiting line; never the benchmark's task id, which a benchmark
+        // may repeat (each repeat is a cell of its own and counts in task_count).
+        const byCell = new Map();
         for (const taskRow of rows) {
-            const taskId = String(((object(taskRow.actor_ref) || {}).bench || {}).task_id || taskRow.id);
-            if (!byTask.has(taskId)) byTask.set(taskId, taskRow);
+            const cell = typeof taskRow.idempotency_key === 'string' && taskRow.idempotency_key.startsWith('bench:') ? taskRow.idempotency_key : `row:${taskRow.id}`;
+            if (!byCell.has(cell)) byCell.set(cell, taskRow);
         }
-        const siblings = [...byTask.values()];
+        const siblings = [...byCell.values()];
         if (siblings.length !== Number(meta.task_count)) return;
         // Once, whichever Codes process sees the last end, and never again after a task of the run is carried on: the
         // run's rows are marked published in one statement, and only the call that marked them all publishes.

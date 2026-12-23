@@ -12,6 +12,7 @@
  *     continueTask(row, { note, agent })          → the next attempt now (a switch when an agent is named)
  *     stopTask(row)                               → stop the running attempt; nothing carries it on
  *     withdrawBench(row)                          → a stopped benchmark task's matrix lets go of its waiting cells
+ *     failUnsent(row, why)                        → a task whose start stopped before Run had its job ends failed
  *     latestProject(subject)                      → the project of the person's latest task, or null
  *     present(row)                                → codes.task@1
  *   TERMINAL, STATE_LABEL, STALE_MS
@@ -1510,13 +1511,43 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
 
     /**
      * The person stopped or cancelled this benchmark task: the cells of its matrix that have not started are withdrawn
-     * (bench-queue slots.withdraw). Nothing for a task that is not a benchmark's. → how many were withdrawn.
+     * (bench-queue slots.withdraw). Nothing for a task that is not a benchmark's, and nothing for one that has already
+     * ended: a Stop or Cancel that stops nothing (answered "already ended") leaves the matrix running. → how many were
+     * withdrawn.
      */
     async function withdrawBench(row) {
         const ref = asObject(row && row.actor_ref);
         const session = ref && ref.bench && typeof ref.bench === 'object' ? ref.bench.session : null;
         if (!row || !row.subject || session == null || session === '') return 0;
-        return store.tx(() => benchSlots.withdraw(db, row.subject, session));
+        return store.tx(async () => {
+            await benchSlots.lock(db, row.subject);
+            const current = await db.maybe('SELECT state FROM run_tasks WHERE id = $1 AND subject = $2', [row.id, row.subject]);
+            if (!current || TERMINAL.has(current.state)) return 0;
+            return benchSlots.withdraw(db, row.subject, session);
+        });
+    }
+
+    /**
+     * A task whose start stopped after its row was written and before Run had its job (the process stopped, or the
+     * start threw): it ends as could not start, as start() ends one Run refused, so nothing counts it as live. Only a
+     * row still queued without a job is changed. → the row as it is now.
+     */
+    async function failUnsent(row, why) {
+        const at = store.iso();
+        const failed = await store.tx(async () => {
+            const updated = await db.maybe(`UPDATE run_tasks SET state = 'failed', error = $2, outcome = 'unfinished', outcome_note = $3, end_state = CASE WHEN goal IS NOT NULL THEN 'failed' ELSE end_state END, finished_at = $4::timestamptz, updated_at = $5
+                WHERE id = $1 AND job_id IS NULL AND state = 'queued' RETURNING *`, [row.id, why, `the task could not start: ${why}`, at, store.now()]);
+            if (updated) await taskOutbox.emitTask(updated, 'queued');
+            return updated;
+        });
+        if (!failed) return db.maybe('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
+        const first = await db.maybe('SELECT id FROM codes_attempts WHERE task_id = $1 AND n = 1', [row.id]);
+        if (first) await attemptStore.end(first.id, { state: 'failed', reason: 'error', finished_at: at });
+        const ref = asObject(failed.actor_ref);
+        if (benchAttemptEnded && ref && ref.bench) {
+            await benchAttemptEnded(failed).catch((e) => log.warn(`[Codes] benchmark publish failed for task ${failed.id}: ${String(e && e.message).slice(0, 200)}`));
+        }
+        return failed;
     }
 
     async function latestProject(subject) {
@@ -1548,7 +1579,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     return {
-        start, attachWakeJob, rejectWake, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, withdrawBench, proof: taskProof,
+        start, attachWakeJob, rejectWake, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, withdrawBench, failUnsent, proof: taskProof,
         latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,
