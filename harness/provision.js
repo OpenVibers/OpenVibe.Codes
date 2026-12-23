@@ -104,6 +104,12 @@ function install(id, env = process.env, { spawn = spawnSync, log = () => {} } = 
     const tools = toolsDir(env);
     fs.mkdirSync(tools, { recursive: true });
     const pin = env[`OPENVIBE_CODES_PIN_${envKey(id)}`];
+    // An upgrade made this harness's link (tools/bin/<bin> → tools/versions/…): npm refuses to write over it (EEXIST), and
+    // writing over the files in place is what upgrades avoid. Install side by side instead: the pin, else npm's latest.
+    if (r.via === 'npm' && activeVersion(id, env)) {
+        const u = upgrade(id, env, { to: pin || null, spawn, log });
+        return u.ok ? { ok: true, where: u.where, version: u.said || u.to } : { ok: false, error: u.error };
+    }
     let res;
     if (r.via === 'npm') {
         const npm = env.OPENVIBE_CODES_NPM || 'npm';
@@ -266,7 +272,9 @@ function upgrade(id, env = process.env, { to = null, spawn = spawnSync, log = ()
         fs.mkdirSync(path.dirname(link), { recursive: true });
         const tmpLink = `${link}.next-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
         try {
-            fs.symlinkSync(bin, tmpLink);
+            // Relative, as npm's own links are: the same folder seen at another path (a Link job sees the person's
+            // sandbox at /sandbox, the host at its own path; a moved home) still leads to the version.
+            fs.symlinkSync(path.relative(path.dirname(link), bin), tmpLink);
             fs.renameSync(tmpLink, link);
         } finally { fs.rmSync(tmpLink, { force: true }); }
         log(`${id} now runs ${version}${from && from !== version ? ` (was ${from}, kept for the jobs still on it)` : ''}`);
