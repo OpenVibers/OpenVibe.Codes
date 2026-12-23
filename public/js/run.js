@@ -100,7 +100,7 @@
             log.parentNode.replaceChild(host, log);
             view = window.OpenVibeAgentSession.mount(host, { title: section.getAttribute('data-title') || 'Task', status: 'queued', empty: 'Waiting for your machine to take the task…' });
             log = null;
-            agentRun(section, host, view);
+            agentRun(section, host, { destroy: function () { view.destroy(); } });
         }
         var source = new EventSource(section.getAttribute('data-events'));
         source.addEventListener('output', function (e) {
@@ -136,8 +136,13 @@
                     .then(function (r) { return r.json(); })
                     .then(function (data) {
                         if (!data || !Array.isArray(data.lines)) return;
-                        view.pushAll(data.lines.map(function (l) { return l.body; }));
+                        var lines = data.lines.map(function (l) { return l.body; });
+                        view.pushAll(lines);
                         view.status(lastState, LABEL[lastState] || lastState);
+                        whenPicturesFree(section, lines, function (fresh) {
+                            view.destroy();
+                            view = mountLines(host, section, lastState, fresh);
+                        });
                     })
                     .catch(function () { /* leave the streamed lines as they are */ });
             }
@@ -147,6 +152,60 @@
             // reloaded, not too often while the stream stays away.
             if (source.readyState === 2) setTimeout(function () { window.location.reload(); }, 15000);
         };
+    }
+
+    /** A finished session's lines, drawn in a new view. */
+    function mountLines(host, section, state, lines) {
+        var view = window.OpenVibeAgentSession.mount(host, { title: section.getAttribute('data-title') || 'Task', status: 'running', follow: false });
+        view.pushAll(lines);
+        view.status(state, LABEL[state] || state);
+        return view;
+    }
+
+    /**
+     * A picture Media was too busy to sign comes back with `busy: true`, `retry_after` (seconds) and no URL, and the
+     * view leaves it out. Once Media's wait has passed, session.json is read again and, when a picture has come back,
+     * the session is drawn again: the picture shows without a reload. At most BUSY_TRIES reads, each 1 to 60 s apart.
+     */
+    var BUSY_TRIES = 3;
+    var SESSION_PAGES = 20;
+    function busyPictures(lines) {
+        var n = 0, wait = 0;
+        (lines || []).forEach(function (l) {
+            (l && Array.isArray(l.attachments) ? l.attachments : []).forEach(function (a) {
+                if (!a || !a.busy || a.url) return;
+                n++;
+                wait = Math.max(wait, Math.min(60, Math.max(1, Math.ceil(Number(a.retry_after)) || 5)));
+            });
+        });
+        return { n: n, wait: wait };
+    }
+
+    /** Every line of the session, page by page (500 lines a page). */
+    function readSession(url, after, into, pages) {
+        return fetch(url + '?after=' + after, { credentials: 'same-origin' })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (data) {
+                if (!data || !Array.isArray(data.lines)) return null;
+                data.lines.forEach(function (l) { into.push(l.body); });
+                if (data.has_more && pages > 1 && data.next_after > after) return readSession(url, data.next_after, into, pages - 1);
+                return into;
+            });
+    }
+
+    function whenPicturesFree(section, lines, redraw, tries) {
+        tries = tries || 0;
+        var busy = busyPictures(lines);
+        var id = (section.getAttribute('data-run-id') || '').trim();
+        if (!busy.n || !id || !window.fetch || tries >= BUSY_TRIES) return;
+        setTimeout(function () {
+            if (section.isConnected === false || section.dataset.agentUi === '1') return;
+            readSession('/run/tasks/' + encodeURIComponent(id) + '/session.json', 0, [], SESSION_PAGES).then(function (fresh) {
+                if (!fresh || section.dataset.agentUi === '1') return;
+                if (busyPictures(fresh).n < busy.n) redraw(fresh);
+                whenPicturesFree(section, fresh, redraw, tries + 1);
+            }).catch(function () { /* the session stays as it is */ });
+        }, busy.wait * 1000);
     }
 
     function colour(pre) {
@@ -170,10 +229,13 @@
         var lines;
         try { lines = JSON.parse(data.textContent); } catch (err) { section.hidden = true; return; }
         var state = section.getAttribute('data-state');
-        var view = window.OpenVibeAgentSession.mount(into, { title: section.getAttribute('data-title') || 'Task', status: 'running', follow: false });
-        view.pushAll(lines);
-        view.status(state, LABEL[state]);
-        agentRun(section, into, view);
+        var view = mountLines(into, section, state, lines);
+        whenPicturesFree(section, lines, function (fresh) {
+            view.destroy();
+            view = mountLines(into, section, state, fresh);
+        });
+        // The AG-UI view replaces whichever session view is on the page by then.
+        agentRun(section, into, { destroy: function () { view.destroy(); } });
     }
 
     document.querySelectorAll('[data-events]').forEach(follow);
