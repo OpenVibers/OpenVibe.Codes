@@ -43,6 +43,7 @@ const start = require('./start');
 const models = require('../data/models');
 const roads = require('openvibe-sdk/agents/roads');
 const { roadFacts } = require('../domain/fleet');
+const machineChoice = require('../domain/machine-choice');
 const { readiness, SETUP } = require('../domain/readiness');
 
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -559,6 +560,11 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
             const chosen = await machines.pick(token, machineIn).catch(() => null);
             if (!chosen || !chosen.ok || !chosen.choice || !chosen.choice.id) return problem(req, res, 409, 'codes.machine_unavailable', (chosen && chosen.problem && chosen.problem.detail) || 'Link could not check that computer.');
             pin = chosen.choice.id;
+            // The site's twin (POST /chat): the chosen agent must be signed in on that computer now (plan new 49).
+            const agentId = who && who.agent ? who.agent : null;
+            const offer = agentId ? harnesses.list().find((h) => h.id === agentId) : null;
+            const ready = await machineChoice.check({ fleet, subject: p.subject, token, pin, agent: agentId, name: (offer && offer.name) || agentId });
+            if (!ready.ok) return problem(req, res, 409, 'codes.machine_not_ready', ready.detail);
         }
         let firstRow = null;
         try {
