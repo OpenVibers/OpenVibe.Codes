@@ -16,6 +16,8 @@
  *   POST /memory/import/:id/commit  the candidates the person ticked, and the draft is gone
  *   GET  /memory/remove      what one source's removal would take away, and the one form that does it
  *   POST /memory/remove      everything from one source, gone (the store's own delete)
+ *                            With CODES_MEMORY_PRECISE_FILTERS on, both also take `scope=` (one project, or `user`),
+ *                            alone or with a source, and GET /memory/export takes `source=` beside `scope=`.
  *   POST /memory/items/:id/edit      the note's text and kind
  *   POST /memory/items/:id/archive   the note, out of the way
  *   POST /memory/items/:id/split     two notes that say the same thing, apart again
@@ -123,6 +125,8 @@ const problemWord = (e) => PROBLEMS[String((e && e.code) || '')] || 'Your memory
 /** The store's own ids: a note is a mem_ ULID. Anything else is not a note and never reaches the store. */
 const NOTE_ID = /^mem_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SOURCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+/** The store's scopes: the person's own (`user`) or one project. Never a path. */
+const SCOPE_ID = /^(user|project:[a-z0-9][a-z0-9._-]{0,63})$/;
 const IMPORT_ID = /^mimp_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
@@ -130,6 +134,9 @@ const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
 function createMemoryRoutes(ctx, kit) {
     const { page, wrap, header, pill, flash, sameOrigin, viewer, form, signIn } = kit;
     const { sso, memory } = ctx;
+    // Export and delete by source, by project or both: off until OpenVibe.AI #1007 is deployed (config.js).
+    const filtersOn = !!(ctx.config && ctx.config.memoryFilters && ctx.config.memoryFilters.enabled);
+    const log = ctx.log || console;
     const router = asyncRouter();
     // An export is raw bytes (one multipart form from the page, or a zip in a test); the store parses it, not Codes.
     const importBody = express.raw({
@@ -256,7 +263,7 @@ function createMemoryRoutes(ctx, kit) {
         else if (tab === 'reads') panel = await readsPanel(req, res);
         else if (tab === 'services') panel = await servicesPanel(req, res);
         else if (tab === 'shared') panel = await sharedPanel(req, res, owner);
-        else if (tab === 'export') panel = exportPanel();
+        else if (tab === 'export') panel = exportPanel(sources, scopes, problem);
         else if (tab === 'import') {
             let walkthroughs = null;
             let prompt = '';
@@ -617,13 +624,42 @@ function createMemoryRoutes(ctx, kit) {
             + '<ul class="c4-rows">' + rows + '</ul></section>';
     }
 
+    /**
+     * Part of the memory: one source, one project or both, to download or to delete. A GET form, so it works without
+     * JavaScript; Delete only opens the confirmation page. Shown only with CODES_MEMORY_PRECISE_FILTERS on.
+     */
+    function partPanel(sources, scopes, problem) {
+        if (!filtersOn || problem || (!sources.length && !scopes.length)) return '';
+        const option = (value, label) => '<option value="' + esc(value) + '">' + esc(label) + '</option>';
+        const sourceOptions = option('', 'All sources') + sources.map((row) => option(row.id, sourceName(row.id))).join('');
+        const scopeOptions = option('', 'All projects') + scopes.map((s) => option(s, s === 'user' ? 'You (no project)' : scopeName(s))).join('');
+        return '<section class="c4-card"><div class="c4-card-head"><h2>Only part of it</h2></div>'
+            + '<p class="c4-sub">Pick a source, a project or both. Download takes only those notes. '
+            + 'Delete shows what goes before anything is gone.</p>'
+            + '<form class="c4-form" method="get" action="/memory/export"><input type="hidden" name="tab" value="export">'
+            + '<div class="c4-form-grid"><label>Source<select name="source">' + sourceOptions + '</select></label>'
+            + '<label>Project<select name="scope">' + scopeOptions + '</select></label></div>'
+            + '<div class="c4-actions"><button class="c4-button" type="submit">Download</button>'
+            + '<button class="c4-opill c4-opill-quiet" type="submit" formaction="/memory/remove">Delete…</button></div></form></section>';
+    }
+
+    /** The source and scope a request names: each one checked, `bad` when either is not one the store takes. */
+    function partOf(fields) {
+        const source = String((fields && fields.source) || '');
+        const scope = String((fields && fields.scope) || '');
+        return { source, scope, bad: (!!source && !SOURCE_ID.test(source)) || (!!scope && !SCOPE_ID.test(scope)) };
+    }
+    const partName = ({ source, scope }) => (source ? ' from ' + sourceName(source) : '')
+        + (scope ? (scope === 'user' ? ' outside a project' : ' in ' + scopeName(scope)) : '');
+
     /** The portable file: download it, or paste/choose one to import. One documented JSON format. */
-    function exportPanel() {
+    function exportPanel(sources = [], scopes = [], problem = null) {
         return '<section class="c4-card"><div class="c4-card-head"><h2>Your portable file</h2></div>'
             + '<p class="c4-sub">One JSON file with every note, its kind, its scope, its source and its confidence. '
             + 'It carries no account id, no note id and no conflict link, so you can import it into another OpenVibe account. '
             + 'The JSON is redacted again when it is imported, and a summary is rebuilt from the notes, never imported.</p>'
             + '<p><a class="c4-button" href="/memory/export" download>Download memory.json</a></p></section>'
+            + partPanel(sources, scopes, problem)
             + '<section class="c4-card"><div class="c4-card-head"><h2>Import a portable file</h2></div>'
             + '<p class="c4-sub">Choose the file or paste its JSON. Notes that say the same thing as one you already have are merged, not copied.</p>'
             + '<form method="post" action="/memory/import"><input type="hidden" name="tab" value="export">'
@@ -633,28 +669,47 @@ function createMemoryRoutes(ctx, kit) {
             + '<p class="c4-hint">A file over 25 MB is refused. Nothing is kept until you press Import.</p></section>';
     }
 
-    /** The confirmation page: what one source's removal would take, and the one form that does it. */
+    /** The confirmation page: what a removal would take (one source, and with the switch on one project), and its form. */
     async function removePage(req, res) {
-        const source = String(req.query.source || '');
         const head = header('Memory', 'What your assistants know about you, in one place.');
-        if (!viewer(req)) return page(req, res, 'Memory', wrap(head + signIn(req)));
-        if (!SOURCE_ID.test(source)) return res.redirect(303, '/memory?tab=notes');
-        let items = [];
+        const me = viewer(req);
+        if (!me) return page(req, res, 'Memory', wrap(head + signIn(req)));
+        const part = partOf(req.query);
+        const from = req.query.tab === 'export' ? 'export' : 'notes';
+        // With the switch off a project is never dropped from what was asked: that would delete more than was named.
+        if (part.scope && !filtersOn) return res.redirect(303, '/memory?tab=export&error=' + encodeURIComponent('Delete by project is not on yet. Nothing was deleted.'));
+        if (part.bad || (!part.source && !part.scope)) {
+            if (from === 'export') return res.redirect(303, '/memory?tab=export&error=' + encodeURIComponent('Pick a source or a project first.'));
+            return res.redirect(303, '/memory?tab=notes');
+        }
+        let items = null;
+        let problem = null;
         try {
             const out = await withToken(req, res, (token) => memory.items(token, {}));
             items = Array.isArray(out.items) ? out.items : [];
-        } catch (e) { items = []; }
-        const row = sourceRows(items).find((r) => r.id === source);
-        const count = row ? row.count : 0;
-        const name = sourceName(source);
-        const content = header('Remove ' + name, 'What this takes away, before it does.')
-            + '<section class="c4-card"><div class="c4-card-head"><h2>All ' + count + (count === 1 ? ' note' : ' notes') + ' from ' + esc(name) + '</h2></div>'
+        } catch (e) { problem = e; }
+        // A store that did not answer is not an empty one: no count, and no form that could delete what was not shown.
+        if (problem) {
+            return page(req, res, 'Memory', wrap(header('Remove notes', 'What this takes away, before it does.')
+                + note('Your memory could not be read right now. ' + problemWord(problem) + ' Nothing was deleted.', 'bad')
+                + '<p><a class="c4-opill c4-opill-quiet" href="/memory?tab=' + from + '">Back</a></p>'));
+        }
+        const listOf = (i) => (Array.isArray(i.sources) && i.sources.length ? i.sources : [i.source]).map((x) => String(x || '').trim());
+        const count = items.filter((i) => (!part.source || listOf(i).includes(part.source)) && (!part.scope || i.scope === part.scope)).length;
+        const what = partName(part);
+        const title = part.source && !part.scope ? 'Remove ' + sourceName(part.source) : 'Remove notes' + what;
+        const content = header(title, 'What this takes away, before it does.')
+            + '<section class="c4-card"><div class="c4-card-head"><h2>All ' + count + (count === 1 ? ' note' : ' notes') + esc(what) + '</h2></div>'
             + '<p>These notes are deleted from your memory store. Your files on your computer are not touched: your other tools keep them, '
             + 'and the next upload brings them back.</p>'
-            + '<form method="post" action="/memory/remove"><input type="hidden" name="source" value="' + esc(source) + '">'
-            + '<input type="hidden" name="tab" value="notes">'
+            + (part.source && filtersOn ? '<p class="c4-hint">A note that another source holds too stays, without ' + esc(sourceName(part.source)) + '.</p>' : '')
+            + '<form method="post" action="/memory/remove">'
+            + (part.source ? '<input type="hidden" name="source" value="' + esc(part.source) + '">' : '')
+            + (part.scope ? '<input type="hidden" name="scope" value="' + esc(part.scope) + '">' : '')
+            + '<input type="hidden" name="owner" value="' + esc(me) + '">'
+            + '<input type="hidden" name="tab" value="' + from + '">'
             + '<button class="c4-button c4-button-danger" type="submit">Delete ' + count + (count === 1 ? ' note' : ' notes') + '</button> '
-            + '<a class="c4-opill c4-opill-quiet" href="/memory?tab=notes">Keep them</a></form></section>';
+            + '<a class="c4-opill c4-opill-quiet" href="/memory?tab=' + from + '">Keep them</a></form></section>';
         return page(req, res, 'Memory', wrap(content));
     }
 
@@ -675,7 +730,17 @@ function createMemoryRoutes(ctx, kit) {
     router.get('/memory/export', async (req, res) => {
         if (!viewer(req)) return res.redirect(303, '/auth/login?next=' + encodeURIComponent('/memory?tab=export'));
         try {
-            const doc = await withToken(req, res, (token) => memory.exportFile(token, String(req.query.scope || '').slice(0, 80) || undefined));
+            const part = partOf(req.query);
+            if (part.source && !filtersOn) return back(req, res, 'export', '', 'Export by source is not on yet. Nothing was downloaded.');
+            if (filtersOn && part.bad) return back(req, res, 'export', '', 'That source or project could not be read.');
+            const scope = filtersOn ? part.scope : String(req.query.scope || '').slice(0, 80);
+            const doc = await withToken(req, res, (token) => memory.exportFile(token, scope || undefined, part.source || undefined));
+            // A store that ignored a filter answers with more than was asked: that file is never handed over.
+            const items = doc && Array.isArray(doc.items) ? doc.items : [];
+            if ((part.source && items.some((i) => !i || i.source !== part.source)) || (scope && items.some((i) => !i || i.scope !== scope))) {
+                log.warn('[Codes] the memory store answered an export with notes outside its filter; refused');
+                return back(req, res, 'export', '', 'Your memory store cannot export only part of it yet. Nothing was downloaded.');
+            }
             res.set('Cache-Control', 'private, no-store');
             res.set('Content-Disposition', `attachment; filename="openvibe-memory-${new Date().toISOString().slice(0, 10)}.json"`);
             return res.type('application/json').send(JSON.stringify(doc));
@@ -802,11 +867,25 @@ function createMemoryRoutes(ctx, kit) {
 
     router.post('/memory/remove', form, async (req, res) => {
         if (refuse(req, res)) return res;
-        const source = String((req.body && req.body.source) || '');
-        if (!SOURCE_ID.test(source)) return back(req, res, 'notes', '', 'That source could not be read.');
+        const body = req.body || {};
+        const part = partOf(body);
+        const { source, scope } = part;
+        // The page was drawn for one person: a session that changed since then deletes nothing. A page drawn before the
+        // owner field existed has none; a project delete is new, so it always carries one.
+        if ((body.owner || scope) && String(body.owner || '') !== String(viewer(req))) {
+            return back(req, res, 'notes', '', 'You are signed in as someone else now. Nothing was deleted.');
+        }
+        if (scope && !filtersOn) return back(req, res, 'notes', '', 'Delete by project is not on yet. Nothing was deleted.');
+        if (part.bad || (!source && !scope) || (!scope && !SOURCE_ID.test(source))) return back(req, res, 'notes', '', 'That source could not be read.');
         try {
+            if (scope) {
+                const out = await withToken(req, res, (token) => memory.removeWhere(token, { source, scope }));
+                return back(req, res, 'notes', 'Deleted ' + out.deleted + (out.deleted === 1 ? ' note' : ' notes') + partName(part) + '.'
+                    + (out.unlinked ? ' ' + out.unlinked + ' kept for another source.' : ''));
+            }
             const out = await withToken(req, res, (token) => memory.removeBySource(token, source));
-            return back(req, res, 'notes', 'Deleted ' + out.deleted + (out.deleted === 1 ? ' note' : ' notes') + ' from ' + sourceName(source) + '.');
+            return back(req, res, 'notes', 'Deleted ' + out.deleted + (out.deleted === 1 ? ' note' : ' notes') + ' from ' + sourceName(source) + '.'
+                + (out.unlinked ? ' ' + out.unlinked + ' kept for another source.' : ''));
         } catch (e) {
             return back(req, res, 'notes', '', problemWord(e));
         }
