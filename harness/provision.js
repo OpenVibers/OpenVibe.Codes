@@ -26,7 +26,7 @@
  *   install(id, env, { spawn }) / ensure(adapter, env, opts)   an npm harness lands side by side, as an upgrade does
  *   upgrade(id, env, { to })                       a new version beside the old, proven without keys, switched in one rename
  *   versions(id, env, { latest }) / prune(env)     the version in use, npm's newest build, the older ones kept; removing
- *                                                  the older ones no running job uses
+ *                                                  the older ones (and an older runner's in-place copy) no running job uses
  *   lockerKeys(env, actor) / lockerLogin(id, env, { fetch, item }) / exchangeLogin(id, env)
  *   doctor(adapters, env)                          every harness: installed, signed in, ready, and the one command that fixes it
  */
@@ -310,9 +310,25 @@ function keptVersions(r, env) {
     return names.filter((n) => VERSION_RE.test(n)).sort(compareVersions).reverse();
 }
 
+/** Where an older runner's `npm i -g --prefix tools` put a package: tools/lib/node_modules/<pkg>. */
+const inPlaceDir = (r, env) => path.join(absTools(env), 'lib', 'node_modules', ...String(r.pkg).split('/'));
+
+/**
+ * A copy an older runner installed in place that the link no longer runs: { dir, version } (version null when its
+ * package.json names none), or null. Only a folder whose package.json names this very package counts, and only while
+ * tools/bin/<bin> points into the side-by-side versions: with no link, or a link still on the copy, it is not left over.
+ */
+function leftInPlace(r, env, id) {
+    const dir = inPlaceDir(r, env);
+    let pkg;
+    try { pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); } catch { return null; }
+    if (!pkg || pkg.name !== r.pkg || !activeVersion(id, env)) return null;
+    return { dir, version: VERSION_RE.test(String(pkg.version)) ? pkg.version : null };
+}
+
 /** The version of a copy an older runner installed in place (tools/lib/node_modules/<pkg>), when the link runs it. */
 function inPlaceVersion(r, env) {
-    const dir = path.join(absTools(env), 'lib', 'node_modules', ...String(r.pkg).split('/'));
+    const dir = inPlaceDir(r, env);
     try {
         const real = fs.realpathSync(path.join(absTools(env), 'bin', r.bin));
         if (!real.startsWith(fs.realpathSync(dir) + path.sep)) return null;
@@ -348,22 +364,24 @@ function versions(id, env = process.env, { latest = false, spawn = spawnSync, ca
     const placed = active ? null : inPlaceVersion(r, env);
     const current = active || placed;
     const older = keptVersions(r, env).filter((v) => v !== active);
+    const left = placed ? null : leftInPlace(r, env, id);
     let newest = null;
     if (latest && current) {
         if (!cache.has(r.pkg)) cache.set(r.pkg, newestPublished(r, env, { spawn }));
         newest = cache.get(r.pkg);
     }
     const behind = newest && compareVersions(newest, current) > 0;
-    return { current, in_place: !!placed, newest, older, upgrade: behind ? `openvibe-codes upgrade ${id}` : null };
+    return { current, in_place: !!placed, newest, older, left_in_place: left ? (left.version || 'unknown version') : null, upgrade: behind ? `openvibe-codes upgrade ${id}` : null };
 }
 
 /**
  * Which versions of a store running processes use, read from /proc: a process whose program, working folder, command
  * line or mapped files lie in tools/versions/<package>/<version> uses that version. One started through the link
  * (tools/bin/<bin>, as a job's agent is) runs whichever version the link named when it began, which cannot be told
- * afterwards, so it counts as using them all. Null where there is no /proc to read.
+ * afterwards, so it counts as using them all. `placed` lists the processes with a path inside `inPlace` (an older
+ * runner's in-place copy). Null where there is no /proc to read.
  */
-function versionsInUse(r, env, { procRoot = '/proc' } = {}) {
+function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
     let pids;
     try { pids = fs.readdirSync(procRoot).filter((n) => /^\d+$/.test(n)); } catch { return null; }
     const stores = [versionsDir(r, env)];
@@ -371,8 +389,14 @@ function versionsInUse(r, env, { procRoot = '/proc' } = {}) {
     const binDir = path.join(absTools(env), 'bin');
     const links = new Set([path.join(binDir, r.bin)]);
     try { links.add(path.join(fs.realpathSync(binDir), r.bin)); } catch { /* not there yet */ }
+    const placedDirs = [];
+    if (inPlace) {
+        placedDirs.push(inPlace);
+        try { placedDirs.push(fs.realpathSync(inPlace)); } catch { /* gone */ }
+    }
     const used = new Map();
     const viaLink = [];
+    const placed = [];
     const read = (fn) => { try { return fn(); } catch { return null; } };
     for (const pid of pids) {
         const dir = path.join(procRoot, pid);
@@ -385,6 +409,7 @@ function versionsInUse(r, env, { procRoot = '/proc' } = {}) {
         for (const p of paths) {
             if (!p || !path.isAbsolute(p)) continue;
             if (links.has(p)) { if (!viaLink.includes(pid)) viaLink.push(pid); continue; }
+            if (placedDirs.some((d) => p === d || p.startsWith(d + path.sep)) && !placed.includes(pid)) placed.push(pid);
             for (const store of stores) {
                 if (!p.startsWith(store + path.sep)) continue;
                 const v = p.slice(store.length + 1).split(path.sep)[0];
@@ -392,14 +417,15 @@ function versionsInUse(r, env, { procRoot = '/proc' } = {}) {
             }
         }
     }
-    return { used, viaLink };
+    return { used, viaLink, placed };
 }
 
 /**
  * Removes the older versions of each npm harness (or of `ids`) that no running process uses. The version the link
  * points at always stays, and so does every version while a process started through the link is still running.
  * A version leaves in one rename out of the store before it is deleted; if the link was switched back to it meanwhile,
- * it is put back. Returns { ok, agents: [{ id, removed, kept: [{ version, why }] }] }, or { ok: false, error }
+ * it is put back. An older runner's in-place copy the link has moved off goes the same way (pruneInPlace).
+ * Returns { ok, agents: [{ id, removed, kept: [{ version, why }], in_place? }] }, or { ok: false, error }
  * where running processes cannot be seen (then nothing is removed).
  */
 function prune(env = process.env, { ids = null, procRoot = '/proc', log = () => {} } = {}) {
@@ -411,8 +437,9 @@ function prune(env = process.env, { ids = null, procRoot = '/proc', log = () => 
         seen.add(storeOf(r));
         const active = activeVersion(id, env);
         const old = keptVersions(r, env).filter((v) => v !== active);
-        if (!old.length) continue;
-        const inUse = versionsInUse(r, env, { procRoot });
+        const left = leftInPlace(r, env, id);
+        if (!old.length && !left) continue;
+        const inUse = versionsInUse(r, env, { procRoot, inPlace: left && left.dir });
         if (!inUse) return { ok: false, error: 'the running jobs cannot be seen here (no /proc): nothing was removed' };
         const row = { id, removed: [], kept: [] };
         for (const v of old) {
@@ -430,9 +457,52 @@ function prune(env = process.env, { ids = null, procRoot = '/proc', log = () => 
             log(`removed ${id} ${v}`);
             row.removed.push(v);
         }
+        if (left) row.in_place = pruneInPlace(r, env, id, left, inUse, log);
         agents.push(row);
     }
     return { ok: true, agents };
+}
+
+/**
+ * Removes an older runner's in-place copy once the link has moved off it, no other command in tools/bin runs from it
+ * and no running process uses it (nor one started through the link, which may have begun on it). It leaves in one
+ * rename and is deleted only if the link still runs a side-by-side version; otherwise it is put back.
+ * Returns { version, removed, why? }.
+ */
+function pruneInPlace(r, env, id, left, inUse, log) {
+    const out = { version: left.version, removed: false };
+    const binDir = path.join(absTools(env), 'bin');
+    let real;
+    try { real = fs.realpathSync(left.dir); } catch { return { ...out, why: 'it could not be read' }; }
+    const store = (() => { try { return fs.realpathSync(versionsDir(r, env)) + path.sep; } catch { return null; } })();
+    const runsStore = () => { try { return !!store && fs.realpathSync(path.join(binDir, r.bin)).startsWith(store); } catch { return false; } };
+    if (!runsStore()) return { ...out, why: `tools/bin/${r.bin} does not run a version beside it` };
+    let names = [];
+    try { names = fs.readdirSync(binDir); } catch { return { ...out, why: 'tools/bin could not be read' }; }
+    for (const n of names) {
+        let to;
+        try { to = fs.realpathSync(path.join(binDir, n)); } catch (e) {
+            if (e.code === 'ENOENT') continue; // a link to nothing runs nothing
+            return { ...out, why: `tools/bin/${n} could not be read` };
+        }
+        if (to === real || to.startsWith(real + path.sep)) return { ...out, why: `tools/bin/${n} still runs it` };
+    }
+    if (inUse.viaLink.length) return { ...out, why: `a job started through ${r.bin} is still running (pid ${inUse.viaLink.join(', ')}): try again when it ends` };
+    if (inUse.placed.length) return { ...out, why: `a job is using it (pid ${inUse.placed.join(', ')})` };
+    const away = path.join(path.dirname(left.dir), `.removing-${path.basename(left.dir)}-${crypto.randomBytes(6).toString('hex')}`);
+    try { fs.renameSync(left.dir, away); } catch (e) {
+        if (e.code === 'ENOENT') return { ...out, why: 'it was already gone' };
+        return { ...out, why: `could not remove it (${e.code || 'error'})` };
+    }
+    if (!runsStore()) {
+        let back = true;
+        try { fs.renameSync(away, left.dir); } catch { back = false; }
+        return { ...out, why: `tools/bin/${r.bin} moved while it was being removed${back ? '' : `, so it was left at ${away}`}` };
+    }
+    fs.rmSync(away, { recursive: true, force: true });
+    if (String(r.pkg).includes('/')) { try { fs.rmdirSync(path.dirname(left.dir)); } catch { /* the scope folder holds others */ } }
+    log(`removed ${id} ${left.version || ''} (installed in place)`);
+    return { ...out, removed: true };
 }
 
 /** Installs the harness a run needs when it is missing and installing is allowed (OPENVIBE_CODES_AUTOINSTALL, default on). */

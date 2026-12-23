@@ -70,7 +70,7 @@ function fakeProc(root, { exe, cwd, cmdline }) {
         fs.writeFileSync(path.join(root, 'latest'), '2.0.0');
         const before = views(dumps).length;
         const local = provision.versions('claude-code', env);
-        assert.deepEqual(local, { current: '1.9.0', in_place: false, newest: null, older: ['1.10.0', '1.0.0'], upgrade: null });
+        assert.deepEqual(local, { current: '1.9.0', in_place: false, newest: null, older: ['1.10.0', '1.0.0'], left_in_place: null, upgrade: null });
         assert.equal(views(dumps).length, before, 'without latest, npm is not asked');
         const cache = new Map();
         const full = provision.versions('claude-code', env, { latest: true, cache });

@@ -32,7 +32,7 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
   openvibe-codes doctor [--profile <actor>] [--offline] [--prune]   every agent here: installed, signed in, ready,
                                        the one command that fixes what is missing, its version, npm's newest build
                                        (not with --offline) and the older versions kept on disk; --prune removes the
-                                       older ones no running job uses
+                                       older ones (and a copy an older runner installed in place) no running job uses
   openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root),
                                        beside any copy a running job uses
   openvibe-codes upgrade <agent…> [--to <version>]   a new version beside the old one, checked with no keys, then
@@ -361,18 +361,21 @@ async function main() {
         for (const r of rows) {
             out(`${r.ready ? '✔' : r.installed ? '◐' : '·'} ${r.id.padEnd(16)} ${r.ready ? dim(`ready · ${r.login} login`) : dim(r.fix || '')}`);
             const v = r.versions;
-            if (!v || (!v.current && !v.older.length)) continue;
+            if (!v || (!v.current && !v.older.length && !v.left_in_place)) continue;
             const parts = [v.current ? `version ${v.current}${v.in_place ? ' (installed in place)' : ''}` : 'no version linked'];
             if (v.newest) parts.push(v.upgrade ? `newest ${v.newest}: ${v.upgrade}` : 'up to date');
-            if (v.older.length) parts.push(`older on disk: ${v.older.join(', ')}${pruned ? '' : ' (openvibe-codes doctor --prune)'}`);
+            const older = [...v.older, ...(v.left_in_place ? [`${v.left_in_place} (installed in place)`] : [])];
+            if (older.length) parts.push(`older on disk: ${older.join(', ')}${pruned ? '' : ' (openvibe-codes doctor --prune)'}`);
             out(dim(`  ${' '.repeat(16)} ${parts.join(' · ')}`));
         }
         if (pruned && !pruned.ok) out(`✗ ${pruned.error}`);
         for (const a of (pruned && pruned.agents) || []) {
             for (const v of a.removed) out(`removed ${a.id} ${v}`);
             for (const k of a.kept) out(`kept ${a.id} ${k.version}: ${k.why}`);
+            const p = a.in_place;
+            if (p) out(`${p.removed ? 'removed' : 'kept'} ${a.id} ${p.version || 'unknown version'} (installed in place)${p.removed ? '' : `: ${p.why}`}`);
         }
-        if (pruned && pruned.ok && !pruned.agents.some((a) => a.removed.length || a.kept.length)) out(dim('no older versions to remove'));
+        if (pruned && pruned.ok && !pruned.agents.some((a) => a.removed.length || a.kept.length || a.in_place)) out(dim('no older versions to remove'));
         return failed || !rows.some((r) => r.ready) ? 1 : 0;
     }
 
