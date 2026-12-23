@@ -77,5 +77,20 @@ const { check, done } = require('./helpers/boot');
         assert.ok(!fs.existsSync(path.join(__dirname, '..', 'docs', 'contracts-proposal')), 'the proposal moved to Contracts 0.232.0');
     });
 
+    await check('ai.activity is published only once the pinned manifest names it: until then the publisher holds it', async () => {
+        // OpenVibe.Events lets codes publish a type outside codes.* only when the codes manifest names it
+        // (eventsProduced). ai.activity is named on Contracts main (OpenVibe.Contracts#560); the publisher follows the
+        // pin, so the same check holds before the release (held) and after the bump (published).
+        const outbox = require('../server/events/outbox');
+        const named = require('openvibe-contracts/manifests/services/codes.json').eventsProduced.includes('ai.activity');
+        assert.strictEqual(outbox.ACTIVITY_TOPIC, 'ai.activity');
+        assert.strictEqual(outbox.ACTIVITY_DECLARED, named, 'the publisher sends ai.activity exactly when the pinned manifest names it');
+        assert.strictEqual(outbox.declaresActivity({ services: { get: () => ({ eventsProduced: ['codes.task.updated', 'ai.activity'] }) } }), true);
+        assert.strictEqual(outbox.declaresActivity({ services: { get: () => ({ eventsProduced: ['codes.task.updated'] }) } }), false);
+        assert.strictEqual(outbox.declaresActivity({ services: { get: () => { throw new Error('no such manifest'); } } }), false, 'no manifest: held');
+        const v = contracts.validate('ai.activity@1', { kind: 'coding_task', site: 'codes', at: '2026-12-21T10:04:00.000Z', counts: { actions: 1, minutes: 3 }, actor: null });
+        assert.ok(v.valid, `ai.activity@1: ${JSON.stringify(v.errors)}`);
+    });
+
     done();
 })();

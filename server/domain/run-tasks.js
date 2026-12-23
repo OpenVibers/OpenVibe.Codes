@@ -35,6 +35,21 @@ const { parseArgs } = require('../../harness/job');
 const childReport = require('./child-report');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
+/**
+ * The states a task that really ran can end in: the count is of work done, not of work refused. A task stopped by
+ * its owner is not counted even when it ran: it is work the person called off, not work that ended (a decision of
+ * plan-ai-activity-1217, docs/ai-activity.md).
+ */
+const COUNTED = new Set(['succeeded', 'failed']);
+/** A time as epoch milliseconds, or NaN. */
+const msOf = (value) => (value instanceof Date ? value.getTime() : (value ? Date.parse(String(value)) : NaN));
+/** The minutes between a start and a finish, rounded to whole minutes (0 when the finish is not after the start). */
+function minutesBetween(startedAt, finishedAt) {
+    const started = msOf(startedAt);
+    const finished = msOf(finishedAt);
+    if (!Number.isFinite(started) || !Number.isFinite(finished) || finished <= started) return 0;
+    return Math.round((finished - started) / 60000);
+}
 const STATE_LABEL = {
     queued: 'Waiting for your machine', placed: 'Sent to your machine', running: 'Running', succeeded: 'Finished',
     failed: 'Failed', cancelled: 'Cancelled', expired: 'Expired (no machine took it in time)',
@@ -519,6 +534,46 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
 
 
     /**
+     * The proof that a task's work is public: the task's own share row says so. A task that is private, shared
+     * with a link or with named people, whose share was revoked, or that the sharing system does not know at all is
+     * not public, and the plan's rule is that such work is never shown, not even as a count
+     * (plan-ai-activity-1217: "Never private work").
+     */
+    async function publiclyVisible(taskId) {
+        if (!sharing || !taskId) return false;
+        try {
+            return await sharing.audienceOf(String(taskId)) === 'public';
+        } catch (e) {
+            log.warn(`[Codes] task ${taskId}: the sharing check failed: ${String((e && e.message) || e).slice(0, 160)}`);
+            return false;
+        }
+    }
+
+    /**
+     * AI at work (plan-ai-activity-1217): work that ran and ended is one anonymous count of what the network's AI did.
+     * Nobody is named (no consent switch exists here yet) and nothing about the task leaves Codes: the kind, the
+     * minutes it took and the minute it ended. Only work that is public is counted: the task's own share row has to
+     * say so, so a task that is private, unlisted, revoked or unknown never reaches the network's counters.
+     *
+     * The work of one task is counted once: a duplicate delivery, a continue that starts a new attempt and the
+     * recovery fallback all find the task's marker and leave it alone. (A conductor is never counted: it has no share
+     * row, so it is never public.)
+     *
+     * The minute is the finish time Run reported. When Run reported none, the ending is placed in the minute Codes
+     * learned of it and no minutes are counted: a duration up to that moment would count the delivery's delay as
+     * work. Runs in the caller's transaction, with the task row locked.
+     */
+    async function countActivity(updated, { finishedAt = null } = {}) {
+        if (!updated.started_at || updated.activity_counted_at) return;
+        if (!(await publiclyVisible(updated.id))) return;
+        const counts = { actions: 1 };
+        if (finishedAt) counts.minutes = minutesBetween(updated.started_at, finishedAt);
+        await taskOutbox.emitActivity(updated, { kind: 'coding_task', site: 'codes', counts, at: finishedAt || store.iso() });
+        // The marker is written in the same transaction as the count.
+        await db.exec('UPDATE run_tasks SET activity_counted_at = $2::timestamptz WHERE id = $1', [updated.id, store.iso()]);
+    }
+
+    /**
      * One state change: update the row, write its codes.task.* outbox row in the same transaction, and on a terminal
      * state reconcile the session with the result and mark it complete. A late or out-of-order state never moves a
      * task backwards, and a terminal state is final.
@@ -551,7 +606,15 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                  WHERE id = $1 RETURNING *`,
                 [current.id, state, result == null ? null : JSON.stringify(result), error, startedAt, finishedAt, store.now(), result?.model_plan ? JSON.stringify(result.model_plan) : null, result?.role_runs ? JSON.stringify(result.role_runs) : null],
             );
-            if (changed) await taskOutbox.emitTask(updated, current.state);
+            if (changed) {
+                await taskOutbox.emitTask(updated, current.state);
+                if (COUNTED.has(state)) {
+                    await countActivity(updated, {
+                        // Only a finish time Run reported dates the work; the time Codes wrote the ending down does not.
+                        finishedAt: next.finishedAt || (next.job && next.job.timings && next.job.timings.finished_at) || null,
+                    });
+                }
+            }
             // Every Run job is one attempt: the attempt of this job follows the job.
             const attempt = await attemptStore.byJob(current.job_id);
             if (TERMINAL.has(updated.state) && !updated.session_complete_at) {
@@ -931,12 +994,14 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         if (!STATES.has(state)) return row;
         const result = TERMINAL.has(state) ? (job && asObject(job.result)) || null : undefined;
         const why = error || errorOf(job);
+        // The event's own timings first; a terminal event reads the job once, and the job knows when it ran too.
+        const jobTimings = (job && job.timings && typeof job.timings === 'object') ? job.timings : {};
         return await recordState(row, {
             state,
             result,
             error: TERMINAL.has(state) ? why : undefined,
-            startedAt: timings && timings.started_at,
-            finishedAt: timings && timings.finished_at,
+            startedAt: (timings && timings.started_at) || jobTimings.started_at,
+            finishedAt: (timings && timings.finished_at) || jobTimings.finished_at,
         });
     }
 
@@ -1250,7 +1315,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         await attemptStore.bind(attempt.id, { job_id: job.id, state: 'queued' });
         const updated = await db.one(
             `UPDATE run_tasks SET job_id = $2, state = 'queued', outcome = NULL, outcome_note = NULL, error = NULL,
-                end_state = NULL, finished_at = NULL, updated_at = $3 WHERE id = $1 RETURNING *`,
+                end_state = NULL, started_at = NULL, finished_at = NULL, updated_at = $3 WHERE id = $1 RETURNING *`,
             [row.id, job.id, store.now()]);
         await taskOutbox.emitTask(updated, row.state);
         return { attempt, created: true, job, row: updated };
@@ -1389,7 +1454,9 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             });
             attempt = made.attempt;
             if (claims.length) await filesStore.link(row.subject, claims, { taskId: row.id, attemptN: Number(attempt.n), messageId: turnId });
-            await db.one(`UPDATE run_tasks SET state = 'queued', outcome = NULL, outcome_note = NULL, error = NULL, end_state = NULL, job_id = NULL, finished_at = NULL, updated_at = $2 WHERE id = $1 RETURNING *`,
+            // A new attempt starts the clock again: the task's start time belongs to the attempt before it, and
+            // the new one must not inherit it (the minutes of the new attempt are its own).
+            await db.one(`UPDATE run_tasks SET state = 'queued', outcome = NULL, outcome_note = NULL, error = NULL, end_state = NULL, job_id = NULL, started_at = NULL, finished_at = NULL, updated_at = $2 WHERE id = $1 RETURNING *`,
                 [row.id, store.now()]);
             return { row: current };
         });
