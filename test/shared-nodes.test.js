@@ -53,9 +53,13 @@ const ON = { CODES_SHARED_PLACEMENT: '1', CODES_FREE_MINUTES_DAILY: '30', CODES_
     });
 
     const calls = [];
+    let failNext = false;
     const run = {
         enabled: true,
-        async submit(o) { calls.push(o); return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2S${String(calls.length).padStart(2, '0')}`, state: 'queued' }; },
+        async submit(o) {
+            calls.push(o);
+            if (failNext) { failNext = false; throw new Error('Run did not answer in time'); }
+            return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2S${String(calls.length).padStart(2, '0')}`, state: 'queued' }; },
         async read(jobId) { return { id: jobId, state: 'queued' }; },
         async cancel(jobId) { return { id: jobId, state: 'cancelled' }; },
         async streamUrl() { throw new Error('no stream in this test'); },
@@ -109,6 +113,28 @@ const ON = { CODES_SHARED_PLACEMENT: '1', CODES_FREE_MINUTES_DAILY: '30', CODES_
             const dee = t.network.addUser('dee');
             await tasks.start({ subject: dee.subject, project: PROJECT, args: args({ kind: 'bench' }) });
             assert.strictEqual(calls[calls.length - 1].node, undefined, 'a benchmark never goes to a shared node');
+        });
+        await check('a PR wake sent again after a lost reply keeps the node its task row was written with', async () => {
+            // The first send: Bot cannot list the person's machines, so the task is written unpinned and its job sent
+            // unpinned; Run's reply is lost. The retry of that same job (same task, same Run key) must send the same
+            // node, whatever Bot answers now: otherwise the job runs on OpenVibe's node while the row names none.
+            const gus = t.network.addUser('gus');
+            const id = t.ctx.store.newId('tsk');
+            const prWake = { id, uncertain: true, admit: async () => true, accept: async () => null };
+            t.bot.setDown(true);
+            failNext = true;
+            try {
+                const first = await tasks.start({ subject: gus.subject, project: PROJECT, args: args(), prWake });
+                assert.strictEqual(first.wakeOutcome, 'unknown', 'the reply was lost');
+                assert.strictEqual(first.pin, null);
+                assert.strictEqual(calls[calls.length - 1].node, undefined);
+            } finally { t.bot.setDown(false); failNext = false; }
+            await tasks.start({ subject: gus.subject, project: PROJECT, args: args(), prWake });
+            const retry = calls[calls.length - 1];
+            assert.strictEqual(retry.key, id, 'the same Run job is sent again');
+            assert.strictEqual(retry.node, undefined, 'the retry sends the node the row was written with, not a new shared pin');
+            const row = await db.one('SELECT pin FROM run_tasks WHERE id = $1', [id]);
+            assert.strictEqual(row.pin, null);
         });
     } finally {
         await t.close();

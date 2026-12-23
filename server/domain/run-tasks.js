@@ -704,15 +704,17 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
 
     async function start({ subject, project, args, via = null, key = null, actorRef = null, attachmentIds = [], messageId = null, pin = null, mode = null, prWake = null }) {
         if (pin && !/^dev_[0-9A-HJKMNP-TV-Z]{26}$/.test(pin)) throw new Error('the Link machine id is invalid');
-        // OpenVibe's shared nodes (plan new 269, off by default): no machine named and none of their own, so the task is
-        // pinned to a shared node; its retries and next turns follow the pin there. A benchmark run never goes there.
-        if (!pin && !(args && args.kind === 'bench')) pin = await sharedPin(subject);
         // Where the request started (the Dock's Code tab, codes.task-summary@1 mode): openvibe or repo. Rows from
         // before it, and tasks other callers start without naming one, read back by their repository.
         const startMode = mode === 'openvibe' || mode === 'repo' ? mode : null;
         const id = prWake ? prWake.id : store.newId('tsk');
         const existing = prWake ? await db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND subject = $2 AND project_id = $3', [id, subject, project]) : null;
         if (existing?.job_id) return existing;
+        // OpenVibe's shared nodes (plan new 269, off by default): no machine named and none of their own, so the task is
+        // pinned to a shared node; its retries and next turns follow the pin there. A benchmark run never goes there.
+        // A PR wake sent again (its reply was lost) is the same Run job: it keeps the node its row was written with.
+        if (existing) pin = existing.pin || null;
+        else if (!pin && !(args && args.kind === 'bench')) pin = await sharedPin(subject);
         const at = store.now();
         const claims = await claimFiles(subject, attachmentIds);
         const turnId = claims.length ? (messageId || store.newId('msg')) : null;
