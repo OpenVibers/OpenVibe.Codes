@@ -8,6 +8,8 @@
  * Where things live (never global, never root):
  *   <home>                    OPENVIBE_CODES_HOME, or ~/.openvibe-codes
  *   <home>/tools              the harnesses this runner installed (npm -g --prefix, uv tool); tools/bin goes first on PATH
+ *   <home>/tools/versions/<package>/<version>   a uv harness (Aider), one folder per version; tools/bin/<bin> links to
+ *                             the one in use and moves in one rename, so a running job keeps the files it started on
  *   <home>/profiles/<actor>   one actor's own homes for every harness (CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_*), so two
  *                             actors or two people on one machine never share a login, a history or a setting
  *   <home>/profiles/<actor>/locker-keys.json   the actor's Locker keys (0600); its public half is what a person shares
@@ -114,9 +116,7 @@ function install(id, env = process.env, { spawn = spawnSync, log = () => {} } = 
         res = spawn(npm, ['cache', 'add', r.pkg, '--no-fund', '--no-audit', '--loglevel=error'], { env, encoding: 'utf8', timeout: 300_000 });
         if (res && !res.error && res.status === 0) return { ok: true, where: `npx ${r.pkg}`, version: r.pkg.split('@').pop() };
     } else if (r.via === 'uv') {
-        const uv = env.OPENVIBE_CODES_UV || 'uv';
-        log(`installing ${r.pkg}${pin ? `==${pin}` : ''} with uv into ${tools}`);
-        res = spawn(uv, ['tool', 'install', pin ? `${r.pkg}==${pin}` : r.pkg], { env: { ...env, UV_TOOL_DIR: path.join(tools, 'uv'), UV_TOOL_BIN_DIR: path.join(tools, 'bin') }, encoding: 'utf8', timeout: 300_000 });
+        return installUv(r, env, pin, { spawn, log });
     }
     if (!res || res.error || res.status !== 0) {
         const why = res && res.error ? res.error.message : String((res && (res.stderr || res.stdout)) || '').trim().split('\n').slice(-2).join(' ');
@@ -126,6 +126,112 @@ function install(id, env = process.env, { spawn = spawnSync, log = () => {} } = 
     if (!fs.existsSync(bin)) return { ok: false, error: `${r.pkg} installed, but ${bin} is not there` };
     const v = spawn(bin, ['--version'], { env: withTools(env), encoding: 'utf8', timeout: 20_000 });
     return { ok: true, where: bin, version: v && v.status === 0 ? String(v.stdout).trim().split('\n')[0] : undefined };
+}
+
+// ── uv harnesses (Aider): side by side, one folder per version ──
+// `uv tool install` over the live copy replaces the files a running job still loads (harness-updates.md). Instead the
+// exact version is installed into tools/versions/<package>/<version>, checked with `--version` with no keys and an
+// empty home, marked ready, and only then does tools/bin/<bin> move to it, in one rename. A ready folder is never
+// installed over again; an older in-place copy (tools/uv/<package>) is left alone for the jobs that run from it.
+const PEP440 = /^\d+(?:\.\d+)*(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?$/i;
+const SECRET_NAME = /KEY|TOKEN|SECRET|PASSW|AUTH|CREDENTIAL|COOKIE|SESSION/i;
+const STALE_CLAIM_MS = 600_000;
+
+/** The env an install runs in: no key, token, password or login of the runner's. */
+const installEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !SECRET_NAME.test(k) && !k.startsWith('OPENVIBE_CODES_LOGIN_')));
+
+const versionsDir = (env, pkg) => path.join(toolsDir(env), 'versions', pkg);
+
+function alive(pid) {
+    try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+/** One installer per version at a time: a claim file holding the pid; a claim left by a process that died is taken over. */
+function claim(file) {
+    for (let tries = 0; tries < 2; tries++) {
+        try { fs.writeFileSync(file, String(process.pid), { flag: 'wx' }); return { ok: true }; } catch (e) { if (e.code !== 'EEXIST') return { ok: false, error: e.message }; }
+        let pid = 0; let age = 0;
+        try { pid = Number(fs.readFileSync(file, 'utf8')) || 0; age = Date.now() - fs.statSync(file).mtimeMs; } catch { continue; }
+        if (pid ? alive(pid) : age < STALE_CLAIM_MS) return { ok: false, busy: pid || true };
+        try { fs.rmSync(file, { force: true }); } catch { /* the next try says */ }
+    }
+    return { ok: false, busy: true };
+}
+
+/** The exact version to install: the pin, or the newest release uv resolves from its index. */
+function uvVersion(r, env, pin, spawn) {
+    if (pin) return PEP440.test(pin) ? { version: pin } : { error: `OPENVIBE_CODES_PIN for ${r.pkg} is not a version: ${String(pin).slice(0, 40)}` };
+    const uv = env.OPENVIBE_CODES_UV || 'uv';
+    const res = spawn(uv, ['pip', 'compile', '-', '--no-deps', '--no-header', '--no-annotate'], { env: installEnv(env), input: `${r.pkg}\n`, encoding: 'utf8', timeout: 120_000 });
+    if (!res || res.error || res.status !== 0) {
+        const why = res && res.error ? res.error.message : String((res && res.stderr) || '').trim().split('\n').slice(-1)[0];
+        return { error: `could not find the newest ${r.pkg}: ${why || 'uv failed'}` };
+    }
+    const name = r.pkg.toLowerCase().replace(/[-_.]+/g, '[-_.]');
+    const m = String(res.stdout || '').match(new RegExp(`^${name}==(\\S+)\\s*$`, 'im'));
+    if (!m || !PEP440.test(m[1])) return { error: `could not find the newest ${r.pkg}: uv named no version` };
+    return { version: m[1] };
+}
+
+function installUv(r, env, pin, { spawn = spawnSync, log = () => {} } = {}) {
+    const tools = toolsDir(env);
+    const binDir = path.join(tools, 'bin');
+    const link = path.join(binDir, r.bin);
+    const want = uvVersion(r, env, pin, spawn);
+    if (want.error) return { ok: false, error: want.error };
+    const { version } = want;
+    const store = versionsDir(env, r.pkg);
+    const dir = path.join(store, version);
+    const target = path.join(dir, 'bin', r.bin);
+    const ready = path.join(dir, '.ready');
+    fs.mkdirSync(store, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    let from;
+    try { const t = path.resolve(binDir, fs.readlinkSync(link)); if (path.dirname(path.dirname(path.dirname(t))) === store) from = path.basename(path.dirname(path.dirname(t))); } catch { /* none, or not a link */ }
+
+    const switchTo = () => {
+        const tmpLink = path.join(binDir, `.${r.bin}.${process.pid}.${Date.now()}`);
+        try {
+            fs.symlinkSync(path.relative(binDir, target), tmpLink);
+            fs.renameSync(tmpLink, link);
+        } catch (e) {
+            fs.rmSync(tmpLink, { force: true });
+            return { ok: false, error: `${r.pkg} ${version} is ready in ${dir}, but ${link} could not move to it: ${e.message}` };
+        }
+        return { ok: true, where: link, version, from, to: version };
+    };
+    if (fs.existsSync(ready) && fs.existsSync(target)) { log(`${r.pkg} ${version} is already kept: switching to it`); return switchTo(); }
+
+    const claimFile = path.join(store, `.${version}.installing`);
+    const c = claim(claimFile);
+    if (!c.ok) return { ok: false, error: c.busy ? `${r.pkg} ${version} is being installed now${c.busy === true ? '' : ` (process ${c.busy})`}: try again when it ends` : `could not install ${r.pkg}: ${c.error}` };
+    try {
+        // Another installer finished it while this one waited for the claim.
+        if (fs.existsSync(ready) && fs.existsSync(target)) return switchTo();
+        // Not ready, so the link never pointed here: what is left is a broken try.
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.mkdirSync(dir);
+        const uv = env.OPENVIBE_CODES_UV || 'uv';
+        log(`installing ${r.pkg}==${version} with uv into ${dir}`);
+        const res = spawn(uv, ['tool', 'install', `${r.pkg}==${version}`], { env: { ...installEnv(env), UV_TOOL_DIR: path.join(dir, 'tools'), UV_TOOL_BIN_DIR: path.join(dir, 'bin') }, encoding: 'utf8', timeout: 300_000 });
+        const fail = (error) => { fs.rmSync(dir, { recursive: true, force: true }); return { ok: false, error }; };
+        if (!res || res.error || res.status !== 0) {
+            const why = res && res.error ? res.error.message : String((res && (res.stderr || res.stdout)) || '').trim().split('\n').slice(-2).join(' ');
+            return fail(`could not install ${r.pkg}: ${why || 'it failed'}`);
+        }
+        if (!fs.existsSync(target)) return fail(`${r.pkg} installed, but ${target} is not there`);
+        // The check runs with no key and no login, in a home of its own that is thrown away.
+        const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'ovc-check-'));
+        let v;
+        try { v = spawn(target, ['--version'], { env: { PATH: env.PATH || '/usr/bin:/bin', LANG: env.LANG || 'C.UTF-8', HOME: bare }, cwd: bare, encoding: 'utf8', timeout: 60_000 }); } finally { fs.rmSync(bare, { recursive: true, force: true }); }
+        const said = v && v.status === 0 ? String(v.stdout || '').trim().split('\n')[0] : '';
+        const esc = version.replace(/[.+]/g, '\\$&');
+        if (!new RegExp(`(^|[^0-9A-Za-z.])v?${esc}($|[^0-9A-Za-z.])`).test(said)) return fail(`${r.pkg} ${version} did not answer --version with ${version}${said ? ` (it said ${said.slice(0, 60)})` : ''}`);
+        fs.writeFileSync(ready, `${version}\n`);
+        return switchTo();
+    } finally {
+        fs.rmSync(claimFile, { force: true });
+    }
 }
 
 /** Installs the harness a run needs when it is missing and installing is allowed (OPENVIBE_CODES_AUTOINSTALL, default on). */
