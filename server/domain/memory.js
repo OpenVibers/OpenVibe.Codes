@@ -213,6 +213,11 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
      */
     async function importFile(token, document) {
         const doc = await call(token, 'POST', `${MEMORY_PATH}/import`, document);
+        // A 200 that is not the store's receipt (a proxy's page, an empty body) says nothing about what was written:
+        // it is not "0 imported".
+        if (typeof doc.imported !== 'number' || !Number.isFinite(doc.imported)) {
+            throw Object.assign(new Error('The memory store did not answer with a receipt'), { status: 503, code: 'memory.unavailable' });
+        }
         return {
             imported: Number(doc.imported) || 0, created: Number(doc.created) || 0,
             deduped: Number(doc.deduped) || 0, skipped: Number(doc.skipped) || 0,

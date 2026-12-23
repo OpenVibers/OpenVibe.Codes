@@ -205,6 +205,13 @@ function createMemoryRoutes(ctx, kit) {
         if (!hit || Date.now() > hit.expiresAt) { reviews.delete(token); return null; }
         return hit.owner === String(viewer(req) || '') ? hit : null;
     }
+    /** A review that is done keeps only its outcome (never the file), so the same request sent again answers it. */
+    function settleReview(hit, message) {
+        hit.settled = message;
+        hit.doc = null;
+        hit.out = null;
+        return message;
+    }
 
     // Keep selected posts one field per ticked item, up to the store's 10 000; the page's ordinary form parser stops at
     // 1 000 fields, so a large file could never be kept.
@@ -806,6 +813,7 @@ function createMemoryRoutes(ctx, kit) {
         res.set('Cache-Control', 'no-store');
         const hit = peekReview(req);
         if (!hit) return back(req, res, 'export', '', 'That review is no longer here. Import the file again.');
+        if (hit.settled) return back(req, res, 'export', hit.settled);
         return portablePage(req, res, String(req.params.token), hit.out);
     });
 
@@ -816,8 +824,13 @@ function createMemoryRoutes(ctx, kit) {
         const token = String(req.params.token || '');
         const hit = peekReview(req);
         if (!hit) return back(req, res, 'export', '', 'That review is no longer here. Import the file again.');
+        // The same review sent again (a double click, or a resubmit after the answer was lost) waits for the first and
+        // answers what it did: one review is one approval, and a kept file is never "no longer here".
+        if (hit.pending) await hit.pending.catch(() => {});
+        if (hit.settled) return back(req, res, 'export', hit.settled);
+        if (reviews.get(token) !== hit) return back(req, res, 'export', '', 'That review is no longer here. Import the file again.');
         const body = req.body || {};
-        if (String(body.action || '') === 'discard') { reviews.delete(token); return back(req, res, 'export', 'Nothing was kept.'); }
+        if (String(body.action || '') === 'discard') return back(req, res, 'export', settleReview(hit, 'Nothing was kept.'));
         if (String(body.file_hash || '') !== hit.out.file_hash) {
             reviews.delete(token);
             return back(req, res, 'export', '', PROBLEMS['memory.file_changed']);
@@ -826,20 +839,23 @@ function createMemoryRoutes(ctx, kit) {
         const ticked = (body.keep == null ? [] : Array.isArray(body.keep) ? body.keep : [body.keep])
             .map((v) => (/^\d{1,6}$/.test(String(v)) ? Number(v) : -1));
         const keep = [...new Set(ticked.filter((i) => shown.has(i)))].sort((a, b) => a - b);
-        if (!keep.length) { reviews.delete(token); return back(req, res, 'export', 'Nothing was ticked, so nothing was kept.'); }
+        if (!keep.length) return back(req, res, 'export', settleReview(hit, 'Nothing was ticked, so nothing was kept.'));
+        const sent = withToken(req, res, (t) => memory.importFile(t, {
+            ...hit.doc, keep, file_hash: hit.out.file_hash, store_revision: hit.out.store_revision,
+        }));
+        hit.pending = sent;
         try {
-            const out = await withToken(req, res, (t) => memory.importFile(t, {
-                ...hit.doc, keep, file_hash: hit.out.file_hash, store_revision: hit.out.store_revision,
-            }));
-            reviews.delete(token);
-            return back(req, res, 'export', 'Kept ' + out.imported + (out.imported === 1 ? ' note' : ' notes')
+            const out = await sent;
+            return back(req, res, 'export', settleReview(hit, 'Kept ' + out.imported + (out.imported === 1 ? ' note' : ' notes')
                 + ' (' + out.created + ' new, ' + out.deduped + ' already there'
                 + (out.left ? ', ' + out.left + ' left out' : '') + ').'
-                + (out.conflicts ? ' ' + out.conflicts + ' to settle under Disagree.' : ''));
+                + (out.conflicts ? ' ' + out.conflicts + ' to settle under Disagree.' : '')));
         } catch (e) {
             // A temporary outage keeps the review for a retry; a refusal means it has to be done again.
             if (e && e.status >= 400 && e.status < 500) reviews.delete(token);
             return back(req, res, 'export', '', problemWord(e));
+        } finally {
+            hit.pending = null;
         }
     });
 

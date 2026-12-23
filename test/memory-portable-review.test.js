@@ -3,7 +3,7 @@
 // AI HTTP client run against a local stand-in for OpenVibe.AI that records every call; no Codes database is needed.
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const { once } = require('node:events');
+const { once, EventEmitter } = require('node:events');
 const express = require('express');
 const { createMemoryRoutes } = require('../server/http/memory');
 const { createMemory } = require('../server/domain/memory');
@@ -48,6 +48,9 @@ const PREVIEW = {
 (async () => {
     const calls = [];
     let nextImport = [200, { imported: 2, created: 1, deduped: 0, skipped: 1, left: 1, conflicts: 1 }];
+    // A held answer: the import waits until the test releases it (a slow store), and says when it has arrived.
+    let hold = null;
+    const arrivals = new EventEmitter();
     const ai = http.createServer(async (req, res) => {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
@@ -55,7 +58,12 @@ const PREVIEW = {
         calls.push({ method: req.method, path: req.url, auth: req.headers.authorization, body });
         const reply = (status, out) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); };
         if (req.method === 'POST' && req.url === '/api/v1/memory/import:preview') return reply(200, body.items.length === MANY ? BIG_PREVIEW : PREVIEW);
-        if (req.method === 'POST' && req.url === '/api/v1/memory/import') return reply(...nextImport);
+        if (req.method === 'POST' && req.url === '/api/v1/memory/import') {
+            arrivals.emit('import');
+            if (hold) await hold;
+            if (nextImport[0] === 'html') { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end('<html>a proxy page</html>'); }
+            return reply(...nextImport);
+        }
         return reply(404, { code: 'memory.not_found' });
     });
     ai.listen(0, '127.0.0.1');
@@ -75,7 +83,11 @@ const PREVIEW = {
                 wrap: (body) => body, header: (title, subtitle) => '<h1>' + title + '</h1><p>' + subtitle + '</p>',
                 pill: (text) => text, flash: () => '', signIn: () => '',
                 form: formBody(),  // the site's own form parser (server/http/c4.js)
-                viewer: (req) => ({ owner: OWNER, other: OTHER })[req.get('cookie')] || null,
+                // 'owner-again' is the owner's second click: it says when it has reached the route.
+                viewer: (req) => {
+                    if (req.get('cookie') === 'owner-again') arrivals.emit('again');
+                    return ({ owner: OWNER, 'owner-again': OWNER, other: OTHER })[req.get('cookie')] || null;
+                },
                 sameOrigin: (req) => !req.get('origin') || req.get('origin') === 'http://' + req.get('host'),
             }));
             app.use((err, _req, res, _next) => { errors.push(err); if (!res.headersSent) res.status(500).end(); });
@@ -185,6 +197,57 @@ const PREVIEW = {
             r = await request(reviewPath, { form: { file_hash: HASH, keep: '0' } });
             assert.match(flash(r), /memory changed since the review/);
             assert.equal((await request(reviewPath)).status, 303);
+        });
+
+        await check('the same Keep selected sent again answers what the first kept, and the store is called once', async () => {
+            nextImport = [200, { imported: 2, created: 1, deduped: 0, skipped: 1, left: 1, conflicts: 1 }];
+            const kept = /Kept 2 notes \(1 new, 0 already there, 1 left out\)\. 1 to settle under Disagree\./;
+            // A resubmit after the first answer was lost: the review is done, so the answer is what it kept.
+            reviewPath = (await upload(request)).headers.get('location');
+            calls.length = 0;
+            assert.match(flash(await request(reviewPath, { form: { file_hash: HASH, keep: '0' } })), kept);
+            const again = await request(reviewPath, { form: { file_hash: HASH, keep: '0' } });
+            assert.equal(again.status, 303);
+            assert.match(flash(again), kept, 'not "import the file again" for a file that was kept');
+            assert.match(flash(await request(reviewPath, { form: { file_hash: HASH, action: 'discard' } })), kept);
+            assert.match(flash(await request(reviewPath)), kept, 'the review page answers what was kept');
+            assert.equal(imports().length, 1, 'one approval, one write');
+            assert.match(flash(await request(reviewPath, { who: 'other', form: { file_hash: HASH, keep: '0' } })), /no longer here/, 'never to another person');
+            // A double click: the second arrives while the store is still writing the first.
+            reviewPath = (await upload(request)).headers.get('location');
+            calls.length = 0;
+            let release;
+            hold = new Promise((resolve) => { release = resolve; });
+            const arrived = once(arrivals, 'import');
+            const first = request(reviewPath, { form: { file_hash: HASH, keep: '0' } });
+            await arrived;
+            const inRoute = once(arrivals, 'again');
+            const second = request(reviewPath, { who: 'owner-again', form: { file_hash: HASH, keep: '0' } });
+            await inRoute;
+            await new Promise(setImmediate);  // the second click's route has run up to where it waits; then the store answers
+            release();
+            hold = null;
+            const answers = await Promise.all([first, second]);
+            assert.deepEqual(answers.map((r) => r.status), [303, 303]);
+            for (const r of answers) assert.match(flash(r), kept);
+            assert.equal(imports().length, 1, 'the second click did not reach the store');
+        });
+
+        await check('a 200 that is not the store\'s receipt is not "0 kept": the review stays for a retry', async () => {
+            reviewPath = (await upload(request)).headers.get('location');
+            calls.length = 0;
+            nextImport = ['html'];
+            let r = await request(reviewPath, { form: { file_hash: HASH, keep: '0' } });
+            assert.match(flash(r), /not available right now/);
+            assert.doesNotMatch(flash(r), /Kept/);
+            assert.equal((await request(reviewPath)).status, 200, 'the review is still there');
+            // The same answer to the one-shot import (the switch off) is not "Imported 0 notes" either.
+            r = await upload(await site(false));
+            assert.match(flash(r), /not available right now/);
+            assert.doesNotMatch(flash(r), /Imported/);
+            nextImport = [200, { imported: 2, created: 1, deduped: 0, skipped: 1, left: 1, conflicts: 1 }];
+            r = await request(reviewPath, { form: { file_hash: HASH, keep: '0' } });
+            assert.match(flash(r), /Kept 2 notes/, 'the retry keeps it');
         });
 
         await check('Keep selected keeps a large file whose items are all ticked', async () => {
