@@ -256,6 +256,57 @@ const { createBenchPublisher } = require('../server/domain/bench-publisher');
             assert.strictEqual((await activeRows(f.subject)).length, 3);
         });
 
+        await check('stop-withdraws: a benchmark task stopped or cancelled lets go of its matrix\'s waiting cells, never hands its slot to them', async () => {
+            const sessionRows = (subject, session) => db.many("SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref->'bench'->>'session' = $2 ORDER BY created_at, id", [subject, session]);
+            const waitingOf = (subject, session) => db.value("SELECT COUNT(*)::int AS n FROM codes_bench_waiting WHERE subject = $1 AND session = $2 AND task_id IS NULL", [subject, session]).then(Number);
+            // Stop (the page, the API, the chat): five cells, three run and two wait; a second matrix waits behind it.
+            const s = t.network.addUser('bench-queue-stop');
+            await queue.admit({ subject: s.subject, project, via: 'service:bench', session: 'w1', cells: [1, 2, 3, 4, 5].map((n) => cell('w1', 'deepseek/a', n)) });
+            await queue.admit({ subject: s.subject, project, via: 'service:bench', session: 'w2', cells: [cell('w2', 'deepseek/b', 1)] });
+            const [stopping] = await activeRows(s.subject);
+            const stopped = await t.get(`/api/v1/tasks/${stopping.id}/stop`, { method: 'POST', bearer: owner(s), json: {} });
+            assert.strictEqual(stopped.status, 200, stopped.text);
+            assert.strictEqual(await waitingOf(s.subject, 'w1'), 0, 'the stopped matrix\'s waiting cells are withdrawn');
+            assert.strictEqual(await waitingOf(s.subject, 'w2'), 1, 'another matrix keeps its place');
+            await t.ctx.tasks.applyJob(await db.one('SELECT * FROM run_tasks WHERE id = $1', [stopping.id]), { id: stopping.job_id, state: 'cancelled' });
+            await queue.drain(s.subject);
+            assert.strictEqual((await sessionRows(s.subject, 'w1')).length, 3, 'no cell of the stopped matrix started');
+            assert.strictEqual((await sessionRows(s.subject, 'w2')).length, 1, 'the freed slot went to the other matrix');
+            assert.deepStrictEqual(await queue.counts(s.subject, 'w1'), { total: 3, running: 2, ended: 1, waiting: 0 });
+
+            // Cancel (a service's /tasks/:id/cancel): the same, before Run's cancelled event frees the slot.
+            const c = t.network.addUser('bench-queue-cancel');
+            await queue.admit({ subject: c.subject, project, via: 'service:bench', session: 'k1', cells: [1, 2, 3, 4].map((n) => cell('k1', 'deepseek/a', n)) });
+            const [cancelling] = await activeRows(c.subject);
+            const bench = t.network.mintService('svc:bench', 'openvibe.codes', ['codes.task.cancel']);
+            const cancelled = await fetch(`${t.base}/api/v1/tasks/${cancelling.id}/cancel`, { method: 'POST', headers: { Authorization: `Bearer ${bench}`, 'X-OV-Subject': c.subject, Accept: 'application/json' } });
+            assert.strictEqual(cancelled.status, 200, await cancelled.text());
+            await t.ctx.tasks.applyJob(await db.one('SELECT * FROM run_tasks WHERE id = $1', [cancelling.id]), { id: cancelling.job_id, state: 'cancelled' });
+            await queue.drain(c.subject);
+            assert.strictEqual((await sessionRows(c.subject, 'k1')).length, 3, 'the cancelled matrix starts nothing more');
+            assert.strictEqual(await waitingOf(c.subject, 'k1'), 0);
+
+            // A hand-off in flight in another process when the stop lands: its cell is withdrawn, and the task it then
+            // makes is stopped at once.
+            const h = t.network.addUser('bench-queue-stop-inflight');
+            let release;
+            const gate = new Promise((resolve) => { release = resolve; });
+            let entered;
+            const inside = new Promise((resolve) => { entered = resolve; });
+            let calls = 0;
+            const gated = createBenchQueue({ store, log: quiet, tasks: { async start(o) { calls += 1; if (calls === 2) { entered(); await gate; } return t.ctx.tasks.start(o); }, stopTask: t.ctx.tasks.stopTask } });
+            const pending = gated.admit({ subject: h.subject, project, via: 'service:bench', session: 'f1', cells: [1, 2, 3, 4].map((n) => cell('f1', 'deepseek/a', n)) });
+            await inside;
+            const [running] = await sessionRows(h.subject, 'f1');
+            await t.ctx.tasks.stopTask(running);
+            release();
+            await pending;
+            assert.strictEqual(await waitingOf(h.subject, 'f1'), 0);
+            const rows = await sessionRows(h.subject, 'f1');
+            assert.strictEqual(rows.length, 2, 'the cells not yet started never started');
+            assert.deepStrictEqual(rows.filter((r) => ['queued', 'placed', 'running'].includes(r.state)).map((r) => r.id), [], 'the task the in-flight hand-off made was stopped');
+        });
+
         await check('a benchmark run is published once, each of its tasks once, whichever process sees the last end', async () => {
             const posts = [];
             const fetchImpl = async (url, init) => {

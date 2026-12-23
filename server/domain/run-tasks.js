@@ -11,6 +11,7 @@
  *     afterEnd(taskId)                            → the engine's decision after an attempt ended
  *     continueTask(row, { note, agent })          → the next attempt now (a switch when an agent is named)
  *     stopTask(row)                               → stop the running attempt; nothing carries it on
+ *     withdrawBench(row)                          → a stopped benchmark task's matrix lets go of its waiting cells
  *     latestProject(subject)                      → the project of the person's latest task, or null
  *     present(row)                                → codes.task@1
  *   TERMINAL, STATE_LABEL, STALE_MS
@@ -1480,6 +1481,9 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
      */
     async function stopTask(row) {
         if (!row || !row.id) return { error: 'no such task' };
+        // A benchmark task stopped on purpose stops its matrix: the cells still waiting for a slot are withdrawn first,
+        // so the slot this stop frees never starts another task of it (plan 276).
+        await withdrawBench(row);
         const attempts = await attemptStore.list(row.id);
         const running = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
         if (row.job_id && !TERMINAL.has(row.state)) {
@@ -1502,6 +1506,17 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         if (prBindings?.stopWake) await prBindings.stopWake(row.id);
         if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
         return { row: stopped.row, attempt: running || null };
+    }
+
+    /**
+     * The person stopped or cancelled this benchmark task: the cells of its matrix that have not started are withdrawn
+     * (bench-queue slots.withdraw). Nothing for a task that is not a benchmark's. → how many were withdrawn.
+     */
+    async function withdrawBench(row) {
+        const ref = asObject(row && row.actor_ref);
+        const session = ref && ref.bench && typeof ref.bench === 'object' ? ref.bench.session : null;
+        if (!row || !row.subject || session == null || session === '') return 0;
+        return store.tx(() => benchSlots.withdraw(db, row.subject, session));
     }
 
     async function latestProject(subject) {
@@ -1533,7 +1548,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     return {
-        start, attachWakeJob, rejectWake, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
+        start, attachWakeJob, rejectWake, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, withdrawBench, proof: taskProof,
         latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,

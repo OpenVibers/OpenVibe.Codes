@@ -10,6 +10,7 @@
  *   counts(subject, session) → { total, running, ended, waiting } of one matrix
  *   drain(subject) → rows started    (also run on every benchmark task's end, and from a sweep for every waiting person)
  *   waiting(subject) → how many cells are waiting
+ *   slots.withdraw(db, subject, session) → a stopped or cancelled task's matrix lets go of its cells not yet started
  *
  * The slots are one durable reservation shared by every Codes process and every path that makes a benchmark task live:
  * the person's lock (a transaction-scoped advisory lock, slots.lock) is held while the live benchmark tasks and the
@@ -49,6 +50,17 @@ async function active(db, subject) {
 
 /** Cells not yet started: waiting, or claimed by a hand-off that has not made the task yet. */
 const NOT_STARTED = `w.task_id IS NULL AND NOT EXISTS (SELECT 1 FROM run_tasks r WHERE r.subject = w.subject AND r.idempotency_key = 'bench:' || w.id)`;
+
+/**
+ * The person stopped or cancelled a task of this matrix: its cells that have not started are withdrawn, under the
+ * person's lock, so none of them takes the slot the stopped task frees. A hand-off in flight whose task does not exist
+ * yet loses its row, and its worker stops the task it then makes. → how many cells were withdrawn.
+ */
+async function withdraw(db, subject, session) {
+    await lock(db, subject);
+    return Number(await db.value(`WITH gone AS (DELETE FROM codes_bench_waiting w WHERE w.subject = $1 AND w.session = $2 AND ${NOT_STARTED} RETURNING 1)
+        SELECT COUNT(*)::int AS n FROM gone`, [subject, String(session)]));
+}
 
 function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, claimMs = CLAIM_MS }) {
     const db = store.db;
@@ -217,4 +229,4 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
     return { admit, replay, counts, drain, drainAll, onTaskEnded, waiting, active: (subject) => active(db, subject), limit };
 }
 
-module.exports = { createBenchQueue, ACTIVE_LIMIT, CLAIM_MS, slots: { lock, active, limit: ACTIVE_LIMIT } };
+module.exports = { createBenchQueue, ACTIVE_LIMIT, CLAIM_MS, slots: { lock, active, withdraw, limit: ACTIVE_LIMIT } };

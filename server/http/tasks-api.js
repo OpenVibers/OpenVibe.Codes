@@ -1010,6 +1010,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
     r.post('/tasks/:id/cancel', guard('codes.task.cancel'), actorLimits.budget('codes.task.start'), async (req, res) => {
         let row = await mine(req);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
+        // A benchmark task cancelled cancels its matrix: the cells still waiting never take its slot (plan 276).
+        await taskStore.withdrawBench(row);
         if (row.job_id && !TERMINAL.has(row.state)) {
             try { await run.cancel(row.job_id, taskStore.who(row)); } catch (e) { log.warn(`[Codes] cancel ${row.id}: ${e.message}`); }
             row = await taskStore.refresh(row, { force: true });
