@@ -31,7 +31,8 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
                                        actor's own home, its Locker key, and says what is ready and what is left
   openvibe-codes doctor [--profile <actor>]   every agent here: installed, signed in, ready, and the one command that
                                        fixes what is missing
-  openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root)
+  openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root),
+                                       beside any copy a running job uses
   openvibe-codes upgrade <agent…> [--to <version>]   a new version beside the old one, checked with no keys, then
                                        switched in one step: jobs already running keep the version they started on
   openvibe-codes login <agent> [--profile <actor>]   the agent's own sign-in, kept in that actor's homes
