@@ -128,6 +128,31 @@ const ON = { CODES_TASK_BRIDGE_ENABLED: '1', CODES_TASK_BRIDGE_SECRET: SECRET };
             assert.deepEqual(await bridge.submit(EVE, lease.id, { claim: lease.claim, revision: 2, status: 'completed', evidence, request_id: 'eve-t9' }), { id: lease.id, state: 'completed', revision: 2 });
         });
 
+        await check('allowed_paths are relative: no .. behind whitespace or a backslash, no /, ~ or drive', async () => {
+            for (const p of [' ../etc', '\t..', 'server/.. ', '..\\..\\x', 'a\\..', '/etc', '\\\\host\\share', '~/.ssh', 'C:\\x', 'c:x', 'a/.../b', 'a\u0000b']) {
+                await assert.rejects(bridge.add(ADA, { kind: 'build', role: 'r', instruction: 'x', allowed_paths: [p] }), { code: 'bridge.invalid' }, JSON.stringify(p));
+            }
+            const { task } = await bridge.add(ADA, { kind: 'build', role: 'r', instruction: 'x', allowed_paths: [' server/ ', 'a/..b', '.github/x', 'docs/./y'] });
+            assert.deepEqual((await testdb.db.one('SELECT allowed_paths FROM codes_bridge_tasks WHERE id = $1', [task.id])).allowed_paths, ['server/', 'a/..b', '.github/x', 'docs/./y']);
+            await assert.rejects(bridge.add(ADA, { kind: ['build'], role: 'r', instruction: 'x' }), { code: 'bridge.invalid' }, 'a kind is a string');
+        });
+
+        await check('text with a NUL or a lone surrogate is kept cleaned, never a 500; a summary or note too long is refused, never dropped', async () => {
+            const who = 'usr_01JF000000000000000000000F';
+            const { task } = await bridge.add(who, { kind: 'build', role: 'r\u0000', instruction: 'a\u0000b\ud800' });
+            assert.deepEqual(await testdb.db.one('SELECT role, instruction FROM codes_bridge_tasks WHERE id = $1', [task.id]), { role: 'r', instruction: 'ab\ufffd' });
+            const [l] = (await bridge.claim(who, { request_id: 'f-c1' })).leases;
+            const evidence = { model: 'm\u0000', run_ref: 'r' };
+            await assert.rejects(bridge.progress(who, l.id, { claim: l.claim, revision: 1, note: 'n'.repeat(401), request_id: 'f-p1' }), { code: 'bridge.invalid' });
+            await assert.rejects(bridge.progress(who, l.id, { claim: l.claim, revision: 1, note: 42, request_id: 'f-p2' }), { code: 'bridge.invalid' });
+            await bridge.progress(who, l.id, { claim: l.claim, revision: 1, note: 'half\u0000way', request_id: 'f-p3' });
+            await assert.rejects(bridge.submit(who, l.id, { claim: l.claim, revision: 1, status: 'completed', summary: 's'.repeat(2001), evidence, request_id: 'f-s1' }), { code: 'bridge.invalid' });
+            assert.equal((await testdb.db.one('SELECT state FROM codes_bridge_tasks WHERE id = $1', [task.id])).state, 'claimed', 'a refused result changes nothing');
+            await bridge.submit(who, l.id, { claim: l.claim, revision: 1, status: 'completed', summary: 'done\u0000 \udc00', evidence, request_id: 'f-s2' });
+            const [done] = (await bridge.list(who)).history;
+            assert.deepEqual([done.progress, done.result.summary, done.result.evidence.model], ['halfway', 'done \ufffd', 'm']);
+        });
+
         await check('switched on without its secret, every bridge route answers 503', async () => {
             const app = express();
             app.use('/api/v1', createTaskBridgeApi({ config: { taskBridge: { enabled: true, secret: '' }, baseUrl: 'http://127.0.0.1' }, keys: null, bridge, actorLimits: null, log: { info() {}, warn() {} } }));
@@ -167,6 +192,11 @@ const ON = { CODES_TASK_BRIDGE_ENABLED: '1', CODES_TASK_BRIDGE_SECRET: SECRET };
             assert.deepEqual(Object.keys(n.json().notices[0]).sort(), ['id', 'kind']);
             assert.ok(!n.text.includes('Secret plan'));
             assert.equal((await api('GET', '/notices', bo)).json().notices.length, 0);
+        });
+
+        await check('the largest task its limits allow is queued, not refused by its size', async () => {
+            const r = await api('POST', '/tasks', di, { kind: 'build', role: '字'.repeat(80), instruction: '字'.repeat(8000), allowed_paths: Array.from({ length: 50 }, (_, i) => `${i}/`.padEnd(300, '字')) });
+            assert.equal(r.status, 201, r.text.slice(0, 200));
         });
 
         let leases = [];

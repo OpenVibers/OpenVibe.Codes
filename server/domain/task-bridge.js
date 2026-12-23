@@ -35,7 +35,32 @@ const CURSOR = /^(\d{1,16})\.(brt_[0-9A-HJKMNP-TV-Z]{26})$/;
 
 const hash = (claim) => crypto.createHash('sha256').update(String(claim || '')).digest('hex');
 const bad = (code, message, status = 422) => Object.assign(new Error(message), { status, code });
-const short = (v, max) => (typeof v === 'string' && v.trim() && v.trim().length <= max ? v.trim() : null);
+/** Text PostgreSQL keeps: text and jsonb refuse a NUL, jsonb refuses a lone surrogate (either would be a 500 on every retry). */
+const storable = (v) => v.toWellFormed().replace(/\u0000/g, '');
+const short = (v, max) => {
+    if (typeof v !== 'string') return null;
+    const s = storable(v).trim();
+    return s && s.length <= max ? s : null;
+};
+/** Optional text: absent or blank is null; anything else is text of at most max characters or refused, never dropped. */
+const optional = (v, max, field) => {
+    if (v == null) return null;
+    const s = typeof v === 'string' ? storable(v).trim() : null;
+    if (s === null || s.length > max) throw bad('bridge.invalid', `${field}: text of up to ${max} characters`);
+    return s || null;
+};
+/**
+ * One allowed path, trimmed, or null: relative to the workspace (not /, \\, ~ or a drive like C:), no control
+ * character, and no segment (split on / or \\) that is only dots and spaces with two or more dots (.., '.. ', ...).
+ */
+const relativePath = (p) => {
+    if (typeof p !== 'string') return null;
+    const s = p.trim();
+    if (!s || s.length > 300 || /[\u0000-\u001f\u007f]/.test(s)) return null;
+    if (/^[/\\~]/.test(s) || /^[A-Za-z]:/.test(s)) return null;
+    if (s.split(/[/\\]/).some((seg) => /^[. ]*\.[. ]*\.[. ]*$/.test(seg))) return null;
+    return s;
+};
 /** A revision is the integer a claim was issued at: never a string, a float, null or a boolean. */
 const revisionOf = (v) => (Number.isInteger(v) && v >= 1 ? v : null);
 
@@ -63,12 +88,13 @@ function createTaskBridge({ store, now = () => Date.now(), secret = '' }) {
         WHERE subject = $1 AND state = 'claimed' AND lease_expires_at <= $2`, [subject, now()]);
 
     async function add(subject, b = {}) {
-        const kind = KIND.test(String(b.kind || '')) ? b.kind : null;
+        const kind = typeof b.kind === 'string' && KIND.test(b.kind) ? b.kind : null;
         const role = short(b.role, 80);
         const instruction = short(b.instruction, 8000);
         const paths = Array.isArray(b.allowed_paths) ? b.allowed_paths : [];
         if (!kind || !role || !instruction) throw bad('bridge.invalid', 'kind (a-z, 0-9, -), role (80) and instruction (8000) are needed');
-        if (paths.length > 50 || paths.some((p) => !short(p, 300) || /(^|\/)\.\.(\/|$)/.test(p))) throw bad('bridge.invalid', 'allowed_paths: up to 50 relative paths, no ..');
+        const allowed = paths.map(relativePath);
+        if (paths.length > 50 || allowed.some((p) => p === null)) throw bad('bridge.invalid', 'allowed_paths: up to 50 relative paths, no ..');
         const key = b.idempotency_key == null ? null : (REQUEST.test(String(b.idempotency_key)) ? String(b.idempotency_key) : undefined);
         if (key === undefined) throw bad('bridge.invalid', 'idempotency_key: 1-100 of A-Z a-z 0-9 . _ : -');
         // Counted and inserted under the owner's lock: two admissions at MAX_OPEN - 1 never both get in.
@@ -82,7 +108,7 @@ function createTaskBridge({ store, now = () => Date.now(), secret = '' }) {
             if (open >= MAX_OPEN) throw bad('bridge.full', `at most ${MAX_OPEN} open tasks`, 409);
             const id = store.newId('brt');
             const row = await db.one(`INSERT INTO codes_bridge_tasks (id, subject, kind, role, instruction, allowed_paths, idempotency_key, created_at, updated_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8) RETURNING *`, [id, subject, kind, role, instruction, JSON.stringify(paths.map((p) => p.trim())), key, now()]);
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8) RETURNING *`, [id, subject, kind, role, instruction, JSON.stringify(allowed), key, now()]);
             return { task: present(row), created: true };
         });
     }
@@ -201,7 +227,7 @@ function createTaskBridge({ store, now = () => Date.now(), secret = '' }) {
     async function progress(subject, id, b = {}) {
         return await once(subject, b.request_id, `progress:${id}`, async () => {
             const row = await held(subject, id, b.claim, b.revision);
-            const note = b.note == null ? null : short(b.note, 400);
+            const note = optional(b.note, 400, 'note');
             const until = now() + LEASE_MS;
             await onHeld(row, 'lease_expires_at = $5, progress = COALESCE($6, progress), updated_at = $7', [until, note, now()]);
             return { id, revision: row.revision, lease_expires_at: iso(until) };
@@ -215,7 +241,7 @@ function createTaskBridge({ store, now = () => Date.now(), secret = '' }) {
             const evidence = { model: short(e.model, 120), effort: e.effort == null ? null : short(e.effort, 20), run_ref: short(e.run_ref, 300) };
             if (!STATUSES.has(b.status)) throw bad('bridge.invalid', 'status: completed, unverified or blocked');
             if (!evidence.model || !evidence.run_ref || (e.effort != null && !evidence.effort)) throw bad('bridge.invalid', 'evidence needs model and run_ref (effort optional)');
-            const result = { status: b.status, summary: short(b.summary, 2000), evidence, revision: row.revision, at: iso(now()) };
+            const result = { status: b.status, summary: optional(b.summary, 2000, 'summary'), evidence, revision: row.revision, at: iso(now()) };
             await onHeld(row, 'state = $5, result = $6, claim_hash = NULL, lease_expires_at = NULL, updated_at = $7', [b.status, JSON.stringify(result), now()]);
             return { id, state: b.status, revision: row.revision };
         });
