@@ -128,13 +128,19 @@ const ON = { CODES_TASK_BRIDGE_ENABLED: '1', CODES_TASK_BRIDGE_SECRET: SECRET };
             assert.deepEqual(await bridge.submit(EVE, lease.id, { claim: lease.claim, revision: 2, status: 'completed', evidence, request_id: 'eve-t9' }), { id: lease.id, state: 'completed', revision: 2 });
         });
 
-        await check('allowed_paths are relative: no .. behind whitespace or a backslash, no /, ~ or drive', async () => {
+        await check('allowed_paths are relative: no .. behind whitespace or a backslash, no /, ~ or drive, no lone surrogate', async () => {
             for (const p of [' ../etc', '\t..', 'server/.. ', '..\\..\\x', 'a\\..', '/etc', '\\\\host\\share', '~/.ssh', 'C:\\x', 'c:x', 'a/.../b', 'a\u0000b']) {
                 await assert.rejects(bridge.add(ADA, { kind: 'build', role: 'r', instruction: 'x', allowed_paths: [p] }), { code: 'bridge.invalid' }, JSON.stringify(p));
             }
             const { task } = await bridge.add(ADA, { kind: 'build', role: 'r', instruction: 'x', allowed_paths: [' server/ ', 'a/..b', '.github/x', 'docs/./y'] });
             assert.deepEqual((await testdb.db.one('SELECT allowed_paths FROM codes_bridge_tasks WHERE id = $1', [task.id])).allowed_paths, ['server/', 'a/..b', '.github/x', 'docs/./y']);
             await assert.rejects(bridge.add(ADA, { kind: ['build'], role: 'r', instruction: 'x' }), { code: 'bridge.invalid' }, 'a kind is a string');
+            // A lone surrogate is refused (422), never a 500 from jsonb on every retry.
+            for (const p of ['src/\ud800', '\udc00x', 'a/\udfff/b']) {
+                await assert.rejects(bridge.add(ADA, { kind: 'build', role: 'r', instruction: 'x', allowed_paths: ['ok/', p] }), { code: 'bridge.invalid' }, JSON.stringify(p));
+            }
+            const paired = await bridge.add(ADA, { kind: 'build', role: 'r', instruction: 'x', allowed_paths: ['docs/\ud83d\ude00/'] });
+            assert.deepEqual((await testdb.db.one('SELECT allowed_paths FROM codes_bridge_tasks WHERE id = $1', [paired.task.id])).allowed_paths, ['docs/\ud83d\ude00/'], 'a paired surrogate is a real character');
         });
 
         await check('text with a NUL or a lone surrogate is kept cleaned, never a 500; a summary or note too long is refused, never dropped', async () => {

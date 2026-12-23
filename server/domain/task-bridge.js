@@ -51,12 +51,13 @@ const optional = (v, max, field) => {
 };
 /**
  * One allowed path, trimmed, or null: relative to the workspace (not /, \\, ~ or a drive like C:), no control
- * character, and no segment (split on / or \\) that is only dots and spaces with two or more dots (.., '.. ', ...).
+ * character, no lone surrogate (jsonb refuses one, so it would be a 500 on every retry; a path is refused, never
+ * rewritten), and no segment (split on / or \\) that is only dots and spaces with two or more dots (.., '.. ', ...).
  */
 const relativePath = (p) => {
     if (typeof p !== 'string') return null;
     const s = p.trim();
-    if (!s || s.length > 300 || /[\u0000-\u001f\u007f]/.test(s)) return null;
+    if (!s || s.length > 300 || /[\u0000-\u001f\u007f]/.test(s) || !s.isWellFormed()) return null;
     if (/^[/\\~]/.test(s) || /^[A-Za-z]:/.test(s)) return null;
     if (s.split(/[/\\]/).some((seg) => /^[. ]*\.[. ]*\.[. ]*$/.test(seg))) return null;
     return s;
