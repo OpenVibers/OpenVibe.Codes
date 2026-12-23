@@ -208,7 +208,10 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             // The machine's newest report, compared as times: a driver's Date and an ISO string do not compare as text.
             const reported = iso(row.reported_at);
             if (reported && (!machine.reported_at || Date.parse(reported) > Date.parse(machine.reported_at))) machine.reported_at = reported;
-            const job = lastBy.get(`${row.machine}\0${row.agent}`);
+            // An attempt names its machine by the Bot device id or by the Network node id (a conductor's pin): either
+            // is this machine, and the newer job of the two is its last.
+            const job = [lastBy.get(`${row.machine}\0${row.agent}`), row.node_id ? lastBy.get(`${row.node_id}\0${row.agent}`) : null]
+                .filter(Boolean).sort((x, y) => Date.parse(iso(y.finished_at)) - Date.parse(iso(x.finished_at)))[0] || null;
             const lastJob = job ? {
                 task_id: job.task_id, job_id: job.job_id || null, state: job.state, finished_at: iso(job.finished_at),
             } : null;

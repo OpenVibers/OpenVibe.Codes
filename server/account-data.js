@@ -14,6 +14,7 @@
  * - the placement counts learned about their tasks (placement_outcomes, A1): option keys and weights, never text;
  * - their conductor's turns (codes_conductor_messages, C9b) and the approvals it asked them (codes_approvals);
  * - the events Codes sent about them (codes_outbox);
+ * - the last job their tasks finished on each of their machines, per agent (codes_machine_last_jobs): ids and times;
  * - telemetry samples that name them: the SDK covers telemetry_samples itself (telemetry.json, then subject NULL).
  *
  * Export carries the tasks whole, and the task-keyed rows as session-lines.json, attempts.json and proof.json.
@@ -69,6 +70,14 @@ const TABLES = [
     // What each of the person's machines reported with its heartbeat (Codes C9c): labels, numbers and times only, no
     // key, token or account name. Theirs to export and to erase.
     { table: 'codes_machine_fleet', subject: 'subject', file: 'fleet.json', order: 'machine', columns: ['machine', 'node_id', 'name', 'agent', 'installed', 'signed_in', 'windows', 'online', 'reported_at', 'updated_at'] },
+    // The last job the person's tasks finished on each of their machines, per agent (Codes plan 49): ids, state and
+    // times only. Theirs to export. Erased in extraErase right after their tasks: a job ending at the same moment
+    // reads its task FOR SHARE, so it either finds no task or its row is already there to erase.
+    {
+        table: 'codes_machine_last_jobs', subject: 'subject', file: 'machine-last-jobs.json', order: 'finished_at',
+        columns: ['machine', 'agent', 'task_id', 'job_id', 'state', 'finished_at', 'updated_at'],
+        erase: { keep: 'erased by the service extraErase after the tasks it points at' },
+    },
     // The token itself is never stored; its jti is an internal handle and stays out of the export.
     { table: 'codes_run_tokens', subject: 'subject', file: 'run-tokens.json', order: 'created_at', columns: ['id', 'task_id', 'attempt_id', 'provider', 'expires_at', 'created_at'] },
     { table: 'codes_outbox', subject: 'subject', file: 'events-sent.json', order: 'created_at', columns: ['event_id', 'topic', 'created_at', 'published_at'] },
@@ -154,6 +163,8 @@ function create({ db, log = console }) {
             }
             delete retained.run_tasks;
             add(erased, 'run_tasks', await t.exec('DELETE FROM run_tasks WHERE subject = ANY($1::text[])', [subjects]));
+            delete retained.codes_machine_last_jobs;
+            add(erased, 'codes_machine_last_jobs', await t.exec('DELETE FROM codes_machine_last_jobs WHERE subject = ANY($1::text[])', [subjects]));
             // The person's own skills, their versions (ON DELETE CASCADE) and the share rows of those records.
             const skills = await t.many('SELECT id FROM codes_skills WHERE owner_subject = ANY($1::text[])', [subjects]);
             if (skills.length) {

@@ -45,7 +45,7 @@ function readiness(rows) {
         let info;
         switch (row.state) {
             case 'ok': info = { state: 'ok', badge: used ? `${used}% used` : 'Ready', desc: (where ? `Signed in on ${where}` : 'Signed in on your machine') + last, ready: true }; break;
-            case 'low': info = { state: 'warn', badge: `${used}% used`, desc: 'Nearly at its limit', ready: true }; break;
+            case 'low': info = { state: 'warn', badge: `${used}% used`, desc: `Nearly at its limit${last}`, ready: true }; break;
             case 'limited': info = { state: 'bad', badge: 'Full', desc: 'Its usage window is spent for now', ready: false }; break;
             case 'empty': info = { state: 'bad', badge: 'Out of credit', desc: 'Its balance is nearly gone', ready: false }; break;
             case 'login': info = { state: 'bad', badge: 'Sign in', desc: 'Installed, not signed in', href: setupHref, hrefLabel: 'Sign in', ready: false }; break;

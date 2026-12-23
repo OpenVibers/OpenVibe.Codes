@@ -210,6 +210,61 @@ const answer = (doc) => ({ ok: true, status: 200, json: async () => doc });
             assert.equal(new Date(old.finished_at).toISOString(), '2026-10-30T11:30:00.000Z', 'an older ending never replaces the newer job');
         });
 
+        await check('a last job that cannot be written is a log line: the attempt still ends, and so does the caller\'s transaction', async () => {
+            const warned = [];
+            const attempts = createAttempts({ store, log: { warn: (m) => warned.push(String(m)) }, harnesses: { get: () => null } });
+            const task = 'tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2D4';
+            await store.db.exec(`INSERT INTO run_tasks (id, subject, project_id, repo, prompt, agent, state, machine, created_at, updated_at)
+                VALUES ($1, $2, 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', 'https://github.com/a/b', 'fix it', 'codex', 'running', 'dev_ada_laptop', 1, 2)`, [task, SUBJECT]);
+            await store.db.exec(`INSERT INTO codes_attempts (id, task_id, n, agent, machine, job_id, state)
+                VALUES ('att_D4', $1, 1, 'codex', 'dev_ada_laptop', 'job_D', 'running')`, [task]);
+            // The write fails the way a real one does: the table is not there.
+            await store.db.exec('ALTER TABLE codes_machine_last_jobs RENAME TO codes_machine_last_jobs_away');
+            try {
+                // As recordState calls it: inside a transaction that writes the task after the attempt.
+                await store.tx(async () => {
+                    const row = await attempts.end('att_D4', { state: 'done', finished_at: '2026-10-30T11:50:00Z' });
+                    assert.equal(row.state, 'done');
+                    await store.db.exec("UPDATE run_tasks SET state = 'succeeded' WHERE id = $1", [task]);
+                });
+            } finally {
+                await store.db.exec('ALTER TABLE codes_machine_last_jobs_away RENAME TO codes_machine_last_jobs');
+            }
+            assert.equal((await store.db.one("SELECT state FROM codes_attempts WHERE id = 'att_D4'")).state, 'done', 'the attempt ended');
+            assert.equal((await store.db.one('SELECT state FROM run_tasks WHERE id = $1', [task])).state, 'succeeded', 'the transaction was not aborted');
+            assert.equal(warned.length, 1, warned.join('\n'));
+            assert.match(warned[0], /last job of attempt att_D4 was not recorded/);
+            const kept = await store.db.one("SELECT task_id FROM codes_machine_last_jobs WHERE subject = $1 AND machine = 'dev_ada_laptop' AND agent = 'codex'", [SUBJECT]);
+            assert.equal(kept.task_id, 'tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2B2', 'the last job written before is kept');
+        });
+
+        await check('a job on the machine by its Network node id is that machine\'s last job too', async () => {
+            const attempts = createAttempts({ store, harnesses: { get: () => null } });
+            const task = 'tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2E5';
+            await store.db.exec(`INSERT INTO run_tasks (id, subject, project_id, repo, prompt, agent, state, machine, created_at, updated_at)
+                VALUES ($1, $2, 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', 'https://github.com/a/b', 'fix it', 'opencode', 'running', 'lnk_ada', 1, 2)`, [task, SUBJECT]);
+            await store.db.exec(`INSERT INTO codes_attempts (id, task_id, n, agent, machine, job_id, state)
+                VALUES ('att_E5', $1, 1, 'opencode', 'lnk_ada', 'job_E', 'running')`, [task]);
+            await attempts.end('att_E5', { state: 'done', finished_at: '2026-10-30T11:55:00Z' });
+            const laptop = (await createFleet({ config: {}, store, log, now: () => NOW }).latest(SUBJECT)).machines.find((m) => m.id === 'dev_ada_laptop');
+            assert.equal(laptop.node_id, 'lnk_ada');
+            const opencode = laptop.agents.find((a) => a.agent === 'opencode');
+            assert.equal(opencode.last_job.task_id, task, 'the newer job, written under the node id, is the last');
+            assert.equal(laptop.agents.find((a) => a.agent === 'codex').last_job.task_id, 'tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2B2', 'other agents keep theirs');
+        });
+
+        await check('Ready says the last job when the agent is nearly at its limit too', async () => {
+            const last_job = { task_id: 'tsk_x', job_id: null, state: 'failed', finished_at: '2026-10-30T11:45:00.000Z' };
+            const r = readiness([
+                { agent: 'codex', state: 'low', used: 84, machines: [], last_job },
+                { agent: 'opencode', state: 'ok', used: 0, machines: [], last_job },
+                { agent: 'command-code', state: 'low', used: 90, machines: [], last_job: null },
+            ]);
+            assert.equal(r.get('codex').desc, 'Nearly at its limit · last job failed 2026-10-30');
+            assert.equal(r.get('opencode').desc, 'Signed in on your machine · last job failed 2026-10-30');
+            assert.equal(r.get('command-code').desc, 'Nearly at its limit', 'no job, no words about one');
+        });
+
         await check('an expired session is said, not turned into an empty fleet', async () => {
             const fleet = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log, now: () => NOW, fetchImpl: async () => ({ ok: false, status: 401, json: async () => ({ detail: 'unauthorized' }) }) });
             await assert.rejects(fleet.refresh(SUBJECT, 'stale'), (e) => e.status === 401);
