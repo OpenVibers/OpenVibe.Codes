@@ -156,5 +156,25 @@ const sessionReads = (fetched) => fetched.filter((u) => u.includes('/session.jso
         assert.strictEqual(p.mounts[1].state, 'succeeded');
     });
 
+    await check('a session read back without its lines (deleted while it waited) is not drawn over the page', async () => {
+        const lines = [{ t: 'text', text: 'looked at the page' }, busyLine(4)];
+        const p = load({ lines, answers: [page([])] });
+        await p.settle();
+        await p.tick();
+        assert.strictEqual(p.mounts.length, 1, 'no picture came back: the page keeps its session');
+        assert.ok(!p.mounts[0].destroyed, 'the first view is not taken down');
+        assert.strictEqual(JSON.stringify(p.mounts[0].lines), JSON.stringify(lines), 'with the lines it drew');
+        assert.strictEqual(p.timers.length, 0, 'and with no busy picture left, nothing more is read');
+    });
+
+    await check('a busy picture that is gone (not signed) is no reason to draw the session again', async () => {
+        const lines = [{ t: 'text', text: 'looked at the page' }, busyLine(4)];
+        const gone = { t: 'tool_result', id: 'tool-1', ok: true, output: '' };
+        const p = load({ lines, answers: [page([{ t: 'text', text: 'looked at the page' }, gone])] });
+        await p.settle();
+        await p.tick();
+        assert.strictEqual(p.mounts.length, 1, 'nothing came back');
+    });
+
     done();
 })().catch((e) => { console.error(e && e.stack || e); process.exit(1); });

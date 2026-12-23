@@ -61,7 +61,17 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
     const warn = (msg) => { if (log && typeof log.warn === 'function') log.warn(msg); };
 
     async function call(method, apiUrl, subject, body, raw) {
-        const headers = { ...(await auth.authHeaders()), accept: 'application/json' };
+        // Codes' own token for Media comes from Network first: Network not answering, a 429 or a 5xx there is busy too,
+        // not a missing picture (and, like Media busy, holds back the next lookups instead of asking Network again).
+        let authHeaders;
+        try {
+            authHeaders = await auth.authHeaders();
+        } catch (e) {
+            const status = Number(e && e.status) || 0;
+            if (e && (e.retryable || status === 429 || status >= 500)) throw busyError(BUSY_DEFAULT_S, `Network gave no token for Media: ${String(e && e.message).slice(0, 120)}`);
+            throw e;
+        }
+        const headers = { ...authHeaders, accept: 'application/json' };
         if (subject) headers['x-ov-subject'] = String(subject);
         if (body != null) headers['content-type'] = 'application/json';
         const ctrl = new AbortController();
@@ -132,7 +142,15 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
         if (busyUntil > now()) throw busyError(Math.ceil((busyUntil - now()) / 1000));
         const ask = (async () => {
             try {
-                const r = await call('GET', `${base()}/${encodeURIComponent(id)}/download?ttl=${ttl}`, subject, null, true);
+                const download = `${base()}/${encodeURIComponent(id)}/download?ttl=${ttl}`;
+                let r;
+                try {
+                    r = await call('GET', download, subject, null, true);
+                } catch (e) {
+                    // A 401 is Codes' token, not the picture: call() dropped it, so ask once more with a new one.
+                    if (!(e && e.status === 401 && auth.invalidate)) throw e;
+                    r = await call('GET', download, subject, null, true);
+                }
                 if (!r || !r.url) return null;
                 keep(key, r);
                 return { url: r.url, expires_at: r.expires_at || null };

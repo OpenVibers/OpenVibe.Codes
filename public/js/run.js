@@ -189,6 +189,20 @@
     }
 
     /**
+     * Whether a picture that was busy has come back signed. A session read back with fewer busy pictures is not enough:
+     * one whose lines were deleted meanwhile (retention) has none, and drawing it would empty the page.
+     */
+    function cameBack(before, fresh) {
+        var busy = Object.create(null);
+        (before || []).forEach(function (l) {
+            (l && Array.isArray(l.attachments) ? l.attachments : []).forEach(function (a) { if (a && a.busy && !a.url && a.media) busy[a.media] = true; });
+        });
+        return (fresh || []).some(function (l) {
+            return (l && Array.isArray(l.attachments) ? l.attachments : []).some(function (a) { return a && a.url && !a.busy && busy[a.media] === true; });
+        });
+    }
+
+    /**
      * Every line of the session, page by page (500 lines a page), as the page drew them: session.json also carries
      * the stream's state and end lines, which the page leaves out (linesForRow). A session not read whole within
      * SESSION_PAGES pages, or one whose pages stop moving on, is null: a part of it is never drawn in place of it all.
@@ -214,7 +228,7 @@
             if (section.isConnected === false || section.dataset.agentUi === '1') return;
             readSession('/run/tasks/' + encodeURIComponent(id) + '/session.json', 0, [], SESSION_PAGES).then(function (fresh) {
                 if (!fresh || section.dataset.agentUi === '1') return;
-                if (busyPictures(fresh).n < busy.n) redraw(fresh);
+                if (cameBack(lines, fresh)) redraw(fresh);
                 whenPicturesFree(section, fresh, redraw, tries + 1);
             }).catch(function () { /* the session stays as it is */ });
         }, busy.wait * 1000);

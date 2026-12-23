@@ -110,6 +110,30 @@ const SHOT = { t: 'tool_result', id: 'tool-1', ok: true, output: '', attachments
         assert.strictEqual(downloads.length, 1);
     });
 
+    await check('the session\'s lines deleted while the page waits (retention): the page keeps what it drew', async () => {
+        downloads.length = 0;
+        skew += 600000;
+        answer = (n) => (n === 1 ? { status: 429, retryAfter: 4 } : { status: 200 });
+        const lines = await pageLines();
+        assert.strictEqual(lines[1].attachments[0].busy, true);
+        const p = loadRunPage({ task: TASK, lines, serve });
+        await p.flush();
+        assert.strictEqual(p.timers[0].ms, 4000);
+        const kept = await db.many('SELECT task_id, seq, kind, body FROM codes_session_lines WHERE task_id = $1 ORDER BY seq', [TASK]);
+        // The task finished long ago: the real retention pass deletes its lines while the page waits.
+        assert.ok(await t.ctx.sessions.retention.runOnce() >= 2, 'retention deleted the session\'s lines');
+        try {
+            skew += 4000;
+            await p.tick();
+            assert.ok(p.fetched.some((u) => u.includes('/session.json')), 'session.json was read again');
+            assert.strictEqual(p.mounts.length, 1, 'the empty session is not drawn');
+            assert.ok(!p.mounts[0].destroyed, 'the page\'s own view stays');
+            assert.strictEqual(p.mounts[0].lines.length, 2);
+        } finally {
+            for (const k of kept) await db.exec('INSERT INTO codes_session_lines (task_id, seq, at, kind, body) VALUES ($1, $2, now(), $3, $4::jsonb)', [k.task_id, k.seq, k.kind, JSON.stringify(k.body)]);
+        }
+    });
+
     Date.now = realNow;
     await t.close();
     await new Promise((r) => mediaServer.close(r));
