@@ -115,6 +115,61 @@ const BIN = { 'claude-code': 'claude', codex: 'codex', opencode: 'opencode', 'co
         assert.ok(events.some((e) => e.subtype === 'warning'));
     });
 
+    await check('a run cut off before its summary (its job killed) still names the agent that made its session', async () => {
+        // The server carries an interrupted attempt on in the same session (engine/chain.js detect: crash), with no
+        // agent named for an Auto task. The killed process never wrote its summary; only its journal is left.
+        const cut = fakeAgents();
+        // The stand-in agent starts and keeps working; it runs in its own process group, so it says where it is and
+        // the test stops it after the kill.
+        const pidFile = require('path').join(cut.dir, 'agent.pid');
+        require('fs').writeFileSync(require('path').join(cut.bin, 'claude'), `#!${process.execPath}
+require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cl-cut', model: 'fake-claude' }));
+setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+        const script = `const { createHarness } = require(${JSON.stringify(require.resolve('../harness'))});
+const { createStore } = require(${JSON.stringify(require.resolve('../harness/sessions'))});
+const env = JSON.parse(process.argv[1]);
+const h = createHarness({ env, store: createStore({ env }) });
+(async () => { for await (const e of h.run({ prompt: 'long work', agent: 'claude-code', cwd: process.argv[2], sandboxed: true, handoff: false })) {
+    if (e.type === 'system' && e.subtype === 'init') process.stdout.write('started ' + e.session_id + '\\n');
+} })();`;
+        const child = require('child_process').spawn(process.execPath, ['-e', script, JSON.stringify(cut.env), cut.work], { stdio: ['ignore', 'pipe', 'inherit'] });
+        const exited = new Promise((resolve) => child.on('exit', resolve));
+        const started = await new Promise((resolve, reject) => {
+            let seen = '';
+            child.stdout.on('data', (d) => { seen += d; const m = /started (\S+)/.exec(seen); if (m) resolve(m[1]); });
+            child.on('exit', () => reject(new Error(`the run ended before its agent started: ${seen}`)));
+        });
+        child.kill('SIGKILL');
+        await exited;
+        process.kill(Number(require('fs').readFileSync(pidFile, 'utf8')), 'SIGKILL');
+        const runs = require('path').join(cut.env.OPENVIBE_CODES_HOME, 'runs');
+        const files = require('fs').readdirSync(runs);
+        assert.ok(files.some((n) => n.endsWith('.jsonl')) && !files.some((n) => n.endsWith('.json')), 'only the journal is left');
+        // The kill may leave a half-written last line: the lines before it still count.
+        const journal = require('path').join(runs, files.find((n) => n.endsWith('.jsonl')));
+        require('fs').appendFileSync(journal, '{"type":"assistant","mess');
+        require('fs').rmSync(require('path').join(cut.bin, 'claude'));
+        const back = fakeAgents();
+        require('fs').copyFileSync(require('path').join(back.bin, 'claude'), require('path').join(cut.bin, 'claude'));
+        back.cleanup();
+        const again = harness(cut.env);
+        const seen = [];
+        for (const adapter of Object.values(again.adapters)) {
+            const start = adapter.start;
+            adapter.start = (t, ctx) => { seen.push({ agent: adapter.id, resume: t.resume || null }); return start.call(adapter, t, ctx); };
+        }
+        const events = await collect(again.run({ prompt: 'carry on', resume: started, ...opts, cwd: cut.work }));
+        assert.deepStrictEqual(seen, [{ agent: 'claude-code', resume: started }]);
+        assert.ok(!events.some((e) => e.subtype === 'warning'), 'no new session');
+        seen.length = 0;
+        const refused = await collect(again.run({ prompt: 'carry on', agent: 'codex', resume: started, ...opts, cwd: cut.work }));
+        assert.deepStrictEqual(seen, []);
+        assert.match(refused.find((e) => e.type === 'result').result, /Codex cannot continue that session: Claude Code made it/);
+        cut.cleanup();
+    });
+
     f.cleanup();
     done();
 })().catch((e) => { console.error(e); process.exit(1); });

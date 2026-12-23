@@ -296,8 +296,8 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
     }
 
     /**
-     * The agents this machine's own records say made a session: each kept run's attempts (agent and session) and an API
-     * agent's saved conversation. A record that cannot be read names no one; it never vouches for an agent.
+     * The agents this machine's own records say made a session: each kept run's attempts (agent and session), the journal
+     * of a run cut off before its summary, and an API agent's saved conversation. A record that cannot be read names no one; it never vouches for an agent.
      */
     function sessionOwners(id) {
         const owners = new Set();
@@ -305,6 +305,15 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
             for (const r of typeof store.listRuns === 'function' ? store.listRuns(OWNER_RUNS) : []) {
                 for (const a of Array.isArray(r && r.attempts) ? r.attempts : []) {
                     if (a && a.session_id === id && typeof a.agent === 'string') owners.add(a.agent);
+                }
+            }
+        } catch { /* unreadable: no one */ }
+        // A run cut off before its summary was written (the job killed at its time limit, the machine restarted) is the
+        // one the server carries on in the same session: its journal tags every event with the agent that made it.
+        try {
+            for (const events of typeof store.unsummarized === 'function' ? store.unsummarized(OWNER_RUNS) : []) {
+                for (const e of Array.isArray(events) ? events : []) {
+                    if (e && e.session_id === id && typeof e._agent === 'string') owners.add(e._agent);
                 }
             }
         } catch { /* unreadable: no one */ }
