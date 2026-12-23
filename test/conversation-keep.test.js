@@ -257,6 +257,26 @@ const NODE = 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N2';
             assert.strictEqual(back.headers.get('location'), `/tasks/${OLD}?kept=unarchived#kept`);
             assert.ok(!(await t.get(`/tasks/${OLD}`, { as: ada })).text.includes('id="kept"'), 'a plain visit says nothing');
         });
+
+        // kept-is-only-the-four: the answer's address names one of four answers; any other word, a name every object
+        // inherits included, opens the conversation as a plain visit, never an error page.
+        await check('kept-is-only-the-four', async () => {
+            for (const word of ['toString', 'constructor', '__proto__', 'hasOwnProperty', 'nonsense']) {
+                const page = await t.get(`/tasks/${OLD}?kept=${word}`, { as: ada });
+                assert.strictEqual(page.status, 200, `?kept=${word}: ${page.status}`);
+                assert.ok(!page.text.includes('id="kept"'), `?kept=${word} says nothing`);
+            }
+        });
+
+        // archived-row-is-here: on the archived list the rail marks its Archived row as the current page.
+        await check('archived-row-is-here', async () => {
+            await t.get(`/tasks/${OLD}/archive`, { as: ada, form: { archive: '1' } });
+            const list = rail((await t.get('/tasks?archived=1', { as: ada })).text);
+            assert.ok(/<a class="ovk-sidebar-item[^"]* is-here" href="\/tasks\?archived=1" aria-current="page"/.test(list), 'the Archived row is the current page');
+            const plain = rail((await t.get('/tasks', { as: ada })).text);
+            assert.ok(!/href="\/tasks\?archived=1" aria-current/.test(plain), 'and not on the plain task list');
+            await t.get(`/tasks/${OLD}/archive`, { as: ada, form: { archive: '0' } });
+        });
     } finally { await t.close(); }
     done();
 })().catch((e) => { console.error(e); process.exit(1); });

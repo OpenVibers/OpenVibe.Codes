@@ -101,7 +101,7 @@ function createC4Routes(ctx) {
         // size budget counts every stylesheet.
         const styles = [...(extra.index ? [] : ['kit.css']), ...(Array.isArray(extra.styles) ? extra.styles : [])];
         if (viewer(req) && ctx.chatShell && !extra.index) {
-            const here = '/' + (String(req.path || '/').split('/')[1] || '');
+            const here = extra.here || '/' + (String(req.path || '/').split('/')[1] || '');
             return ctx.chatShell(req, res, { title: title || 'Codes', body: String(body), css, scripts: ['js/c4.js', ...own], styles, sharedScripts: extra.sharedScripts, here });
         }
         const wantsScript = req.path === '/' || /^\/tasks\/tsk_/.test(req.path) || /^\/(agents|machines|conductor)/.test(req.path);
@@ -524,7 +524,8 @@ ${signedIn ? '' : `<section class="c4-reasons"><h2>Built for the way you work</h
         const search = `<form class="c4-search" method="get">${archived ? '<input type="hidden" name="archived" value="1">' : ''}<label for="task-search">Search your ${archived ? 'archived ' : ''}tasks</label><input id="task-search" name="q" value="${esc(q)}" placeholder="Search by task, project or agent"><button class="c4-button c4-button-light">Search</button></form>`;
         const lede = archived ? '<p class="c4-hint">Out of your list, not deleted. Open one and choose Unarchive, or write to it, to bring it back.</p>' : '';
         const content = `${header(archived ? 'Archived' : 'Tasks')}${viewer(req) ? `${lede}${search}${archived && !filtered.length && !q ? `<div class="c4-card">${kit.empty({ icon: 'task', title: 'Nothing archived', text: 'Archive a conversation from its panel to take it out of your list.', action: { href: '/', label: 'Back to your conversations' } })}</div>` : `${taskList}${more}`}` : signIn(req)}`;
-        page(req, res, archived ? 'Archived' : 'Tasks', wrap(content));
+        // The rail's Archived row is where this page is (chat.js railHtml): its address carries the filter.
+        page(req, res, archived ? 'Archived' : 'Tasks', wrap(content), archived ? { here: home } : {});
     });
 
     r.get('/tasks/:id', async (req, res) => {

@@ -584,7 +584,9 @@ function createChatRoutes(ctx) {
         unarchived: ['Back in your list.', 'archive', '1', 'Archive again'],
     };
     function keptTurn(req, row) {
-        const said = KEPT[String(req.query.kept || '')];
+        // Only the four answers: ?kept=toString (any name an object inherits) is not one, and must not break the page.
+        const key = String(req.query.kept || '');
+        const said = Object.hasOwn(KEPT, key) ? KEPT[key] : null;
         if (!said) return [];
         const [text, action, value, label] = said;
         return [thread.turn({ avatar: false, attrs: { id: 'kept', role: 'status' }, reply: thread.card({ tone: 'ok', text, form: { action: `/tasks/${encodeURIComponent(row.id)}/${action}`, buttons: [{ name: action, value, label, quiet: true }] } }) })];
