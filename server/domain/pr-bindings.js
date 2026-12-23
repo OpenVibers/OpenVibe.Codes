@@ -266,14 +266,18 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             await db.exec(`UPDATE pr_bindings SET wake_claim = wake_claim || '{"phase":"unknown","uncertain":true}'::jsonb
                 WHERE id = $1 AND wake_claim->>'lease' = $2`, [binding.id, claim.lease]);
         } else {
-            await store.tx(async () => {
+            const rejected = await store.tx(async () => {
                 const released = await db.maybe("UPDATE pr_bindings SET wake_claim = NULL WHERE id = $1 AND wake_claim->>'lease' = $2 RETURNING id",
                     [binding.id, claim.lease]);
-                if (released) {
-                    await db.exec('UPDATE pr_wake_deliveries SET settled = true WHERE wake_id = $1', [claim.id]);
-                    await tasks.rejectWake(claim.id, outcome, error);
-                }
+                if (!released) return null;
+                await db.exec('UPDATE pr_wake_deliveries SET settled = true WHERE wake_id = $1', [claim.id]);
+                return tasks.rejectWake(claim.id, outcome, error);
             });
+            // Outside the transaction, as for any task that could not start; the refusal itself is settled.
+            if (rejected && tasks.wakeRejected) {
+                try { await tasks.wakeRejected(rejected); }
+                catch (e) { log.warn(`[Codes] pr-follow ${binding.repo}#${binding.pr_number}: the refusal notice failed: ${String(e && e.message).slice(0, 200)}`); }
+            }
         }
     }
 
