@@ -102,11 +102,14 @@ function server(root, permission) {
 
     await check('within the folder: outside, .env, the deny list, and the sandbox has no files of its own', async () => {
         const root = repo();
+        const neighbor = path.join(path.dirname(root), path.basename(root) + '-outside.txt');
+        fs.writeFileSync(neighbor, 'ordinary fixture outside the job');
         const s = server(root, 'edit');
         try {
             await s.rpc('initialize', {});
             const out = async (code) => (await s.call('execute', { code })).json;
-            assert.match((await out("return await tools.read({ path: '../../etc/passwd' })")).error, /outside this job's folder/);
+            const outside = JSON.stringify(path.relative(root, neighbor));
+            assert.match((await out(`return await tools.read({ path: ${outside} })`)).error, /outside this job's folder/);
             assert.match((await out("return await tools.read({ path: '.env' })")).error, /\.env files are never read/);
             assert.ok(!JSON.stringify(await out("return await tools.ls({ path: '.' })")).includes('.env'), 'ls does not list it');
             assert.ok(!JSON.stringify(await out("return await tools.glob({ pattern: '**/*' })")).includes('.env'));
@@ -115,9 +118,9 @@ function server(root, permission) {
             assert.match((await out("return await tools.sh({ cmd: 'rm -rf src' })")).error, /rm -rf/);
             assert.match((await out("return await tools.sh({ cmd: 'cat .env' })")).error, /\.env/);
             assert.ok(fs.existsSync(path.join(root, 'src', 'a.js')), 'nothing was removed');
-            const own = await out("const fs = require('fs'); return fs.readFileSync('/etc/hostname', 'utf8')");
+            const own = await out(`const fs = require('fs'); return fs.readFileSync(${JSON.stringify(neighbor)}, 'utf8')`);
             assert.strictEqual(own.ok, false, 'the script cannot reach files itself');
-        } finally { s.close(); }
+        } finally { s.close(); fs.rmSync(neighbor, { force: true }); }
     });
 
     await check('read permission: read, grep, glob and ls only; files: no commands', async () => {
