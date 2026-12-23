@@ -11,9 +11,9 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { check, done } = require('./helpers/boot');
 const { isCreditExpiry, creditExpiryOf } = require('../engine/credit-expiry');
-const { probe, windowsOf, creditsOf } = require('../engine/logins');
+const { probe, probeWithUsage, windowsOf, creditsOf } = require('../engine/logins');
 const { createStore } = require('../server/db');
-const { createFleet, windowOf } = require('../server/domain/fleet');
+const { createFleet, windowOf, stateOf } = require('../server/domain/fleet');
 const { roomFor } = require('../engine/router');
 const { plan, createSpare } = require('../server/domain/spare');
 const { testDb } = require('./helpers/db');
@@ -191,6 +191,62 @@ const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_
         assert.deepEqual(decide({ kind: 'bonus', name: 'bonus', used: 5, limit: 5, expires_at: LATER }), { names: ['5h'], room: true, picks: 1 }, 'a spent credit with a real expiry still does not block the plan');
     });
 
+    // The Link and Bot pass only name, used, limit and resets_at to Codes: credit_expiry never reaches the fleet's dot,
+    // the router or the planner. So a credit an agent reports alone must still arrive as what it has used.
+    const viaBot = (w) => {
+        const o = { name: w.name };
+        for (const k of ['used', 'limit']) if (typeof w[k] === 'number') o[k] = w[k];
+        if (w.resets_at) o.resets_at = w.resets_at;
+        return o;
+    };
+    const atCodes = (windows) => {
+        const stored = windows.map(viaBot).map(windowOf).filter(Boolean);
+        const row = { installed: true, signed_in: true, windows: stored };
+        row.room = roomFor({ 'command-code': row }, 'command-code', NOW);
+        return { names: stored.map((w) => [w.name, w.pct, w.resets_at]), room: row.room, dot: stateOf(row), picks: plan({ settings: SETTINGS, tasks: [TASK], agents: [{ agent: 'command-code', signed_in: true, windows: stored }], now: NOW }).picks.length };
+    };
+
+    await check('credit-expiry::credits-only-budget: a spent credit an agent reports alone still stops the router and the dot', () => {
+        const spent = [
+            ['a spent trial with a reset field', { limits: [{ kind: 'trial', name: 'trial', used: 100, limit: 100, expires_at: SOON, resets_at: SOON }] }, 'trial'],
+            ['a spent credit with an expiry and no reset', { rate_limits: [{ name: 'monthly credit', used_percent: 100, total: 100, expires_at: LATER }] }, 'monthly credit'],
+            ['a spent promo as the one window', { window: { kind: 'promo', name: 'promo', used: 5, limit: 5, expires_at: SOON } }, 'promo'],
+        ];
+        for (const [what, login, name] of spent) {
+            const windows = windowsOf(login);
+            assert.deepEqual(windows.map((w) => [w.name, w.resets_at]), [[name, null]], `${what}: kept as what it has used, never with a reset`);
+            assert.deepEqual(atCodes(windows), { names: [[name, 100, null]], room: false, dot: 'limited', picks: 0 }, `${what}: no room, a red dot, nothing picked`);
+            assert.deepEqual(creditsOf(login).map((c) => c.name), [name], `${what}: still reported as its own expiry`);
+        }
+        const room = windowsOf({ limits: [{ kind: 'bonus', name: 'bonus', used: 2, limit: 10, expires_at: SOON }] });
+        assert.deepEqual(atCodes(room), { names: [['bonus', 20, null]], room: true, dot: 'ok', picks: 0 }, 'a credit with room leaves room, and its expiry is no reset to use up');
+        const withPlan = windowsOf({ limits: [{ kind: 'trial', name: 'trial', used: 100, limit: 100, expires_at: SOON }, { name: '5h', used: 30, limit: 100, resets_at: SOON }] });
+        assert.deepEqual(atCodes(withPlan).names.map(([n]) => n), ['5h'], 'beside a plan window a credit is never a window');
+        assert.equal(atCodes(withPlan).room, true, 'a spent credit does not block a plan window with room');
+        assert.deepEqual(windowsOf({ limits: [{ kind: 'credit', name: 'balance only', balance: 0, expires_at: SOON }] }), [], 'a credit that reports nothing used is no window, as before');
+    });
+
+    await check('credit-expiry::credits-only-upstream: the provider\'s plan windows replace a credit-only reading; an upstream that fails keeps it', async () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'credit-usage-'));
+        try {
+            fs.mkdirSync(path.join(home, '.commandcode'), { recursive: true });
+            fs.writeFileSync(path.join(home, '.commandcode', 'auth.json'), JSON.stringify({ apiKey: 'SECRET-key', limits: [{ kind: 'trial', name: 'trial', used: 100, limit: 100, expires_at: SOON }] }));
+            const read = (fetchImpl, n) => probeWithUsage({ home, env: { PATH: '' }, fetchImpl, now: () => NOW, cacheFile: path.join(home, `usage-${n}.json`) }).then((rows) => rows.find((r) => r.id === 'command-code'));
+            const ok = async (url) => ({ ok: true, status: 200, json: async () => (String(url).includes('/whoami') ? {} : { windowLimits: { fiveHour: { used: 30, cap: 100, resetAt: Date.parse(SOON) } } }) });
+            const fine = await read(ok, 1);
+            assert.deepEqual(fine.windows.map((w) => w.name), ['5h'], 'with a plan window from the provider the credit gives way');
+            assert.equal(atCodes(fine.windows).room, true);
+            for (const [n, bad] of [[2, async () => ({ ok: false, status: 503, json: async () => ({}) })], [3, async () => { throw Object.assign(new Error('slow'), { name: 'TimeoutError' }); }], [4, async () => ({ ok: true, status: 200, json: async () => 'not json' })]]) {
+                const row = await read(bad, n);
+                assert.deepEqual(row.windows.map((w) => w.name), ['trial'], `upstream ${n}: the spent credit stays`);
+                assert.deepEqual(atCodes(row.windows), { names: [['trial', 100, null]], room: false, dot: 'limited', picks: 0 }, `upstream ${n}: an upstream that failed is no room`);
+                assert.ok(!JSON.stringify(row).includes('SECRET') && !JSON.stringify(row).includes('credits_only'), 'never the key, nor the marker');
+            }
+        } finally {
+            fs.rmSync(home, { recursive: true, force: true });
+        }
+    });
+
     const testdb = await testDb();
     try {
         const store = createStore(testdb.db, { now: () => NOW });
@@ -211,6 +267,33 @@ const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_
             const meter = view.agents.find((a) => a.agent === 'command-code');
             assert.deepEqual(meter.windows.map((w) => [w.name, w.resets_at]), [['week', new Date(LATER).toISOString()]]);
             assert.equal(meter.take, false, 'nothing starts on the credit\'s expiry');
+        });
+
+        await check('credit-expiry::credits-only-fleet: Codes stores a spent credit an agent reports alone as full, and the view shows it', async () => {
+            const OTHER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2CF';
+            const trial = { kind: 'trial', name: 'trial', used: 100, limit: 100, expires_at: SOON, resets_at: SOON };
+            const own = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log: { warn() {} }, now: () => NOW, fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ machines: [
+                { id: 'dev_bo_laptop', node_id: 'lnk_bo', name: 'bo-laptop', online: true, fleet_at: new Date(NOW).toISOString(), fleet: [
+                    { agent: 'command-code', installed: true, signed_in: true, windows: [trial] },
+                    { agent: 'codex', installed: true, signed_in: true, windows: [trial, { name: '5h', used: 30, limit: 100, resets_at: SOON }] },
+                ] },
+            ] }) }) });
+            await own.refresh(OTHER, 'tok');
+            const rows = await own.agents(OTHER, null);
+            const cc = rows.find((r) => r.agent === 'command-code');
+            assert.deepEqual(cc.windows.map((w) => [w.name, w.pct, w.resets_at]), [['trial', 100, null]], 'what it has used, never its expiry or reset as a reset');
+            assert.equal(cc.state, 'limited', 'the dot is red, not "ok"');
+            const router = await own.forRouter(OTHER);
+            assert.equal(router['command-code'].room, false, 'the router gives it no job');
+            assert.equal(router.codex.room, true, 'beside a plan window with room the credit blocks nothing');
+            assert.deepEqual(rows.find((r) => r.agent === 'codex').windows.map((w) => w.name), ['5h']);
+            const raw = { agents: async () => [{ agent: 'command-code', name: 'Command Code', state: 'ok', signed_in: true, windows: [trial] }] };
+            const spare = createSpare({ store, fleet: raw, log: { warn() {}, info() {} }, now: () => NOW });
+            await spare.saveSettings(OTHER, { enabled: true });
+            await spare.add(OTHER, { prompt: 'Tidy the README', repo: 'OpenVibers/OpenVibe.Codes' });
+            const meter = (await spare.view(OTHER)).agents.find((a) => a.agent === 'command-code');
+            assert.deepEqual(meter.windows, [{ name: 'trial', used_pct: 100, resets_at: null }], 'the spare view shows it full, with no reset');
+            assert.equal(meter.take, false);
         });
     } finally {
         await testdb.close();

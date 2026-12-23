@@ -23,7 +23,7 @@
 const { roomFor, windowFull, FULL_PCT, MIN_BALANCE_USD } = require('../../engine/router');
 const { readBalances } = require('../../engine/balance');
 const { serviceAuth } = require('openvibe-contracts');
-const { isCreditExpiry } = require('../../engine/credit-expiry');
+const { isCreditExpiry, budgetOf } = require('../../engine/credit-expiry');
 
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const AGENT = /^[a-z0-9-]{1,40}$/;
@@ -57,6 +57,16 @@ function windowOf(w) {
     const name = str(w.name ?? w.label ?? w.id ?? w.window, 40);
     if (name == null && used == null && limit == null && pct == null) return null;
     return { name: name || 'window', used, limit, pct: pct == null ? null : Math.round(pct), resets_at: iso(w.resets_at ?? w.reset_at ?? w.resets) };
+}
+
+/**
+ * The windows an agent reported, as stored: its plan windows; or, when it reported no plan window, its credits as the
+ * budget they are (what each has used, no reset), so a spent credit still reads as full and never as "no limit".
+ */
+function windowsOfEntry(list) {
+    const items = Array.isArray(list) ? list : [];
+    const plan = items.map(windowOf).filter(Boolean);
+    return (plan.length ? plan : items.map((w) => windowOf(budgetOf(w))).filter(Boolean)).slice(0, 10);
 }
 
 /** The windows of one agent, merged across machines by name: the fullest reading wins (a stale machine never hides one). */
@@ -178,7 +188,7 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
                 await db.exec('DELETE FROM codes_machine_fleet WHERE subject = $1 AND machine = $2', [subject, machine]);
                 for (const entry of m.fleet) {
                     if (!entry || !AGENT.test(String(entry.agent || ''))) continue;
-                    const windows = (Array.isArray(entry.windows) ? entry.windows : []).map(windowOf).filter(Boolean).slice(0, 10);
+                    const windows = windowsOfEntry(entry.windows);
                     await db.exec(
                         `INSERT INTO codes_machine_fleet (subject, machine, node_id, name, agent, installed, signed_in, windows, online, reported_at, updated_at)
                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::timestamptz, now())
@@ -324,4 +334,4 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
     return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
 }
 
-module.exports = { createFleet, stateOf, windowOf, mergeWindows, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
+module.exports = { createFleet, stateOf, windowOf, windowsOfEntry, mergeWindows, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };

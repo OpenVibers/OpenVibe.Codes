@@ -18,6 +18,12 @@
  *                          credit_grants): it is a credit whatever its labels and whatever other dates it carries, so
  *                          a grant with no kind and an unrelated reset still shows its own expiry.
  *
+ *   budgetOf(item)         a credit as the budget it is for an agent with no plan window at all: { name, used, limit,
+ *                          pct?, resets_at: null }, what it has used and never its expiry or reset as a reset; null for
+ *                          a window or a credit that reports nothing used. A credit never blocks a plan window with room,
+ *                          but when credits are all an agent reports, dropping a spent one would read as "no limit" to
+ *                          the router and the fleet's dot (only name, used, limit and resets_at reach Codes).
+ *
  * A date is read only when it is sure: epoch seconds or milliseconds, or an ISO date (a time needs its zone); an
  * impossible day, a zone-less time, a boolean, a list or a date past what Date holds is no date. A balance that is not
  * a number (false, '', []) is unknown (null), never 0. A blank field never hides a filled alias.
@@ -105,4 +111,17 @@ function creditExpiryOf(item, { declared = false } = {}) {
     return { kind: KIND, name, balance, ...(currency ? { currency } : {}), expires_at: expiresAt };
 }
 
-module.exports = { KIND, isCreditExpiry, creditExpiryOf };
+/** A finite number, or null. */
+const numOf = (v) => (v == null || v === '' || typeof v === 'boolean' || !Number.isFinite(Number(v)) ? null : Number(v));
+
+function budgetOf(item) {
+    if (!isCreditExpiry(item)) return null;
+    const used = numOf(first(item, ['used', 'used_percent', 'percent_used']));
+    const limit = numOf(first(item, ['limit', 'total', 'max']));
+    const pct = numOf(item.pct);
+    if (used == null && pct == null) return null;
+    const label = [item.name, item.label, item.id, item.window].find((v) => typeof v === 'string' && v.trim());
+    return { name: label ? label.trim().slice(0, 40) : 'API credit', used, limit, ...(pct != null ? { pct } : {}), resets_at: null };
+}
+
+module.exports = { KIND, isCreditExpiry, creditExpiryOf, budgetOf };

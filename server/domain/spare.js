@@ -22,7 +22,7 @@
  * ordinary Codes task (via 'spare'): its level, its approvals and its pull request are the person's as for any other.
  */
 const { windowFull } = require('../../engine/router');
-const { isCreditExpiry } = require('../../engine/credit-expiry');
+const { isCreditExpiry, budgetOf } = require('../../engine/credit-expiry');
 
 const DEFAULTS = { enabled: false, reset_within_hours: 12, min_left_pct: 15, keep_pct: 5, max_running: 1, agents: null };
 const LIMITS = { reset_within_hours: [1, 168], min_left_pct: [1, 100], keep_pct: [0, 50], max_running: [1, 4] };
@@ -36,8 +36,15 @@ const OK_END = new Set(['succeeded']);
 const iso = (v) => (v instanceof Date ? v.toISOString() : v == null ? null : String(v));
 const clampInt = (v, [lo, hi]) => (Number.isInteger(Number(v)) ? Math.max(lo, Math.min(hi, Number(v))) : null);
 
-/** An agent's plan windows: a credit that expires is never one (its date is a loss, not a reset). */
-const planWindows = (a) => ((a && a.windows) || []).filter((w) => w && !isCreditExpiry(w));
+/**
+ * An agent's plan windows: a credit that expires is never one (its date is a loss, not a reset). With no plan window,
+ * its credits are its budget: what each has used, with no reset, so a spent one still stops it and none is picked.
+ */
+const planWindows = (a) => {
+    const all = ((a && a.windows) || []).filter(Boolean);
+    const plan = all.filter((w) => !isCreditExpiry(w));
+    return plan.length ? plan : all.map(budgetOf).filter(Boolean);
+};
 
 /** A window's percent used, or null; a reading past its own reset is a reset window. */
 function usedOf(w, now) {
