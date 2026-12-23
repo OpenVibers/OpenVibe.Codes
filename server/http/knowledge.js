@@ -152,7 +152,7 @@ ${source}${actions}
             team: rows.filter((r) => r.visibility === 'team').length,
         };
         const shown = rows.filter(matches(tab));
-        const tabs = `<nav class="c4-tabs" aria-label="Knowledge">${TABS.map(([id, label]) => {
+        const tabs = `<nav class="c4-tabs" aria-label="Knowledge" data-ov-scroll="strip">${TABS.map(([id, label]) => {
             const n = counts[id];
             return `<a href="/knowledge?tab=${id}"${id === tab ? ' aria-current="page"' : ''}>${esc(`${label} (${n})`)}</a>`;
         }).join('')}</nav>`;
