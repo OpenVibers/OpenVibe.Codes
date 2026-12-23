@@ -206,14 +206,14 @@ function load(env = process.env) {
         },
         // The event stream of a task (GET /api/v1/tasks/:id/events): the heartbeat that keeps a connection alive.
         sse: { heartbeatMs: Math.max(1000, int(env.CODES_SSE_HEARTBEAT_MS, 15_000)) },
-        // The chat plays sandbox workers (Agent Streams S6, sandbox/worker.js): the secret their heartbeats are signed
-        // with (a comma list during a rotation), and how long a worker that stopped checking in still counts.
         // Free coding minutes on OpenVibe's shared nodes (domain/free-minutes.js): minutes per person per UTC day, and the
         // Bot device ids (dev_…) of the shared nodes they count on. Off unless both are set; a person's own machine never counts.
         freeMinutes: {
             daily: Math.max(0, int(env.CODES_FREE_MINUTES_DAILY, 0)),
             nodes: String(env.CODES_SHARED_NODES || '').split(',').map((s) => s.trim()).filter(Boolean),
         },
+        // The chat plays sandbox workers (Agent Streams S6, sandbox/worker.js): the secret their heartbeats are signed
+        // with (a comma list during a rotation), and how long a worker that stopped checking in still counts.
         sandbox: {
             workerSecrets: String(env.CODES_SANDBOX_WORKER_SECRET || '').split(',').map((s) => s.trim()).filter(Boolean),
             staleMs: Math.max(10_000, int(env.CODES_SANDBOX_STALE_MS, 90_000)),
