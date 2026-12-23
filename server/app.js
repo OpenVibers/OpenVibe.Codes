@@ -350,6 +350,7 @@ async function createApp(opts = {}) {
         app.locals.sharingTimer = timer;
     }
     const taskBridge = require('./domain/task-bridge').createTaskBridge({ store, now: store.now, secret: config.taskBridge.secret });
+    ctx.taskBridge = taskBridge;   // the owner's page (/bridge) reads it too
     app.use('/api/v1', require('./http/task-bridge-api').createTaskBridgeApi({ config, keys, bridge: taskBridge, actorLimits: ctx.actorLimits, log }));
     // The same bridge as MCP tools for a person's own harness (POST /mcp/tasks, Network OAuth): off with the bridge.
     app.use(require('./http/task-bridge-mcp').createTaskBridgeMcp({ config, keys, bridge: taskBridge, actorLimits: ctx.actorLimits, log }));
