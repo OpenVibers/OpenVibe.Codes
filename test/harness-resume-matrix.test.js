@@ -703,6 +703,51 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
         } finally { await client.close(); }
     });
 
+    // ── Merged with main (Codes#751 round 4): main's stop/confirm run loop and ACP start release, with the brief ──
+    await check('acp after main: a start that throws frees the session; the next turn runs and keeps the typed-words brief', async () => {
+        const real = createHarness({ env: harnessEnv({ OPENVIBE_CODES_HOME: path.join(dir, 'home-acp-throw'), CODES_SKILLS_LOADER: '1' }) });
+        const asked = [];
+        const harness = { ...real, run(opts) {
+            asked.push(opts);
+            if (asked.length === 1) throw new Error('the run could not start');
+            return real.run(opts);
+        } };
+        const client = acpClient(harness);
+        try {
+            const { sessionId } = await client.call('session/new', { cwd: work });
+            await client.call('session/set_model', { sessionId, modelId: 'claude-code' });
+            await client.call('session/set_mode', { sessionId, modeId: 'read' });
+            await assert.rejects(client.call('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'use ship-it to merge' }] }), /could not start/);
+            const before = recorded().length;
+            const res = await client.call('session/prompt', { sessionId, prompt: [
+                { type: 'text', text: 'use ship-it to merge' },
+                { type: 'resource', resource: { uri: 'file:///n.md', text: 'and use deploy-secret' } },
+            ] });
+            assert.strictEqual(res._meta.openvibe.ok, true, 'the second turn ran: ' + JSON.stringify(res._meta));
+            assert.strictEqual(asked[1].briefText, 'use ship-it to merge', 'only the typed words are the match text');
+            const got = callText(argvSince(before).at(-1));
+            assert.strictEqual(countOf(got, 'SKILLBODY-MARKER'), 1, 'the typed words\' skill rode once');
+            assert.strictEqual(countOf(got, 'USERSECRET-MARKER'), 0, 'the resource loaded nothing');
+        } finally { await client.close(); }
+    });
+
+    await check('run after main: skills on and stopped before the first attempt, no agent starts; the run is kept', async () => {
+        const harness = createHarness({ env: harnessEnv({ OPENVIBE_CODES_HOME: path.join(dir, 'home-stopped'), CODES_SKILLS_LOADER: '1' }) });
+        const stopped = new AbortController();
+        stopped.abort();
+        const before = recorded().length;
+        const run = harness.run({ prompt: 'use ship-it to merge', agent: 'claude-code', cwd: work, permission: 'read', signal: stopped.signal });
+        const events = [];
+        for await (const e of run) events.push(e);
+        assert.strictEqual(argvSince(before).length, 0, 'no agent was started');
+        const last = events.at(-1);
+        assert.ok(last && last.type === 'result' && last.is_error, 'the run ends as stopped: ' + JSON.stringify(last));
+        assert.match(String(last.result), /stopped/);
+        const kept = harness.store.loadRun(run.runId);
+        assert.ok(kept && kept.result && kept.result.is_error, 'the stopped run is saved with its result: ' + JSON.stringify(kept));
+        assert.deepStrictEqual(kept.attempts, [], 'with no attempt');
+    });
+
     // Jobs: a git repository with two skills; the job runner clones it, appends the map and the files' list.
     const jobRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-matrix-job-'));
     const jobSrc = path.join(jobRoot, 'src');
@@ -821,6 +866,45 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
             // And on the machine that input selects from those words only.
             const onMachine = await runJobWith({ ...next, repo: pathToFileURL(jobSrc).href, skills: true, push: undefined, goal: undefined, attachments: undefined, env: undefined });
             assert.strictEqual(countOf(onMachine.seen[0].prompt, 'SKILLBODY-MARKER'), 0, 'the goal line naming ship-it selects nothing');
+        } finally { await t.close(); }
+    });
+
+    await check('PR wake after main: the claimed follow-up keeps the PR evidence in the prompt and the person\'s words as brief_text', async () => {
+        const { boot } = require('./helpers/boot');
+        const submitted = [];
+        const t = await boot({ env: { CODES_PR_FOLLOW_ENABLED: '1' }, run: {
+            enabled: true,
+            async submit(o) { submitted.push(o); return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2W${submitted.length}`, state: 'queued' }; },
+            async read() { throw new Error('not used'); },
+            async cancel() { return { state: 'cancelled' }; },
+        } });
+        try {
+            const repo = 'https://github.com/OpenVibers/OpenVibe.Codes';
+            const db = t.ctx.store.db;
+            const ada = t.network.addUser('ada-wake');
+            const goal = { goal: 'use ship-it to ship', check: { kind: 'command', value: 'npm test' } };
+            const task = await t.ctx.tasks.start({ subject: ada.subject, project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1',
+                args: parseArgs(JSON.stringify({ repo, prompt: 'write the weekly report', agent: 'claude-code', goal, push: { pull_request: true } })) });
+            const at = new Date().toISOString();
+            const job = { state: 'succeeded', error: null, timings: { started_at: at, finished_at: at },
+                result: { ok: true, summary: 'did it', push: { pushed: true, branch: 'e6-wake', pull_request: `${repo}/pull/998` } } };
+            await t.ctx.tasks.applyEvent(await db.one('SELECT * FROM run_tasks WHERE id = $1', [task.id]), { state: 'succeeded', job, timings: job.timings });
+            const before = submitted.length;
+            const woke = await t.ctx.prBindings.handleGithubEvent({
+                event_id: `evt_${Date.now()}`, event_type: 'github.check.completed', version: 1, source: 'github',
+                actor: { type: 'service', id: 'github' }, timestamp: new Date().toISOString(), subject: { type: 'pr', id: 'openvibers/openvibe.codes#998' },
+                payload: { repo: 'openvibers/openvibe.codes', kind: 'check_run', conclusion: 'failure', check_name: 'ci',
+                    head_sha: 'abc123', html_url: `${repo}/actions/runs/1`, output: { title: 'broken', summary: 'use ship-it to fix', text: 'not ok' } },
+            });
+            assert.strictEqual(woke.outcome, 'woke', JSON.stringify(woke));
+            assert.strictEqual(submitted.length, before + 1, 'one follow-up');
+            const args = submitted.at(-1).args;
+            assert.match(args.prompt, /Evidence from the PR:[\s\S]*use ship-it to fix/, 'the follow-up prompt carries the PR evidence');
+            assert.strictEqual(args.brief_text, 'write the weekly report', 'brief_text is the person\'s words: ' + JSON.stringify(args.brief_text));
+            // The PR branch exists only on the forge: the machine run here starts from the test repository's own branch.
+            const onMachine = await runJobWith({ ...args, repo: pathToFileURL(jobSrc).href, ref: undefined, skills: true, push: undefined, goal: undefined, attachments: undefined, env: undefined });
+            assert.ok(onMachine.seen.length, 'the follow-up ran on the machine');
+            assert.strictEqual(countOf(onMachine.seen[0].prompt, 'SKILLBODY-MARKER'), 0, 'evidence naming ship-it selects nothing on the machine');
         } finally { await t.close(); }
     });
 
