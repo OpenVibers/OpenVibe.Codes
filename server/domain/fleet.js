@@ -196,6 +196,11 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             'SELECT * FROM codes_machine_fleet WHERE subject = $1 ORDER BY name ASC NULLS LAST, machine ASC, agent ASC',
             [subject],
         );
+        const jobs = await db.many(
+            'SELECT machine, agent, task_id, job_id, state, finished_at FROM codes_machine_last_jobs WHERE subject = $1',
+            [subject],
+        );
+        const lastBy = new Map(jobs.map((j) => [`${j.machine}\0${j.agent}`, j]));
         const by = new Map();
         for (const row of rows) {
             const key = row.machine;
@@ -203,9 +208,14 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             // The machine's newest report, compared as times: a driver's Date and an ISO string do not compare as text.
             const reported = iso(row.reported_at);
             if (reported && (!machine.reported_at || Date.parse(reported) > Date.parse(machine.reported_at))) machine.reported_at = reported;
+            const job = lastBy.get(`${row.machine}\0${row.agent}`);
+            const lastJob = job ? {
+                task_id: job.task_id, job_id: job.job_id || null, state: job.state, finished_at: iso(job.finished_at),
+            } : null;
             machine.agents.push({
                 agent: row.agent, installed: !!row.installed, signed_in: !!row.signed_in,
                 windows: Array.isArray(row.windows) ? row.windows : [], reported_at: reported,
+                last_job: lastJob, last_job_at: lastJob ? lastJob.finished_at : null, last_job_state: lastJob ? lastJob.state : null,
             });
             by.set(key, machine);
         }
@@ -227,15 +237,16 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         for (const machine of machines) {
             for (const a of machine.agents) {
                 const cur = out[a.agent] || (out[a.agent] = {
-                    installed: false, signed_in: false, windows: [], machines: [], _lists: [], _room: false, _best: null,
+                    installed: false, signed_in: false, windows: [], machines: [], _lists: [], _room: false, _best: null, last_job: null,
                 });
                 cur.installed = cur.installed || a.installed;
                 cur.signed_in = cur.signed_in || a.signed_in;
                 cur._lists.push(a.windows);
                 const room = a.installed && a.signed_in && !a.windows.some((w) => windowFull(w, now()));
                 cur._room = cur._room || room;
-                cur.machines.push({ machine: machine.id, node_id: machine.node_id, name: machine.name, online: machine.online, room });
+                cur.machines.push({ machine: machine.id, node_id: machine.node_id, name: machine.name, online: machine.online, room, last_job: a.last_job || null, last_job_at: a.last_job_at || null, last_job_state: a.last_job_state || null });
                 if (room && !cur._best) cur._best = machine.id;
+                if (a.last_job && (!cur.last_job || Date.parse(a.last_job.finished_at) > Date.parse(cur.last_job.finished_at))) cur.last_job = a.last_job;
             }
         }
         for (const [agent, row] of Object.entries(out)) {
@@ -276,6 +287,7 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             return {
                 agent, name: (offer && offer.name) || agent, state, installed: row.installed, signed_in: row.signed_in,
                 windows: row.windows, machines: row.machines, machine: row.machine, used,
+                last_job: row.last_job || null, last_job_at: row.last_job ? row.last_job.finished_at : null,
                 balance_usd: row.balance_usd ?? null, balance_at: row.balance_at ?? null,
             };
         });

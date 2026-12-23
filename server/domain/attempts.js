@@ -193,7 +193,7 @@ function createAttempts({ store, config = {}, log = console, harnesses = null })
 
     /** An attempt ended: its state, why, what it cost. */
     async function end(id, { state = 'failed', reason = null, why = null, cost_usd = null, tokens = null, steps = null, turns = null, session = null, model = null, machine = null, budget_hit = null, finished_at = null, turn_files = null } = {}) {
-        return await db.one(
+        const row = await db.one(
             `UPDATE codes_attempts SET state = $2,
                 reason = COALESCE($3, reason),
                 why = COALESCE($4, why),
@@ -211,6 +211,21 @@ function createAttempts({ store, config = {}, log = console, harnesses = null })
             [id, state, reason, why, cost_usd == null ? null : String(cost_usd), tokens, steps, session, model, machine, budget_hit, finished_at || store.iso(), turns,
                 turn_files == null ? null : JSON.stringify(turn_files)],
         );
+        if (row && row.machine && row.agent && row.finished_at) {
+            const task = await db.maybe('SELECT subject FROM run_tasks WHERE id = $1', [row.task_id]);
+            if (task && task.subject) {
+                await db.exec(
+                    `INSERT INTO codes_machine_last_jobs (subject, machine, agent, task_id, job_id, state, finished_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, now())
+                     ON CONFLICT (subject, machine, agent) DO UPDATE SET
+                         task_id = EXCLUDED.task_id, job_id = EXCLUDED.job_id, state = EXCLUDED.state,
+                         finished_at = EXCLUDED.finished_at, updated_at = now()
+                     WHERE codes_machine_last_jobs.finished_at <= EXCLUDED.finished_at`,
+                    [task.subject, row.machine, row.agent, row.task_id, row.job_id || null, row.state, row.finished_at],
+                );
+            }
+        }
+        return row;
     }
 
     /** What an attempt really spent, counted by OpenVibe.AI (a run refused for its budget stops mid-turn). */

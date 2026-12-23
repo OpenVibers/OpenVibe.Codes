@@ -40,9 +40,11 @@ function readiness(rows) {
         const used = Number.isFinite(Number(row.used)) ? Math.round(Number(row.used)) : 0;
         const where = (row.machines || []).filter((m) => m && m.room).map((m) => m.name || m.machine).filter(Boolean).slice(0, 2).join(', ');
         const setupHref = `/setup#agent-${row.agent}`;
+        const last = row.last_job && row.last_job.finished_at
+            ? ` · last job ${row.last_job.state} ${String(row.last_job.finished_at).slice(0, 10)}` : '';
         let info;
         switch (row.state) {
-            case 'ok': info = { state: 'ok', badge: used ? `${used}% used` : 'Ready', desc: where ? `Signed in on ${where}` : 'Signed in on your machine', ready: true }; break;
+            case 'ok': info = { state: 'ok', badge: used ? `${used}% used` : 'Ready', desc: (where ? `Signed in on ${where}` : 'Signed in on your machine') + last, ready: true }; break;
             case 'low': info = { state: 'warn', badge: `${used}% used`, desc: 'Nearly at its limit', ready: true }; break;
             case 'limited': info = { state: 'bad', badge: 'Full', desc: 'Its usage window is spent for now', ready: false }; break;
             case 'empty': info = { state: 'bad', badge: 'Out of credit', desc: 'Its balance is nearly gone', ready: false }; break;
