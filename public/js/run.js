@@ -181,15 +181,20 @@
         return { n: n, wait: wait };
     }
 
-    /** Every line of the session, page by page (500 lines a page). */
+    /**
+     * Every line of the session, page by page (500 lines a page), as the page drew them: session.json also carries
+     * the stream's state and end lines, which the page leaves out (linesForRow). A session not read whole within
+     * SESSION_PAGES pages, or one whose pages stop moving on, is null: a part of it is never drawn in place of it all.
+     */
     function readSession(url, after, into, pages) {
         return fetch(url + '?after=' + after, { credentials: 'same-origin' })
             .then(function (r) { return r.ok ? r.json() : null; })
             .then(function (data) {
                 if (!data || !Array.isArray(data.lines)) return null;
-                data.lines.forEach(function (l) { into.push(l.body); });
-                if (data.has_more && pages > 1 && data.next_after > after) return readSession(url, data.next_after, into, pages - 1);
-                return into;
+                data.lines.forEach(function (l) { if (l && l.kind !== 'state' && l.kind !== 'end') into.push(l.body); });
+                if (!data.has_more) return into;
+                if (pages > 1 && data.next_after > after) return readSession(url, data.next_after, into, pages - 1);
+                return null;
             });
     }
 

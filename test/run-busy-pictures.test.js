@@ -166,5 +166,46 @@ const sessionReads = (fetched) => fetched.filter((u) => u.includes('/session.jso
         assert.strictEqual(last.state, 'succeeded');
     });
 
+    await check('a session longer than twenty pages is never redrawn from its first twenty', async () => {
+        // 21 pages: the busy picture sits on the last one, so the first twenty hold no busy picture at all.
+        const pages = [];
+        for (let i = 0; i < 20; i++) pages.push(page([{ t: 'text', text: `page ${i + 1}` }], { has_more: true, next_after: i + 1 }));
+        pages.push(page([signedLine()], { next_after: 21 }));
+        const p = load({ lines: [...pages.slice(0, 20).map((x) => x.lines[0].body), busyLine(1)], answers: pages });
+        await p.settle();
+        await p.tick();
+        assert.strictEqual(sessionReads(p.fetched).length, 20, 'twenty pages are read');
+        assert.strictEqual(p.mounts.length, 1, 'and the whole session stays as the page drew it');
+        assert.ok(!p.mounts[0].destroyed);
+        assert.strictEqual(p.mounts[0].lines.length, 21, 'every line of it');
+        assert.strictEqual(p.timers.length, 0, 'and nothing more is read');
+    });
+
+    await check('pages that stop moving on are not a whole session', async () => {
+        const p = load({ lines: [{ t: 'text', text: 'one' }, { t: 'text', text: 'two' }, busyLine(1)], answers: [page([{ t: 'text', text: 'one' }], { has_more: true, next_after: 0 })] });
+        await p.settle();
+        await p.tick();
+        assert.strictEqual(sessionReads(p.fetched).length, 1);
+        assert.strictEqual(p.mounts.length, 1, 'not redrawn with one line of three');
+        assert.ok(!p.mounts[0].destroyed);
+    });
+
+    await check('the redraw has the lines the page drew, not the stream\'s state and end lines', async () => {
+        const lines = [{ t: 'text', text: 'looked at the page' }, busyLine(1)];
+        const answer = { task_id: TASK, after: 0, has_more: false, next_after: 750000, complete: true, lines: [
+            { seq: 250000, kind: 'state', body: { t: 'state', state: 'running' } },
+            { seq: 250001, kind: 'text', body: { t: 'text', text: 'looked at the page' } },
+            { seq: 250002, kind: 'tool_result', body: signedLine() },
+            { seq: 500000, kind: 'state', body: { t: 'state', state: 'succeeded' } },
+            { seq: 750000, kind: 'end', body: { t: 'end', state: 'succeeded' } },
+        ] };
+        const p = load({ lines, answers: [answer] });
+        await p.settle();
+        await p.tick();
+        assert.strictEqual(p.mounts.length, 2, 'the picture came back: drawn again');
+        assert.deepStrictEqual(p.mounts[1].lines, [lines[0], signedLine()], 'with the page\'s own lines and no end row');
+        assert.strictEqual(p.mounts[1].state, 'succeeded');
+    });
+
     done();
 })().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
