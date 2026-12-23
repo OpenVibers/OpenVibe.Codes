@@ -1370,8 +1370,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         const live = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
         if (live) return { attempt: live, live: true, row };
         const text = note ? String(note).trim().slice(0, 4000) : '';
-        const lastResult = asObject(row.result) || {};
-        const basePatch = wholePatchOf(lastResult);
+        // The last turn's diff (basePatch) is set once the row is locked, below.
+        const basePatch = null;
         const soFar = await conversationSoFar(row);
         const plan = agent
             ? {
@@ -1430,11 +1430,16 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             return { row: current };
         });
         if (locked.error) return { error: locked.error };
+        // The work so far is read from the row as it was locked, never from the caller's earlier read: an attempt that
+        // started and ended in between (another press, a slow upstream above) left newer work, and its receipt, held
+        // clone or diff is what this attempt must pick up. The row is queued now, so nothing changes it before the job.
+        const latest = locked.row;
+        plan.basePatch = wholePatchOf(asObject(latest.result));
         let job;
         try {
             const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left, pin: row.pin || null });
             await attemptStore.bind(attempt.id, { run_mode: funding.mode });
-            const args = followUpArgs(row, plan);
+            const args = followUpArgs(latest, plan);
             job = await run.submit({ subject: row.subject, project: row.project_id, args: await withEnv(row.subject, args, funding.env), key: attempt.id, ...(row.pin ? { node: row.pin } : {}) });
         } catch (e) {
             const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
@@ -1482,10 +1487,11 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     function followUpArgs(row, plan) {
         const recovery = recoveryOf(asObject(row.result));
         // The engine's own follow-ups (a continue after a rejected goal, a wrap-up, a restart, a switch) plan no diff of
-        // their own. When nothing else carries the last attempt's work on (no receipt, no held clone: a finished turn
-        // whose whole patch can rebuild it, so its job kept nothing, or recovery off on that machine), that diff does,
-        // as it does for the owner's Continue; otherwise the next attempt would start without the work it is told to keep.
-        const basePatch = plan.basePatch !== undefined ? plan.basePatch : (recovery ? null : wholePatchOf(asObject(row.result)));
+        // their own: they carry the last attempt's whole diff, as the owner's Continue does, beside a receipt or a held
+        // clone too. Where nothing else carries the work (a finished turn whose whole patch can rebuild it, or recovery
+        // off on that machine), that diff is the work; beside a recovery it is for a job runner that knows none, and an
+        // attempt that waits for the recovery hands it on in its own result, so it outlives that attempt.
+        const basePatch = plan.basePatch !== undefined ? plan.basePatch : wholePatchOf(asObject(row.result));
         const args = parseArgs(JSON.stringify({
             repo: row.repo, ref: row.ref || null, prompt: plan.prompt || row.prompt,
             agent: plan.agent || null, permission: 'edit',

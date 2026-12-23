@@ -1476,6 +1476,10 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
             const reason = (result.recovered && result.recovered.reason) || 'not restored';
             const name = held ? heldNameOf(job.taskId, held.clone) : null;
             result.recovery = held ? { state: 'pending', reason, ...(name ? { held: name } : {}) } : { state: 'pending', reason, receipt: job.recovery };
+            // So does the diff that came beside it (the earlier turns, whole, against the task's start): this attempt
+            // changed nothing of its own, and the site's next turn takes the diff from this result, for a job runner
+            // that knows no recovery. Without it, one waiting attempt would leave the next one only the bare branch.
+            if (job.base_patch && typeof result.patch !== 'string') result.patch = job.base_patch;
         } else if (store && keep && fs.existsSync(path.join(work, '.git'))) {
             if (!job.taskId) {
                 // Only a task's own work can be resumed: a job without a task id has nothing to save it for.

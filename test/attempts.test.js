@@ -435,12 +435,13 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
                 recovery: { state: 'pending', reason: 'no durable receipt could be written', held: clone },
                 log: [{ t: 'done', ok: false, text: 'usage limit reached' }],
             };
-            // The engine's own retry: the held clone's name, and no diff that would start over in a fresh clone.
+            // The engine's own retry: the held clone's name, and beside it the whole diff, as the owner's Continue carries
+            // it: a job that knows `recovery` never applies it (test/checkpoints.test.js), one from before W1-R01 does.
             let before = submitted();
             await endAttempt(id, { state: 'failed', result: lost, error: 'usage limit reached' });
             assert.strictEqual(submitted(), before + 1, 'the engine carried the task on');
             assert.deepStrictEqual(lastArgs().recovery, { state: 'held', clone });
-            assert.strictEqual(lastArgs().base_patch, undefined, 'not the diff: the work is in the held clone');
+            assert.strictEqual(lastArgs().base_patch, patch, 'the diff goes beside the held clone, as on the owner\'s Continue');
             assert.strictEqual(lastArgs().task_id, id);
             // Whatever ends the later attempts, every one names the held clone, until the task needs a person; then the owner's.
             for (let i = 0; i < 6 && !(await rowOf(id)).outcome; i++) {
@@ -504,6 +505,94 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             assert.strictEqual((await call('POST', `/tasks/${binary}/continue`, { body: { note: 'Now the tests.' } })).status, 200);
             assert.deepStrictEqual(lastArgs().recovery, receipt);
             assert.strictEqual(lastArgs().base_patch, binPatch, 'the diff goes beside the receipt for a runner that knows no recovery');
+        });
+
+        await check('an attempt that waits for the earlier work hands the diff on: every next turn, the engine\'s or the owner\'s, still carries it (W1-R01)', async () => {
+            // Attempt 1 saved a receipt on its machine and left a whole diff. The next attempt lands on a machine that
+            // cannot restore that receipt, so it waits; the turn after it may run on a job runner from before W1-R01,
+            // which knows no `recovery` and carries the earlier turns on only from the diff. That diff must outlive the
+            // attempt that waited, and the engine's own retries must carry it as the owner's Continue does.
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-att-wait-'));
+            const repo = path.join(dir, 'repo');
+            const tmp = path.join(dir, 'tmp');
+            [repo, tmp].forEach((p) => fs.mkdirSync(p));
+            const sh = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+            fs.writeFileSync(path.join(repo, 'a.js'), 'const a = 1;\n');
+            sh(repo, ['init', '-q']);
+            sh(repo, ['add', '-A']);
+            sh(repo, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']);
+            const env = {
+                ...process.env, PATH: path.dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim()),
+                OPENVIBE_CODES_HOME: path.join(dir, 'home'), OPENVIBE_CODES_ALLOW_FILE_REPO: '1', OPENVIBE_CODES_RECOVERY_DIR: path.join(dir, 'store'),
+                DEEPSEEK_API_KEY: '', OPENVIBE_AI_TOKEN: '', OPENVIBE_APP_ID: '', OPENVIBE_APP_SECRET: '',
+            };
+            const lastArgs = () => calls.filter((c) => c[0] === 'submit').slice(-1)[0][1].args;
+            const submitted = () => calls.filter((c) => c[0] === 'submit').length;
+            const patch = 'diff --git a/b.js b/b.js\nnew file mode 100644\n--- /dev/null\n+++ b/b.js\n@@ -0,0 +1 @@\n+const b = 2;\n';
+            try {
+                const id = await startTask('Add b.js and finish the parser.');
+                // A receipt that names a bundle this machine does not have (it is on the machine that wrote it).
+                const receipt = { version: 1, task: id, run: 'job_1', n: 2, ref: `refs/codes/checkpoints/${id}/job_1/2`, sha: 'a'.repeat(40), tree: 'b'.repeat(40), base: 'c'.repeat(40), file: `${id}.job_1.2.bundle`, bytes: 900, sha256: 'd'.repeat(64) };
+                const first = { ok: false, summary: 'more to do', files: [{ path: 'b.js', added: 1, removed: 0 }], patch, recovery: { state: 'saved', receipt }, log: [{ t: 'done', ok: false, text: 'usage limit reached' }] };
+                let before = submitted();
+                await endAttempt(id, { state: 'failed', result: first, error: 'You have hit your usage limit.' });
+                assert.strictEqual(submitted(), before + 1, 'the engine carried the task on');
+                const auto = lastArgs();
+                assert.deepStrictEqual(auto.recovery, receipt);
+                assert.strictEqual(auto.base_patch, patch, 'the engine\'s retry carries the diff beside the receipt');
+
+                // That retry runs on this machine, which cannot restore the receipt: it waits, applies nothing, and hands
+                // both the receipt and the diff on.
+                const { env: _funding, ...rest } = auto;
+                let waited = null;
+                await runJob({ input: JSON.stringify({ ...rest, repo: pathToFileURL(repo).href, agent: 'claude-code' }), harness: createHarness({ env }), env, tmp, emit: () => {}, writeResult: (d) => { waited = d; } });
+                assert.strictEqual(waited.recovered && waited.recovered.state, 'pending', JSON.stringify(waited.recovered));
+                assert.ok(/waits/.test(waited.error), waited.error);
+                assert.strictEqual(waited.base_patch, undefined, 'the diff is never applied beside a recovery');
+                assert.deepStrictEqual(waited.recovery.receipt, receipt);
+                assert.strictEqual(waited.patch, patch, 'the attempt that waited hands the earlier turns\' diff on');
+
+                // Every turn after it carries both: the engine's, then the owner's Continue.
+                before = submitted();
+                await endAttempt(id, { state: 'failed', result: waited, error: waited.error });
+                if (submitted() > before) assert.deepStrictEqual([lastArgs().recovery, lastArgs().base_patch], [receipt, patch]);
+                for (let i = 0; i < 6 && !(await rowOf(id)).outcome; i++) {
+                    before = submitted();
+                    await endAttempt(id, { state: 'failed', result: waited, error: waited.error });
+                    if (submitted() > before) assert.deepStrictEqual([lastArgs().recovery, lastArgs().base_patch], [receipt, patch]);
+                }
+                assert.ok((await rowOf(id)).outcome, 'the task ended');
+                assert.strictEqual((await call('POST', `/tasks/${id}/continue`, { body: { note: 'Finish it.' } })).status, 200);
+                assert.deepStrictEqual(lastArgs().recovery, receipt);
+                assert.strictEqual(lastArgs().base_patch, patch, 'the owner\'s Continue still carries the earlier turns for a runner that knows no recovery');
+            } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+        });
+
+        await check('a Continue picks up the newest work, even when its row was read before another attempt ended (W1-R01)', async () => {
+            // Every caller reads the task, then waits (an attachment check, the budget, the run token) before the row is
+            // locked. Meanwhile another press started an attempt that saved newer work and ended. The attempt this
+            // Continue starts must pick up that newer receipt (and its diff), not the one the earlier read saw: the
+            // older one lacks that attempt's work, and its result would then replace the only pointer to the newer one.
+            const lastArgs = () => calls.filter((c) => c[0] === 'submit').slice(-1)[0][1].args;
+            const id = await startTask('Add the image and finish the parser.');
+            const receiptOf = (run) => ({ version: 1, task: id, run, n: 2, ref: `refs/codes/checkpoints/${id}/${run}/2`, sha: 'a'.repeat(40), tree: 'b'.repeat(40), base: 'c'.repeat(40), file: `${id}.${run}.2.bundle`, bytes: 900, sha256: 'd'.repeat(64) });
+            const diffOf = (name) => `diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${name}\n`;
+            const ending = (run, name) => ({ ok: false, summary: 'more to do', files: [{ path: name, added: 1, removed: 0 }], patch: diffOf(name), recovery: { state: 'saved', receipt: receiptOf(run) }, log: [{ t: 'done', ok: false, text: 'usage limit reached' }] });
+            const settle = async (result) => {
+                for (let i = 0; i < 8 && !(await rowOf(id)).outcome; i++) await endAttempt(id, { state: 'failed', result, error: 'usage limit reached' });
+                assert.ok((await rowOf(id)).outcome, 'the task ended');
+            };
+            await settle(ending('job_1', 'one.txt'));
+            const readEarlier = await rowOf(id);
+            // The other press: its attempt saves newer work and ends.
+            assert.strictEqual((await call('POST', `/tasks/${id}/continue`, { body: { note: 'Go on.' } })).status, 200);
+            await settle(ending('job_2', 'two.txt'));
+            const out = await t.ctx.tasks.continueTask(readEarlier, { note: 'From the other tab.' });
+            assert.ok(!out.error, out.error);
+            assert.deepStrictEqual(lastArgs().recovery, receiptOf('job_2'), 'the newest receipt, not the one the earlier read saw');
+            assert.strictEqual(lastArgs().base_patch, diffOf('two.txt'));
         });
 
         await check('the owner needs no token: their own task reads, continues and stops', async () => {

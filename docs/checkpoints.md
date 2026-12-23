@@ -107,16 +107,19 @@ The site sends `held` only for a result that names a held clone; a result that i
 a held clone, gives the next attempt, the engine's or the owner's Continue, the bounded diff as before, never a wait for
 work nothing can find. After an attempt that finished with nothing kept, its whole diff carries the work on: the owner's
 Continue sends it, and so does the engine's own follow-up (a retry after the verifier rejected the goal, a wrap-up, a
-restart or a switch) when nothing else carries that work; a diff cut to fit or `patch_lossy` is never sent. One that kept its work
+restart or a switch); a diff cut to fit or `patch_lossy` is never sent. One that kept its work
 (above) gives the owner's next turn the receipt or the held clone, which the job works from rather than the diff that
 lacks it.
 
 The next attempt of the same task passes the receipt back as the job's `recovery`: the site does this for every
-follow-up, the engine's own and the owner's (`server/domain/run-tasks.js`), with the task's `task_id`. The bounded diff
-the owner's Continue always carried still goes beside it, for a job runner from before W1-R01 on another of the
-person's machines, which knows no `recovery`; a job that knows it never applies that diff (it would dirty the clone the
-receipt needs clean). An attempt that could not restore it carries the same receipt on in its own result
-(`recovery: { state: 'pending', reason, receipt }`), so the work is never replaced by an empty clone's receipt. `handoffPlan()` says what it does:
+follow-up, the engine's own and the owner's (`server/domain/run-tasks.js`), with the task's `task_id`. The last whole
+diff still goes beside it, on the engine's follow-ups as on the owner's Continue, for a job runner from before W1-R01 on
+another of the person's machines, which knows no `recovery`; a job that knows it never applies that diff (it would dirty
+the clone the receipt needs clean). An attempt that could not restore it carries the same receipt on in its own result
+(`recovery: { state: 'pending', reason, receipt }`), so the work is never replaced by an empty clone's receipt, and the
+diff that came beside it as its own `patch` (it changed nothing), so one attempt that waited never leaves the next only
+the bare branch. The owner's Continue reads the receipt, the held clone and the diff from the task's row as it locks it,
+never from a read made before: an attempt that ended in between left the newest work. `handoffPlan()` says what it does:
 `reuse` the clone if it is still there (a routine hand-off), `restore` a receipt that verifies, or `wait`.
 `restoreReceipt()` puts the work into the fresh clone only when the receipt's ref and bundle file are the ones its own
 task writes (a receipt relabelled to another task is refused), the clone is clean, on the receipt's base commit, and
