@@ -31,6 +31,8 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
                                        actor's own home, its Locker key, and says what is ready and what is left
   openvibe-codes doctor [--profile <actor>]   every agent here: installed, signed in, ready, and the one command that
                                        fixes what is missing
+      --options                        also check that each installed agent still takes the options Codes starts it
+                                       with (its own --help; no model call, nothing spent)
   openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root)
   openvibe-codes login <agent> [--profile <actor>]   the agent's own sign-in, kept in that actor's homes
   openvibe-codes agents                       which agents this machine can run, and why not the others
@@ -102,6 +104,7 @@ function parse(argv) {
         else if (a === '--no-handoff') opts.handoff = false;
         else if (a === '--no-install') opts.install = false;
         else if (a === '--all') opts.all = true;
+        else if (a === '--options') opts.options = true;
         else if (a === '--help' || a === '-h') opts.help = true;
         else if (a.startsWith('--')) { const k = a.slice(2); opts[k] = argv[++i]; }
         else opts._.push(a);
@@ -328,9 +331,24 @@ async function main() {
             }
         }
         const rows = provision.doctor(adaptersFor(env), env, { logins: probeLogins({ home: env.HOME, env }) });
-        if (o.json) { out(JSON.stringify({ profile: env.OPENVIBE_CODES_PROFILE || null, agents: rows }, null, 2)); return 0; }
+        // --options: each installed agent against the arguments Codes really starts it with. Not a pass unless every
+        // option is in its help: one it no longer lists, or a help that cannot be read, makes doctor exit 1.
+        const options = cmd === 'doctor' && o.options ? await require('../harness/invocation').checkOptions(adaptersFor(env), env) : null;
+        const optionsOk = !options || options.every((r) => r.ok === true);
+        if (o.json) { out(JSON.stringify({ profile: env.OPENVIBE_CODES_PROFILE || null, agents: rows, ...(options ? { options } : {}) }, null, 2)); return options ? (optionsOk ? 0 : 1) : 0; }
         if (env.OPENVIBE_CODES_PROFILE) out(dim(`actor ${env.OPENVIBE_CODES_PROFILE} · ${env.OPENVIBE_CODES_PROFILE_DIR}`));
         for (const r of rows) out(`${r.ready ? '✔' : r.installed ? '◐' : '·'} ${r.id.padEnd(16)} ${r.ready ? dim(`ready · ${r.login} login`) : dim(r.fix || '')}`);
+        if (options) {
+            out('options Codes starts each agent with:');
+            if (!options.length) out(dim('  no agent installed here to check'));
+            for (const r of options) {
+                const v = r.version ? ` ${r.version}` : '';
+                if (r.ok) out(`✔ ${r.id.padEnd(16)} ${dim(`all ${r.checked.length} options known to ${r.bin}${v}`)}`);
+                else if (r.ok === false) out(`✗ ${r.id.padEnd(16)} not in ${r.bin}${v}'s help: ${r.missing.join(' ')} ${dim(`· update it (openvibe-codes install ${r.id}) or tell OpenVibe`)}`);
+                else out(`? ${r.id.padEnd(16)} ${dim(`not checked: ${r.reason}`)}`);
+            }
+            if (!optionsOk) return 1;
+        }
         return rows.some((r) => r.ready) ? 0 : 1;
     }
 

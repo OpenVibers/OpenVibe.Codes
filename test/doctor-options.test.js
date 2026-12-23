@@ -1,0 +1,110 @@
+'use strict';
+/**
+ * `openvibe-codes doctor --options` (harness/invocation.js, plan 50): each installed agent CLI is checked against the
+ * arguments the adapter really starts it with, so a CLI that no longer takes one of them is named before a real run
+ * falls over on it. No model call; only option names are shown; a help that cannot be read is never a pass.
+ */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { check, done } = require('./helpers/boot');
+const { checkOptions, shapeOf, listed } = require('../harness/invocation');
+const { adaptersFor } = require('../harness');
+
+const BIN = path.join(__dirname, '..', 'bin', 'openvibe-codes.js');
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ovc-opt-'));
+
+// Stand-in CLIs. Codex's `exec --help` no longer lists --skip-git-repo-check; Claude Code's help lists all it is given.
+// Each one writes down any call that is not --version or a help, so a test can see nothing was really run.
+function fakeClis(dir, { claudeHelp = true } = {}) {
+    const bin = path.join(dir, 'clis');
+    fs.mkdirSync(bin);
+    const ran = path.join(dir, 'ran.log');
+    fs.writeFileSync(path.join(bin, 'codex'), `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.99.0"; exit 0; fi
+if [ "$1" = "exec" ] && [ "$2" = "--help" ]; then
+  printf 'Usage: codex exec [OPTIONS] [PROMPT]\\n  --json\\n  -C, --cd <DIR>\\n  -s, --sandbox <MODE>\\n  -m, --model <MODEL>\\n  -c, --config <key=value>\\n'
+  exit 0
+fi
+echo "codex $*" >> "${ran}"; exit 2
+`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.0.0 (Claude Code)"; exit 0; fi
+if [ "$1" = "--help" ]; then
+  ${claudeHelp ? "printf 'Usage: claude [options]\\n  -p, --print\\n  --output-format <f>\\n  --verbose\\n  --include-partial-messages\\n  --permission-mode <m>\\n  --model <m>\\n  --effort <e>\\n  --exclude-dynamic-system-prompt-sections\\n  --disallowedTools, --disallowed-tools <tools...>\\n'; exit 0" : "echo 'something went wrong' >&2; exit 1"}
+fi
+echo "claude $*" >> "${ran}"; exit 2
+`, { mode: 0o755 });
+    return { bin, ran };
+}
+
+(async () => {
+    await check('an option is one whole word of the help; values and subcommands are not options', () => {
+        assert.equal(listed('  -p, --print-x', '-p'), true);
+        assert.equal(listed('  --print-x', '-p'), false, '-p is not found inside --print-x');
+        assert.equal(listed('  --no-pretty', '--pretty'), false);
+        assert.deepEqual(shapeOf(['exec', '--json', '-C', '/w', '-c', 'model_reasoning_effort="high"', 'Reply -x']),
+            { sub: ['exec'], options: ['--json', '-C', '-c'] });
+        assert.deepEqual(shapeOf(['--print=secret prompt', '-t']).options, ['--print', '-t'], 'the value after = is dropped');
+    });
+
+    await check('the real start of each installed agent is checked against its own help; nothing is run, nothing kept', async () => {
+        const dir = tmp();
+        const { bin, ran } = fakeClis(dir);
+        const scratch = path.join(dir, 'scratch');
+        fs.mkdirSync(scratch);
+        const env = { PATH: `${bin}${path.delimiter}/usr/bin${path.delimiter}/bin`, HOME: dir, OPENVIBE_CODES_HOME: dir };
+        const rows = await checkOptions(adaptersFor(env), env, { tmp: scratch });
+        const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+        assert.deepEqual(Object.keys(byId).sort(), ['claude-code', 'claude-other', 'codex'], 'only what is installed');
+
+        assert.equal(byId.codex.ok, false);
+        assert.deepEqual(byId.codex.missing, ['--skip-git-repo-check']);
+        for (const o of ['--json', '-C', '-s', '-m', '-c']) assert.ok(byId.codex.checked.includes(o), `${o} was checked`);
+        assert.equal(byId.codex.version, 'codex-cli 0.99.0');
+
+        assert.equal(byId['claude-code'].ok, true, JSON.stringify(byId['claude-code']));
+        for (const o of ['-p', '--permission-mode', '--model', '--effort', '--disallowedTools']) assert.ok(byId['claude-code'].checked.includes(o), o);
+        assert.equal(byId['claude-other'].ok, true);
+
+        const shown = JSON.stringify(rows);
+        assert.ok(!/Reply with|probe-model|Bash\(/.test(shown), 'no option value is kept');
+        assert.ok(!fs.existsSync(ran), 'the real CLIs were only asked for their version and help');
+        assert.deepEqual(fs.readdirSync(scratch), [], 'the stand-ins are gone');
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    await check('a help that cannot be read is "not checked", never a pass', async () => {
+        const dir = tmp();
+        const { bin } = fakeClis(dir, { claudeHelp: false });
+        const env = { PATH: `${bin}${path.delimiter}/usr/bin${path.delimiter}/bin`, HOME: dir, OPENVIBE_CODES_HOME: dir };
+        const [row] = await checkOptions(adaptersFor(env), env, { only: ['claude-code'] });
+        assert.equal(row.ok, null);
+        assert.match(row.reason, /claude --help` could not be read/);
+        assert.deepEqual(row.missing, []);
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    await check('doctor --options names the option and exits 1; doctor alone does not run the check', async () => {
+        const dir = tmp();
+        const { bin } = fakeClis(dir);
+        const env = { ...process.env, PATH: `${bin}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}/usr/bin${path.delimiter}/bin`, HOME: dir, OPENVIBE_CODES_HOME: dir };
+        const on = spawnSync(process.execPath, [BIN, 'doctor', '--options'], { env, encoding: 'utf8', timeout: 60_000 });
+        assert.equal(on.status, 1, on.stdout + on.stderr);
+        assert.match(on.stdout, /✗ codex\s+not in codex codex-cli 0\.99\.0's help: --skip-git-repo-check/);
+        assert.match(on.stdout, /✔ claude-code\s+all \d+ options known to claude 2\.0\.0/);
+        assert.ok(!/gemini-cli|npx/.test(on.stdout.split('options Codes starts')[1]), 'ACP agents are not checked against npx');
+
+        const json = spawnSync(process.execPath, [BIN, 'doctor', '--options', '--json'], { env, encoding: 'utf8', timeout: 60_000 });
+        assert.equal(json.status, 1);
+        assert.deepEqual(JSON.parse(json.stdout).options.find((r) => r.id === 'codex').missing, ['--skip-git-repo-check']);
+
+        const off = spawnSync(process.execPath, [BIN, 'doctor', '--json'], { env, encoding: 'utf8', timeout: 60_000 });
+        assert.equal(JSON.parse(off.stdout).options, undefined, 'off unless asked');
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    done();
+})();
