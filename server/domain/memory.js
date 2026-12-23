@@ -111,11 +111,22 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
         return { deleted: Number(doc.deleted) || 0 };
     }
 
+    /**
+     * What a delete took. A 2xx answer without its count may still have deleted: it is never read as "0 deleted".
+     */
+    function deletedOf(doc) {
+        if (!doc || typeof doc.deleted !== 'number' || !Number.isFinite(doc.deleted)) {
+            log.warn('[Codes] the memory store answered a delete without its count');
+            throw Object.assign(new Error('The memory store did not confirm the delete'), { status: 502, code: 'memory.unconfirmed' });
+        }
+        return { deleted: Number(doc.deleted), unlinked: Number(doc.unlinked) || 0 };
+    }
+
     /** Everything from one source, gone: the store's own "delete means gone". */
     async function removeBySource(token, source) {
         const doc = await call(token, 'DELETE', `${MEMORY_PATH}/items?source=${encodeURIComponent(source)}`);
         // OpenVibe.AI #1007 keeps a note another source holds too, without this one: `unlinked` counts those.
-        return { deleted: Number(doc.deleted) || 0, unlinked: Number(doc.unlinked) || 0 };
+        return deletedOf(doc);
     }
 
     /**
@@ -129,7 +140,7 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
         if (scope) query.set('scope', String(scope));
         if (!query.toString()) throw Object.assign(new Error('Name a source, a scope or both'), { status: 422, code: 'input.invalid' });
         const doc = await call(token, 'DELETE', `${MEMORY_PATH}/items?${query}`);
-        return { deleted: Number(doc.deleted) || 0, unlinked: Number(doc.unlinked) || 0 };
+        return deletedOf(doc);
     }
 
     /** The summary of one scope: the profile the store builds from the person's own notes. */

@@ -24,7 +24,7 @@ async function startStore() {
         note('03', 'project:demo', ['claude-code'], 'Demo uses pnpm.'),
         note('04', 'project:web', ['cursor', 'claude-code'], 'Web runs on port 3000.'),
     ];
-    const state = { mode: 'new', itemsFail: false };
+    const state = { mode: 'new', itemsFail: false, exportBroken: false, deleteBroken: false };
     const server = http.createServer((req, res) => {
         req.resume();
         req.on('end', () => {
@@ -36,9 +36,12 @@ async function startStore() {
             const scope = url.searchParams.get('scope');
             if (req.method === 'GET' && url.pathname === '/api/v1/memory/items') {
                 if (state.itemsFail) return json(503, { code: 'memory.unavailable', detail: 'down' });
-                return json(200, { items, count: items.length });
+                // OpenVibe.AI's list answers with at most 200 notes; its delete takes every one.
+                const listed = items.slice(0, 200);
+                return json(200, { items: listed, count: listed.length });
             }
             if (req.method === 'GET' && url.pathname === '/api/v1/memory/export') {
+                if (state.exportBroken) { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end('<html>maintenance</html>'); }
                 const honoursSource = state.mode === 'new';
                 const picked = items.filter((i) => (!scope || i.scope === scope) && (!honoursSource || !source || i.sources.includes(source)));
                 return json(200, { format: 'ai.memory-export@1', version: 1, exported_at: WHEN, items: picked.map((i) => ({
@@ -47,6 +50,7 @@ async function startStore() {
             }
             if (req.method === 'DELETE' && url.pathname === '/api/v1/memory/items') {
                 if (!source && !scope) return json(422, { code: 'input.invalid', detail: 'name a source, a scope, or both' });
+                if (state.deleteBroken) { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end('<html>ok</html>'); }
                 const honoursScope = state.mode === 'new';
                 const hit = items.filter((i) => (!source || i.sources.includes(source)) && (!honoursScope || !scope || i.scope === scope));
                 const unlinked = source ? hit.filter((i) => i.sources.length > 1).length : 0;
@@ -207,6 +211,84 @@ await check('a store that does not answer is not an empty one: no count and no d
         assert.ok(!page.text.includes('Delete 0 notes'), 'no zero count');
         const tab = await h.get('/memory?tab=export', { as: user });
         assert.ok(!tab.text.includes('Only part of it'), 'no filter card without the store');
+    } finally { await h.close(); await store.close(); }
+});
+
+await check('a store with more notes than its list holds: the page never names fewer than the delete takes', async () => {
+    const store = await startStore();
+    for (let n = 0; n < 230; n++) store.items.push(note(String(100 + n), 'project:big', ['cursor'], 'Big note ' + n + '.'));
+    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url, CODES_MEMORY_PRECISE_FILTERS: '1' } });
+    try {
+        const user = h.network.addUser('maria');
+        // The store holds 230 notes in big; its list answers with 200 of them, and its delete takes all 230.
+        const page = await h.get('/memory/remove?tab=export&scope=project:big', { as: user });
+        assert.strictEqual(page.status, 200, page.text);
+        assert.ok(!page.text.includes('All 196 notes'), 'not a count lower than what goes');
+        assert.ok(!/Delete \d+ notes/.test(page.text), 'the button names no number it cannot know');
+        assert.ok(page.text.includes('At least 196 notes in big'), 'a floor, said as one');
+        assert.ok(page.text.includes('Delete all of them'), 'the button');
+        // A list that is not full still names the exact count.
+        const small = await h.get('/memory/remove?tab=export&scope=project:demo', { as: user });
+        assert.ok(small.text.includes('At least 2 notes in demo'), 'every list is full here, so this one is a floor too');
+    } finally { await h.close(); await store.close(); }
+});
+
+await check('a project delete drawn here never reaches the previous release as a delete of the whole source', async () => {
+    const store = await startStore();
+    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url, CODES_MEMORY_PRECISE_FILTERS: '1' } });
+    try {
+        const user = h.network.addUser('maria');
+        const page = await h.get('/memory/remove?tab=export&source=cursor&scope=project:demo', { as: user });
+        assert.strictEqual(page.status, 200, page.text);
+        // The release before this one reads only `source` from this form and ignores `scope` and `owner`: a form that
+        // carried `source` would delete Cursor's notes in every project there after a rollback.
+        const start = page.text.indexOf('<form method="post" action="/memory/remove"');
+        const form = page.text.slice(start, page.text.indexOf('</form>', start));
+        assert.ok(!/name="source"/.test(form), 'no field the previous release would delete by');
+        assert.ok(form.includes('name="only_source" value="cursor"'), 'the source travels under its own name');
+        const fields = Object.fromEntries([...form.matchAll(/name="([^"]+)" value="([^"]*)"/g)].map((m) => [m[1], m[2]]));
+        const gone = await h.get('/memory/remove', { as: user, method: 'POST', form: fields });
+        assert.match(flashOf(gone), /Deleted 1 note from Cursor in demo\./);
+        const call = store.last('DELETE', '/api/v1/memory/items');
+        assert.strictEqual(call.params.get('source'), 'cursor');
+        assert.strictEqual(call.params.get('scope'), 'project:demo');
+        // A source alone keeps the field every release reads.
+        const legacy = await h.get('/memory/remove?source=cursor', { as: user });
+        assert.ok(legacy.text.includes('name="source" value="cursor"'));
+    } finally { await h.close(); await store.close(); }
+});
+
+await check('an export answered with no notes list is not handed over as an empty file', async () => {
+    const store = await startStore();
+    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url, CODES_MEMORY_PRECISE_FILTERS: '1' } });
+    try {
+        const user = h.network.addUser('maria');
+        store.state.exportBroken = true;
+        for (const path of ['/memory/export?source=cursor&scope=project:demo', '/memory/export']) {
+            const file = await h.get(path, { as: user });
+            assert.strictEqual(file.status, 303, path + ': ' + file.text);
+            assert.ok(!String(file.headers.get('content-disposition') || '').includes('attachment'), path + ': no download');
+            assert.match(flashOf(file), /Nothing was downloaded/);
+        }
+        store.state.exportBroken = false;
+        const ok = await h.get('/memory/export', { as: user });
+        assert.strictEqual(ok.status, 200);
+    } finally { await h.close(); await store.close(); }
+});
+
+await check('a delete the store answered without its count is never reported as "0 deleted"', async () => {
+    const store = await startStore();
+    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url, CODES_MEMORY_PRECISE_FILTERS: '1' } });
+    try {
+        const user = h.network.addUser('maria');
+        const owner = ownerOf((await h.get('/memory/remove?scope=project:demo', { as: user })).text);
+        store.state.deleteBroken = true;
+        for (const form of [{ scope: 'project:demo', owner, tab: 'export' }, { only_source: 'cursor', scope: 'project:demo', owner, tab: 'export' }, { source: 'cursor', tab: 'notes' }]) {
+            const res = await h.get('/memory/remove', { as: user, method: 'POST', form });
+            const flash = flashOf(res);
+            assert.ok(!/Deleted 0/.test(flash), JSON.stringify(form) + ': ' + flash);
+            assert.match(flash, /error=Your memory store did not say what it deleted/);
+        }
     } finally { await h.close(); await store.close(); }
 });
 

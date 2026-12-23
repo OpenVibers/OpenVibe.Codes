@@ -101,6 +101,7 @@ const PROBLEMS = {
     'input.invalid': 'That change was refused.',
     'memory.unreadable': 'That note could not be read.',
     'memory.unavailable': 'Your memory is not available right now.',
+    'memory.unconfirmed': 'Your memory store did not say what it deleted. Check your notes before you try again.',
     'memory.signed_out': 'Sign in again to see your memory.',
     'memory.services_unavailable': 'Memory services are not configured on OpenVibe yet.',
     'memory.service_not_found': 'That memory service is not connected.',
@@ -128,6 +129,8 @@ const SOURCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 /** The store's scopes: the person's own (`user`) or one project. Never a path. */
 const SCOPE_ID = /^(user|project:[a-z0-9][a-z0-9._-]{0,63})$/;
 const IMPORT_ID = /^mimp_[0-9A-HJKMNP-TV-Z]{26}$/;
+/** The most notes the store's list answers with (OpenVibe.AI memory list): a full list may not be all of them. */
+const LIST_CAP = 200;
 
 const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
 
@@ -696,19 +699,26 @@ function createMemoryRoutes(ctx, kit) {
         }
         const listOf = (i) => (Array.isArray(i.sources) && i.sources.length ? i.sources : [i.source]).map((x) => String(x || '').trim());
         const count = items.filter((i) => (!part.source || listOf(i).includes(part.source)) && (!part.scope || i.scope === part.scope)).length;
+        // The store lists at most LIST_CAP notes, but its delete takes every one: a full list is a floor, not the count.
+        const capped = items.length >= LIST_CAP;
+        const notes = count + (count === 1 ? ' note' : ' notes');
         const what = partName(part);
         const title = part.source && !part.scope ? 'Remove ' + sourceName(part.source) : 'Remove notes' + what;
         const content = header(title, 'What this takes away, before it does.')
-            + '<section class="c4-card"><div class="c4-card-head"><h2>All ' + count + (count === 1 ? ' note' : ' notes') + esc(what) + '</h2></div>'
+            + '<section class="c4-card"><div class="c4-card-head"><h2>' + (capped ? 'At least ' + count + ' notes' : 'All ' + notes) + esc(what) + '</h2></div>'
+            + (capped ? '<p class="c4-hint">Your memory holds more notes than this page lists, so more may go than it counts.</p>' : '')
             + '<p>These notes are deleted from your memory store. Your files on your computer are not touched: your other tools keep them, '
             + 'and the next upload brings them back.</p>'
             + (part.source && filtersOn ? '<p class="c4-hint">A note that another source holds too stays, without ' + esc(sourceName(part.source)) + '.</p>' : '')
             + '<form method="post" action="/memory/remove">'
-            + (part.source ? '<input type="hidden" name="source" value="' + esc(part.source) + '">' : '')
+            // A project delete carries its source as `only_source`: the release before this one reads only `source` and
+            // ignores `scope`, so a form drawn here and posted there after a rollback would take the source from every
+            // project. Without a `source` field it refuses instead.
+            + (part.source ? '<input type="hidden" name="' + (part.scope ? 'only_source' : 'source') + '" value="' + esc(part.source) + '">' : '')
             + (part.scope ? '<input type="hidden" name="scope" value="' + esc(part.scope) + '">' : '')
             + '<input type="hidden" name="owner" value="' + esc(me) + '">'
             + '<input type="hidden" name="tab" value="' + from + '">'
-            + '<button class="c4-button c4-button-danger" type="submit">Delete ' + count + (count === 1 ? ' note' : ' notes') + '</button> '
+            + '<button class="c4-button c4-button-danger" type="submit">' + (capped ? 'Delete all of them' : 'Delete ' + notes) + '</button> '
             + '<a class="c4-opill c4-opill-quiet" href="/memory?tab=' + from + '">Keep them</a></form></section>';
         return page(req, res, 'Memory', wrap(content));
     }
@@ -735,8 +745,13 @@ function createMemoryRoutes(ctx, kit) {
             if (filtersOn && part.bad) return back(req, res, 'export', '', 'That source or project could not be read.');
             const scope = filtersOn ? part.scope : String(req.query.scope || '').slice(0, 80);
             const doc = await withToken(req, res, (token) => memory.exportFile(token, scope || undefined, part.source || undefined));
+            // An answer with no list of notes is not a file: an empty download would read as "you have no notes".
+            if (!doc || !Array.isArray(doc.items)) {
+                log.warn('[Codes] the memory store answered an export without its notes; refused');
+                return back(req, res, 'export', '', 'Your memory store did not send the file. Nothing was downloaded.');
+            }
             // A store that ignored a filter answers with more than was asked: that file is never handed over.
-            const items = doc && Array.isArray(doc.items) ? doc.items : [];
+            const items = doc.items;
             if ((part.source && items.some((i) => !i || i.source !== part.source)) || (scope && items.some((i) => !i || i.scope !== scope))) {
                 log.warn('[Codes] the memory store answered an export with notes outside its filter; refused');
                 return back(req, res, 'export', '', 'Your memory store cannot export only part of it yet. Nothing was downloaded.');
@@ -868,7 +883,8 @@ function createMemoryRoutes(ctx, kit) {
     router.post('/memory/remove', form, async (req, res) => {
         if (refuse(req, res)) return res;
         const body = req.body || {};
-        const part = partOf(body);
+        // A project delete names its source as `only_source` (removePage); `source` beside a scope is taken too.
+        const part = partOf({ source: body.scope ? (body.only_source || body.source) : body.source, scope: body.scope });
         const { source, scope } = part;
         // The page was drawn for one person: a session that changed since then deletes nothing. A page drawn before the
         // owner field existed has none; a project delete is new, so it always carries one.
