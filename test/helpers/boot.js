@@ -1,4 +1,5 @@
 'use strict';
+require('./hermetic-server');
 // The docs tests fetch one page per contract (hundreds); the per-address limit would answer 429 part-way.
 process.env.CODES_RATE_LIMIT_PER_MIN = process.env.CODES_RATE_LIMIT_PER_MIN || '100000';
 // For the same reason the per-actor limits (server/http/actor-limits.js) count nobody unless a test
@@ -27,11 +28,13 @@ async function boot(opts = {}) {
     // the fleet is read from the same answer. A test adds machines with t.bot.addMachine({ id: 'dev_…', node_id, … }).
     const bot = await startBot();
     const env = {
-        NODE_ENV: 'test', PORT: '0', BASE_URL: 'https://openvibe.codes', TRUST_PROXY: '1',
+        // This is an asserted *rendered* canonical URL, never a test socket destination.
+        PORT: '0', BASE_URL: 'https://openvibe.codes', TRUST_PROXY: '1',
         OV_NETWORK_URL: network.url, OV_NETWORK_INTERNAL_URL: network.url,
         OV_OAUTH_CLIENT_ID: 'codes', OV_OAUTH_CLIENT_SECRET: 'codes-secret', COOKIE_SECURE: 'false',
         CODES_BOT_INTERNAL_URL: bot.url,
         ...(typeof opts.env === 'function' ? opts.env(network) : (opts.env || {})),
+        NODE_ENV: 'test',
     };
     const configLib = require('../../server/config');
     const { createApp } = require('../../server/app');

@@ -1,0 +1,13 @@
+/* Mission Control (/mission): the verdict card and the number tiles. Theme tokens only (c4.css sets them per theme). */
+.mc-verdict h2{margin:0;font-size:20px}
+.mc-verdict{border-left:4px solid var(--c4-dot-skip)}
+.mc-verdict.mc-ok{border-left-color:var(--c4-dot-ok)}
+.mc-verdict.mc-open{border-left-color:var(--c4-dot-open)}
+.mc-verdict.mc-bad{border-left-color:var(--c4-dot-bad)}
+.mc-row{min-height:44px}
+.mc-row .c4-row-label a{display:inline-flex;align-items:center;min-height:44px;color:var(--c4-accent)}
+.mc-stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0}
+.mc-stat{background:var(--c4-quiet);border-radius:10px;padding:12px;min-width:0}
+.mc-stat dt{color:var(--c4-muted);font-size:13px}
+.mc-stat dd{margin:4px 0 0;color:var(--c4-ink);font-size:22px;font-weight:650;overflow-wrap:anywhere}
+.c4-card-head a{display:inline-flex;align-items:center;min-height:44px}

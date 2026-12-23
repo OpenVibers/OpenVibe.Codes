@@ -74,7 +74,8 @@ function fakeGit() {
         async streamUrl() { throw new Error('not used'); },
     };
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-git-data-'));
-    const t = await boot({ run, env: { CODES_GIT_INTERNAL_URL: git.url, CODES_GIT_DATA_DIR: dataDir } });
+    // This fixture asserts the public link and job metadata; all Forge requests go to fakeGit().
+    const t = await boot({ run, env: { CODES_GIT_INTERNAL_URL: git.url, CODES_GIT_URL: 'https://git.openvibe.codes', CODES_GIT_DATA_DIR: dataDir } });
     const ada = t.network.addUser('ada');
     const nameless = t.network.addUser('');
     try {
