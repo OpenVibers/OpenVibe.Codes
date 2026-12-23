@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { check, done } = require('./helpers/boot');
-const { runCheck, ending, bounded, window, MAX_OUTPUT } = require('../harness/goal-check');
+const { runCheck, command, ending, bounded, window, MAX_OUTPUT } = require('../harness/goal-check');
 
 (async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-check-'));
@@ -81,6 +81,27 @@ const { runCheck, ending, bounded, window, MAX_OUTPUT } = require('../harness/go
             const pid = Number(fs.readFileSync(path.join(dir, 'helper.pid'), 'utf8'));
             await new Promise((res) => setTimeout(res, 100));
             assert.throws(() => process.kill(pid, 0), 'the helper is gone');
+        });
+
+        await check('a check that exits inside its time limit is its exit code, even while a helper holds the output past the limit', async () => {
+            // bash exits at once; the helper keeps the pipe open past the 300 ms limit but inside the 1 s drain
+            const r = await command('sleep 30 & echo done', { cwd: dir, timeoutMs: 300, drainMs: 1000 });
+            assert.equal(r.timed_out, false, 'the command itself ended inside the limit');
+            assert.equal(r.exit_code, 0);
+            assert.equal(r.ok, true);
+            assert.equal(r.stopped_leftovers, true);
+        });
+
+        await check('the marker counts every byte left out, a character cut at the end of the head included', async () => {
+            const raw = Buffer.concat([Buffer.alloc(67, 'a'), Buffer.from('日'), Buffer.alloc(500, 'b')]);   // 日 straddles the 68-byte head
+            const w = window(200);
+            w.add(raw);
+            const text = w.text();
+            const m = /\n… (\d+) bytes of output left out …\n/.exec(text);
+            assert.ok(m, text);
+            const kept = Buffer.byteLength(text.replace(m[0], ''), 'utf8');
+            assert.equal(Number(m[1]) + kept, raw.length);
+            assert.ok(!text.includes('\ufffd'));
         });
 
         await check('a check past its time limit is a timeout, not an exit code, and keeps what it printed', async () => {

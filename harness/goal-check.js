@@ -16,13 +16,23 @@
  */
 
 const { spawn } = require('child_process');
-const { StringDecoder } = require('string_decoder');
 
 /** What a check's own output may take of the result channel: the verifier's evidence window is 256 KB. */
 const MAX_OUTPUT = 256 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
 /** How long a finished command's leftover helpers may hold its output open before they are stopped. */
 const DRAIN_MS = 2_000;
+
+/** Where the last whole UTF-8 character in buf ends: a lead byte whose continuation bytes were cut is left out. */
+function wholeEnd(buf) {
+    for (let back = 1; back <= Math.min(4, buf.length); back++) {
+        const b = buf[buf.length - back];
+        if ((b & 0xc0) === 0x80) continue;
+        const need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1;
+        return need > back ? buf.length - back : buf.length;
+    }
+    return buf.length;
+}
 
 /**
  * Output kept by bytes as a head and a tail (the start says what ran, the end says how it ended), with a marker for
@@ -53,11 +63,11 @@ function window(max = MAX_OUTPUT) {
         text() {
             // Nothing left out: head and tail are the whole output, so decode them joined (a character may straddle the junction).
             if (bytes <= head.length + tail.length) return Buffer.concat([head, tail]).toString('utf8');
-            const start = new StringDecoder('utf8').write(head);   // holds back a character cut at the end
+            const end = wholeEnd(head);   // a character cut at the end of the head is left out, and counted
             let from = 0;
             while (from < 3 && from < tail.length && (tail[from] & 0xc0) === 0x80) from++;   // a character cut at the start
-            const omitted = bytes - head.length - tail.length + from;
-            return `${start}\n… ${omitted} bytes of output left out …\n${tail.subarray(from).toString('utf8')}`;
+            const omitted = bytes - end - (tail.length - from);
+            return `${head.subarray(0, end).toString('utf8')}\n… ${omitted} bytes of output left out …\n${tail.subarray(from).toString('utf8')}`;
         },
     };
 }
@@ -114,6 +124,9 @@ function command(value, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env
         child.on('close', () => finish());
         child.on('exit', (code, signal) => {
             exit = { code, signal };
+            // The command ended inside its time limit, so its exit code is the answer: a helper still holding the output
+            // is the drain's to stop, not a timeout.
+            if (!timedOut) clearTimeout(timer);
             drain = setTimeout(() => { leftover = true; stop(); finish(); }, timedOut ? 200 : drainMs);
         });
     });
