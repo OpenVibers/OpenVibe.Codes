@@ -96,6 +96,38 @@ function failingKill(asked) {
             assert.ok(gone(pid), 'the helper is gone: the check settled only once the stop closed its output');
         });
 
+        await check('a helper that sent its output elsewhere is stopped and reported too, not left running after a pass', async () => {
+            if (process.platform === 'win32') return;
+            const r = await runCheck({ kind: 'command', value: 'sleep 30 >/dev/null 2>&1 & echo $! > quiet.pid; echo done' }, { cwd: dir });
+            const pid = Number(fs.readFileSync(path.join(dir, 'quiet.pid'), 'utf8'));
+            try {
+                assert.equal(r.ok, true, r.output);
+                assert.equal(r.exit_code, 0);
+                assert.equal(r.stopped_leftovers, true, 'the record says a helper was stopped');
+                assert.equal(r.cleanup_failed, undefined);
+                assert.equal(r.output.trim(), 'done');
+                assert.ok(gone(pid), 'the helper is gone once the check settled');
+            } finally {
+                try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+            }
+            // a stop of such a helper that fails is a failed cleanup, not a pass
+            const asked = [];
+            try {
+                const held = await command('sleep 30 >/dev/null 2>&1 & echo done', { cwd: dir, settleMs: 300, kill: failingKill(asked) });
+                assert.equal(asked.length, 1, 'the leftover was asked to stop');
+                assert.equal(held.exit_code, 0);
+                assert.equal(held.ok, false);
+                assert.equal(held.cleanup_failed, true);
+                assert.equal(held.stopped_leftovers, undefined);
+            } finally {
+                for (const g of asked) { try { process.kill(g, 'SIGKILL'); } catch { /* gone */ } }
+            }
+            // a check that leaves nothing behind says nothing was stopped
+            const clean = await runCheck({ kind: 'command', value: 'sleep 0.1 & wait; echo done' }, { cwd: dir });
+            assert.equal(clean.ok, true);
+            assert.equal(clean.stopped_leftovers, undefined);
+        });
+
         await check('a check that exits inside its time limit is its exit code, even while a helper holds the output past the limit', async () => {
             // bash exits at once; the helper keeps the pipe open past the 2 s limit but inside the 4 s drain
             const r = await command('sleep 30 & echo done', { cwd: dir, timeoutMs: 2000, drainMs: 4000 });

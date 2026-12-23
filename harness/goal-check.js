@@ -17,6 +17,7 @@
  */
 
 const { spawn } = require('child_process');
+const { groupRunning, confirmTree } = require('./process');
 
 /** What a check's own output may take of the result channel: the verifier's evidence window is 256 KB. */
 const MAX_OUTPUT = 256 * 1024;
@@ -209,7 +210,17 @@ function command(value, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env
         child.stdout.on('data', (c) => out.add(c));
         child.stderr.on('data', (c) => out.add(c));
         child.on('error', (e) => finish(e));
-        child.on('close', () => finish());
+        // The output closed, but the command's own group may still run a helper that sent its output elsewhere (a server
+        // started with `> log 2>&1 &`). It is a leftover like one holding the output: stopped, confirmed gone inside
+        // SETTLE_MS and reported, never left running after a check that reads as a plain pass.
+        child.on('close', () => {
+            if (settled) return;
+            if (!group || stopping || !exit || !child.pid || !groupRunning(child.pid)) return finish();
+            leftover = true;
+            stopping = true;
+            try { kill(-child.pid, 'SIGKILL'); } catch (e) { if (!e || e.code !== 'ESRCH') killFailed = true; }
+            confirmTree(child.pid, settleMs, groupRunning).then((gone) => finish(null, !gone), () => finish(null, true));
+        });
         child.on('exit', (code, signal) => {
             exit = { code, signal };
             if (stopping) return;   // a stop is under way: its own deadline settles the check
