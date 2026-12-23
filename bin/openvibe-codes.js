@@ -32,6 +32,8 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
   openvibe-codes doctor [--profile <actor>]   every agent here: installed, signed in, ready, and the one command that
                                        fixes what is missing
   openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root)
+  openvibe-codes upgrade <agent…> [--to <version>]   a new version beside the old one, checked with no keys, then
+                                       switched in one step: jobs already running keep the version they started on
   openvibe-codes login <agent> [--profile <actor>]   the agent's own sign-in, kept in that actor's homes
   openvibe-codes agents                       which agents this machine can run, and why not the others
   openvibe-codes logins                      the coding CLIs here: installed, signed in, and their limit windows
@@ -278,6 +280,21 @@ async function main() {
         for (const id of ids) {
             const r = provision.install(id, env, { log: (m) => { if (!o.json) out(dim(m)); } });
             if (o.json) out(JSON.stringify({ id, ...r })); else out(`${r.ok ? '✔' : '✗'} ${id}${r.ok ? dim(` ${[r.where, r.version].filter(Boolean).join(' · ')}`) : ` ${r.error}`}`);
+            if (!r.ok) bad++;
+        }
+        return bad ? 1 : 0;
+    }
+    if (cmd === 'upgrade') {
+        if (!o._.length) { out('which agents? openvibe-codes upgrade claude-code codex …  [--to <version>]'); return 1; }
+        // An option this command does not know (`--to=2.1.0`, a typo) or `--to` with nothing after it would otherwise
+        // fall back to npm's latest: refuse, and change nothing.
+        const unknown = Object.keys(o).filter((key) => !['_', 'json', 'to', 'profile', 'forAgent'].includes(key));
+        if (unknown.length) { out(`upgrade does not know --${unknown[0]}: openvibe-codes upgrade <agent…> [--to <version>]`); return 1; }
+        if ('to' in o && (typeof o.to !== 'string' || !o.to || o.to.startsWith('--'))) { out('--to needs a version (like 2.1.325); nothing was changed'); return 1; }
+        let bad = 0;
+        for (const id of o._) {
+            const r = provision.upgrade(id, env, { to: 'to' in o ? o.to : null, log: (m) => { if (!o.json) out(dim(m)); } });
+            if (o.json) out(JSON.stringify({ id, ...r })); else out(`${r.ok ? '✔' : '✗'} ${id}${r.ok ? ` ${r.from ? `${r.from} → ` : ''}${r.to}` : ` ${r.error}`}`);
             if (!r.ok) bad++;
         }
         return bad ? 1 : 0;
