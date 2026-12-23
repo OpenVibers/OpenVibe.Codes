@@ -29,8 +29,10 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
   openvibe-codes setup [--profile <actor>] [--agents a,b] [--login own|locker|exchange]
                                        get this machine ready for an actor in one step: installs the agents, makes the
                                        actor's own home, its Locker key, and says what is ready and what is left
-  openvibe-codes doctor [--profile <actor>]   every agent here: installed, signed in, ready, and the one command that
-                                       fixes what is missing
+  openvibe-codes doctor [--profile <actor>] [--offline] [--prune]   every agent here: installed, signed in, ready,
+                                       the one command that fixes what is missing, its version, npm's newest build
+                                       (not with --offline) and the older versions kept on disk; --prune removes the
+                                       older ones no running job uses
   openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root),
                                        beside any copy a running job uses
   openvibe-codes upgrade <agent…> [--to <version>]   a new version beside the old one, checked with no keys, then
@@ -105,6 +107,8 @@ function parse(argv) {
         else if (a === '--no-handoff') opts.handoff = false;
         else if (a === '--no-install') opts.install = false;
         else if (a === '--all') opts.all = true;
+        else if (a === '--prune') opts.prune = true;
+        else if (a === '--offline') opts.offline = true;
         else if (a === '--help' || a === '-h') opts.help = true;
         else if (a.startsWith('--')) { const k = a.slice(2); opts[k] = argv[++i]; }
         else opts._.push(a);
@@ -345,11 +349,31 @@ async function main() {
                 out(dim('  then set OPENVIBE_CODES_LOGIN_<AGENT>=locker:<item id> and OPENVIBE_LOCKER_TOKEN for the runs'));
             }
         }
-        const rows = provision.doctor(adaptersFor(env), env, { logins: probeLogins({ home: env.HOME, env }) });
-        if (o.json) { out(JSON.stringify({ profile: env.OPENVIBE_CODES_PROFILE || null, agents: rows }, null, 2)); return 0; }
+        // Old versions go only when asked (--prune), and only those no running process uses (harness-updates.md).
+        const pruned = cmd === 'doctor' && o.prune ? provision.prune(env) : null;
+        // npm's newest build is asked only by doctor, and not --offline: setup has just installed it.
+        const cache = new Map();
+        const rows = provision.doctor(adaptersFor(env), env, { logins: probeLogins({ home: env.HOME, env }) })
+            .map((r) => ({ ...r, versions: provision.versions(r.id, env, { latest: cmd === 'doctor' && !o.offline, cache }) }));
+        const failed = !!(pruned && !pruned.ok);
+        if (o.json) { out(JSON.stringify({ profile: env.OPENVIBE_CODES_PROFILE || null, agents: rows, ...(pruned ? { pruned } : {}) }, null, 2)); return failed ? 1 : 0; }
         if (env.OPENVIBE_CODES_PROFILE) out(dim(`actor ${env.OPENVIBE_CODES_PROFILE} · ${env.OPENVIBE_CODES_PROFILE_DIR}`));
-        for (const r of rows) out(`${r.ready ? '✔' : r.installed ? '◐' : '·'} ${r.id.padEnd(16)} ${r.ready ? dim(`ready · ${r.login} login`) : dim(r.fix || '')}`);
-        return rows.some((r) => r.ready) ? 0 : 1;
+        for (const r of rows) {
+            out(`${r.ready ? '✔' : r.installed ? '◐' : '·'} ${r.id.padEnd(16)} ${r.ready ? dim(`ready · ${r.login} login`) : dim(r.fix || '')}`);
+            const v = r.versions;
+            if (!v || (!v.current && !v.older.length)) continue;
+            const parts = [v.current ? `version ${v.current}${v.in_place ? ' (installed in place)' : ''}` : 'no version linked'];
+            if (v.newest) parts.push(v.upgrade ? `newest ${v.newest}: ${v.upgrade}` : 'up to date');
+            if (v.older.length) parts.push(`older on disk: ${v.older.join(', ')}${pruned ? '' : ' (openvibe-codes doctor --prune)'}`);
+            out(dim(`  ${' '.repeat(16)} ${parts.join(' · ')}`));
+        }
+        if (pruned && !pruned.ok) out(`✗ ${pruned.error}`);
+        for (const a of (pruned && pruned.agents) || []) {
+            for (const v of a.removed) out(`removed ${a.id} ${v}`);
+            for (const k of a.kept) out(`kept ${a.id} ${k.version}: ${k.why}`);
+        }
+        if (pruned && pruned.ok && !pruned.agents.some((a) => a.removed.length || a.kept.length)) out(dim('no older versions to remove'));
+        return failed || !rows.some((r) => r.ready) ? 1 : 0;
     }
 
     if (cmd === 'agents') {

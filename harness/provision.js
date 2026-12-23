@@ -25,6 +25,8 @@
  *   home(env) / withTools(env) / profileEnv(env, actor)
  *   install(id, env, { spawn }) / ensure(adapter, env, opts)   an npm harness lands side by side, as an upgrade does
  *   upgrade(id, env, { to })                       a new version beside the old, proven without keys, switched in one rename
+ *   versions(id, env, { latest }) / prune(env)     the version in use, npm's newest build, the older ones kept; removing
+ *                                                  the older ones no running job uses
  *   lockerKeys(env, actor) / lockerLogin(id, env, { fetch, item }) / exchangeLogin(id, env)
  *   doctor(adapters, env)                          every harness: installed, signed in, ready, and the one command that fixes it
  */
@@ -146,7 +148,7 @@ function install(id, env = process.env, { spawn = spawnSync, log = () => {} } = 
 // Where the versions live: tools/versions/<package>/<version>, one store per npm package, so two harness ids on one
 // package and one command (claude-code and claude-other: tools/bin/claude) share it and both name the same version. A
 // version folder is published whole (installed and proven in a private staging folder beside it, then renamed into
-// place) and never changed or removed afterwards: another upgrade, or a job, may already be using it.
+// place) and never changed afterwards. Only prune() removes one: an old version no running process is using.
 
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
 const VERSION_IN = /(?<![0-9A-Za-z.])(\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)/;
@@ -286,6 +288,153 @@ function upgrade(id, env = process.env, { to = null, spawn = spawnSync, log = ()
     }
 }
 
+// ── What is on disk, what npm has, and removing the old versions no job uses any more ──
+
+/** Orders two versions (x.y.z, a pre-release below its release). */
+function compareVersions(a, b) {
+    const [am, ap = ''] = String(a).split(/-(.*)/s);
+    const [bm, bp = ''] = String(b).split(/-(.*)/s);
+    const an = am.split('.').map(Number);
+    const bn = bm.split('.').map(Number);
+    for (let i = 0; i < 3; i++) if (an[i] !== bn[i]) return an[i] - bn[i];
+    if (ap === bp) return 0;
+    if (!ap) return 1;
+    if (!bp) return -1;
+    return ap < bp ? -1 : 1;
+}
+
+/** The published version folders of a store, newest first (a staging or removing folder is never one). */
+function keptVersions(r, env) {
+    let names = [];
+    try { names = fs.readdirSync(versionsDir(r, env)); } catch { return []; }
+    return names.filter((n) => VERSION_RE.test(n)).sort(compareVersions).reverse();
+}
+
+/** The version of a copy an older runner installed in place (tools/lib/node_modules/<pkg>), when the link runs it. */
+function inPlaceVersion(r, env) {
+    const dir = path.join(absTools(env), 'lib', 'node_modules', ...String(r.pkg).split('/'));
+    try {
+        const real = fs.realpathSync(path.join(absTools(env), 'bin', r.bin));
+        if (!real.startsWith(fs.realpathSync(dir) + path.sep)) return null;
+        const v = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version;
+        return VERSION_RE.test(String(v)) ? v : null;
+    } catch { return null; }
+}
+
+/** npm's newest stable build of a package with a downloadable tarball (what an upgrade would adopt), or null. */
+function newestPublished(r, env, { spawn = spawnSync } = {}) {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ovc-view-'));
+    try {
+        const npm = env.OPENVIBE_CODES_NPM || 'npm';
+        const view = spawn(npm, ['view', `${r.pkg}@latest`, 'version', 'dist.tarball', '--json'], { env: packageEnv(env, scratch), cwd: scratch, encoding: 'utf8', timeout: 30_000 });
+        if (!view || view.error || view.status !== 0) return null;
+        let meta = null;
+        try { meta = JSON.parse(String(view.stdout || '')); } catch { return null; }
+        const v = meta && !Array.isArray(meta) && typeof meta.version === 'string' ? meta.version : '';
+        return VERSION_RE.test(v) && !v.includes('-') && /^https:\/\//.test(String(meta['dist.tarball'] || '')) ? v : null;
+    } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+}
+
+/**
+ * One npm harness's versions: { current, in_place, newest, older, upgrade }. `current` is what tools/bin/<bin> runs
+ * (from the versions folders, or an older runner's in-place copy); `older` the other versions kept on disk, newest
+ * first; `newest` npm's newest distributable build, asked only with `latest` (and only for an installed harness), with
+ * no key or runner config (packageEnv). Null for a harness that is not installed with npm.
+ */
+function versions(id, env = process.env, { latest = false, spawn = spawnSync, cache = new Map() } = {}) {
+    const r = recipeOf(id);
+    if (!r || r.via !== 'npm' || !r.bin) return null;
+    const active = activeVersion(id, env);
+    const placed = active ? null : inPlaceVersion(r, env);
+    const current = active || placed;
+    const older = keptVersions(r, env).filter((v) => v !== active);
+    let newest = null;
+    if (latest && current) {
+        if (!cache.has(r.pkg)) cache.set(r.pkg, newestPublished(r, env, { spawn }));
+        newest = cache.get(r.pkg);
+    }
+    const behind = newest && compareVersions(newest, current) > 0;
+    return { current, in_place: !!placed, newest, older, upgrade: behind ? `openvibe-codes upgrade ${id}` : null };
+}
+
+/**
+ * Which versions of a store running processes use, read from /proc: a process whose program, working folder, command
+ * line or mapped files lie in tools/versions/<package>/<version> uses that version. One started through the link
+ * (tools/bin/<bin>, as a job's agent is) runs whichever version the link named when it began, which cannot be told
+ * afterwards, so it counts as using them all. Null where there is no /proc to read.
+ */
+function versionsInUse(r, env, { procRoot = '/proc' } = {}) {
+    let pids;
+    try { pids = fs.readdirSync(procRoot).filter((n) => /^\d+$/.test(n)); } catch { return null; }
+    const stores = [versionsDir(r, env)];
+    try { stores.push(fs.realpathSync(stores[0])); } catch { /* not there yet */ }
+    const binDir = path.join(absTools(env), 'bin');
+    const links = new Set([path.join(binDir, r.bin)]);
+    try { links.add(path.join(fs.realpathSync(binDir), r.bin)); } catch { /* not there yet */ }
+    const used = new Map();
+    const viaLink = [];
+    const read = (fn) => { try { return fn(); } catch { return null; } };
+    for (const pid of pids) {
+        const dir = path.join(procRoot, pid);
+        const paths = [read(() => fs.readlinkSync(path.join(dir, 'exe'))), read(() => fs.readlinkSync(path.join(dir, 'cwd')))];
+        for (const arg of String(read(() => fs.readFileSync(path.join(dir, 'cmdline'), 'utf8')) || '').split('\0')) paths.push(arg);
+        for (const line of String(read(() => fs.readFileSync(path.join(dir, 'maps'), 'utf8')) || '').split('\n')) {
+            const at = line.indexOf('/');
+            if (at >= 0) paths.push(line.slice(at).replace(/ \(deleted\)$/, ''));
+        }
+        for (const p of paths) {
+            if (!p || !path.isAbsolute(p)) continue;
+            if (links.has(p)) { if (!viaLink.includes(pid)) viaLink.push(pid); continue; }
+            for (const store of stores) {
+                if (!p.startsWith(store + path.sep)) continue;
+                const v = p.slice(store.length + 1).split(path.sep)[0];
+                if (VERSION_RE.test(v)) used.set(v, [...new Set([...(used.get(v) || []), pid])]);
+            }
+        }
+    }
+    return { used, viaLink };
+}
+
+/**
+ * Removes the older versions of each npm harness (or of `ids`) that no running process uses. The version the link
+ * points at always stays, and so does every version while a process started through the link is still running.
+ * A version leaves in one rename out of the store before it is deleted; if the link was switched back to it meanwhile,
+ * it is put back. Returns { ok, agents: [{ id, removed, kept: [{ version, why }] }] }, or { ok: false, error }
+ * where running processes cannot be seen (then nothing is removed).
+ */
+function prune(env = process.env, { ids = null, procRoot = '/proc', log = () => {} } = {}) {
+    const seen = new Set();
+    const agents = [];
+    for (const id of ids || Object.keys(recipes)) {
+        const r = recipeOf(id);
+        if (!r || r.via !== 'npm' || !r.bin || seen.has(storeOf(r))) continue;
+        seen.add(storeOf(r));
+        const active = activeVersion(id, env);
+        const old = keptVersions(r, env).filter((v) => v !== active);
+        if (!old.length) continue;
+        const inUse = versionsInUse(r, env, { procRoot });
+        if (!inUse) return { ok: false, error: 'the running jobs cannot be seen here (no /proc): nothing was removed' };
+        const row = { id, removed: [], kept: [] };
+        for (const v of old) {
+            if (inUse.viaLink.length) { row.kept.push({ version: v, why: `a job started through ${r.bin} is still running (pid ${inUse.viaLink.join(', ')}): try again when it ends` }); continue; }
+            if (inUse.used.has(v)) { row.kept.push({ version: v, why: `a job is using it (pid ${inUse.used.get(v).join(', ')})` }); continue; }
+            const dir = path.join(versionsDir(r, env), v);
+            const away = path.join(versionsDir(r, env), `.removing-${v}-${crypto.randomBytes(6).toString('hex')}`);
+            try { fs.renameSync(dir, away); } catch (e) { row.kept.push({ version: v, why: `could not remove it (${e.code || 'error'})` }); continue; }
+            if (activeVersion(id, env) === v) {
+                fs.renameSync(away, dir);
+                row.kept.push({ version: v, why: 'it was switched back to while being removed' });
+                continue;
+            }
+            fs.rmSync(away, { recursive: true, force: true });
+            log(`removed ${id} ${v}`);
+            row.removed.push(v);
+        }
+        agents.push(row);
+    }
+    return { ok: true, agents };
+}
+
 /** Installs the harness a run needs when it is missing and installing is allowed (OPENVIBE_CODES_AUTOINSTALL, default on). */
 function ensure(adapter, env, opts = {}) {
     if (!adapter || adapter.kind !== 'cli' || !recipeOf(adapter.id)) return { ok: true, skipped: true };
@@ -384,4 +533,4 @@ function doctor(adapters, env, { logins = [] } = {}) {
 // the machine waits for the approval on its own.
 const LOGIN_ARGS = { 'claude-code': ['auth', 'login'], codex: ['login', '--device-auth'], opencode: ['auth', 'login'], 'command-code': ['login'] };
 
-module.exports = { LOGIN_ARGS, recipes, recipeOf, home, withTools, profileEnv, install, ensure, upgrade, activeVersion, packageEnv, lockerKeys, lockerLogin, exchangeLogin, doctor, LOGIN_ENV };
+module.exports = { LOGIN_ARGS, recipes, recipeOf, home, withTools, profileEnv, install, ensure, upgrade, activeVersion, packageEnv, versions, prune, compareVersions, lockerKeys, lockerLogin, exchangeLogin, doctor, LOGIN_ENV };
