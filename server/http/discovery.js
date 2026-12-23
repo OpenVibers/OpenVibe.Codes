@@ -126,6 +126,8 @@ function llmsTxt({ name, summary, details, sections = [], optional = [], base = 
     return out.join('\n');
 }
 
+const { bridgeState } = require('./task-bridge-api');
+
 function createDiscoveryRoutes(ctx) {
     const { config, governance = [] } = ctx;
     const r = asyncRouter();
@@ -182,7 +184,9 @@ curl -fsS -H "Accept: text/markdown" "${abs('/start')}" | head -20
                 { title: 'Machine-readable', links: [
                     { title: 'The agent catalog (JSON)', url: abs('/api/v1/harnesses'), note: 'every harness with its agents (platform.harness-offer@1 rows)' },
                     { title: 'The agent manifest (JSON)', url: abs('/.well-known/agent.json'), note: 'what this site tells an agent about itself' },
-                    { title: 'MCP servers', url: abs('/.well-known/mcp.json'), note: 'the OpenVibe network MCP server' },
+                    { title: 'MCP servers', url: abs('/.well-known/mcp.json'), note: bridgeState(config) === 'on'
+                        ? 'your own Codes tasks at /mcp/tasks (sign in with OpenVibe), and the OpenVibe network MCP server'
+                        : 'the OpenVibe network MCP server' },
                     { title: 'OpenAPI 3.1 document', url: abs('/openapi.json'), note: 'the public coding-agent API' },
                 ], notes: [
                     'POST /api/v1/harnesses/route — pick a harness for a task: send { task, requirements? } and get { selected, reasons, candidates }. It answers POST only, so there is no page here to fetch; the catalog and the router are described at /harnesses and /start.',

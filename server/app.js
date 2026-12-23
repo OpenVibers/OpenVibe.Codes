@@ -405,7 +405,8 @@ async function createApp(opts = {}) {
     const agentLayer = express();
     ctx.renderPublicPage = require('./agent-pages').createAgentPages(ctx, pageRoutes.publicViews, { home: () => c4Routes && c4Routes.visitorHome() }).renderPublicPage;
     require('openvibe-shared/agent-layer').mount(agentLayer, {
-        descriptor: require('./agent-descriptor'),
+        // With the task bridge serving, /mcp/tasks is Codes' own MCP server, listed before the network's.
+        descriptor: require('./http/task-bridge-mcp').advertise(require('./agent-descriptor'), config),
         render: ctx.renderPublicPage,
     });
     app.use((req, res, next) => {

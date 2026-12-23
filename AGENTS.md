@@ -110,6 +110,8 @@ never UPDATE a version body.
 - The task bridge's MCP endpoint (`POST /mcp/tasks`, off unless `CODES_TASK_BRIDGE_ENABLED=1`) takes only the
   person's own Network token as a Bearer; a 401 names `/.well-known/oauth-protected-resource/mcp/tasks` (RFC 9728),
   which names Network as the authorization server.
+  While it serves (switched on and with its secret), `/.well-known/mcp.json`, `agent.json`, llms.txt and every
+  Markdown twin name it as Codes' own MCP server, before the network's (`advertise()` in `task-bridge-mcp.js`).
 
 ## Frontend loading model
 
