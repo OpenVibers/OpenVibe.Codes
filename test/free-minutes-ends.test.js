@@ -10,6 +10,9 @@
  * - A PR wake whose reply was lost keeps its hold, and the receipt recovered later settles it.
  * - A submit whose answer is unknown (a timeout, a 5xx) keeps its hold: Run may be running the job. Only a proven
  *   refusal gives it back.
+ * - A race's check jobs (placed by Run) and an agent sign-in or agent-home set-up on a shared node hold before they are
+ *   sent, are capped to the hold, are refused when the day is used, and are settled by their run.job.* end.
+ * - A job is never charged more than its hold, however late its end comes.
  */
 const assert = require('assert');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
@@ -203,6 +206,95 @@ const REPO = 'https://github.com/Octocat/Hello-World';
             assert.strictEqual(calls[calls.length - 1].node, SHARED);
             holds = await holdsOf(gil.subject);
             assert.deepStrictEqual(holds.map((h) => h.state), ['held'], 'the turn\'s minutes stay held');
+        });
+
+        await check('race-checks: a race\'s check jobs, placed by Run, hold before they are sent, run no longer than the hold, and their end settles it', async () => {
+            const ivy = t.network.addUser('ivy');
+            // Both sides run on her own machine: they hold nothing. The check jobs are placed by Run, so they may land
+            // on a shared node and must hold.
+            await db.exec(
+                `INSERT INTO codes_machine_fleet (subject, machine, name, agent, installed, signed_in, online, reported_at)
+                 VALUES ($1, $2, 'box', 'codex', true, true, true, now()), ($1, $2, 'box', 'opencode', true, true, true, now())`, [ivy.subject, OWN]);
+            const race = await t.ctx.races.start({ subject: ivy.subject, project: PROJECT, agents: ['codex', 'opencode'], repo: REPO, prompt: 'Fix the typo' });
+            assert.ok(race.sides.every((s) => s.task_id), JSON.stringify(race.sides));
+            assert.strictEqual((await holdsOf(ivy.subject)).length, 0, 'the sides ran on her own machine');
+            const sends = calls.length;
+            for (const side of race.sides) {
+                const row = await rowOf(side.task_id);
+                const branch = `openvibe-codes/free-${side.slot}`;
+                await tasks.applyEvent(row, { state: 'succeeded', job: { id: row.job_id, state: 'succeeded', placement: { node: OWN }, result: { ...done_, push: { pushed: true, branch } } } });
+            }
+            const checks = calls.slice(sends).filter((c) => c.args && c.args.kind === 'check');
+            assert.strictEqual(checks.length, 1, 'the first check holds the whole day; the second is not sent');
+            assert.strictEqual(checks[0].limits.wall_ms, DAILY * MIN, 'its wall clock is capped to the hold');
+            let holds = await holdsOf(ivy.subject);
+            assert.deepStrictEqual(holds.map((h) => [h.state, Number(h.held_ms), h.node]), [['held', DAILY * MIN, null]]);
+            const rows = await db.many('SELECT * FROM codes_race_checks WHERE race_id = $1 ORDER BY slot', [race.id]);
+            const sent = rows.find((c) => c.job_id);
+            const skipped = rows.find((c) => !c.job_id);
+            assert.strictEqual(holds[0].job_id, sent.job_id, 'the hold names the check job');
+            assert.strictEqual(skipped.state, 'skipped');
+            assert.match(String(skipped.error), /free minutes on shared nodes are used/, skipped.error);
+
+            // The check ran two minutes on the shared node: that is used, the rest comes back.
+            const t0 = Date.now() - 5 * MIN;
+            await deliver(sent.job_id, { state: 'succeeded', result: { kind: 'check', conclusion: 'success', steps: [] }, placement: { node: SHARED, provider: null, region: null }, timings: { placed_at: iso(t0), started_at: iso(t0), finished_at: iso(t0 + 2 * MIN) } });
+            holds = await holdsOf(ivy.subject);
+            assert.deepStrictEqual(holds.map((h) => [h.state, Number(h.used_ms)]), [['settled', 2 * MIN]]);
+            assert.strictEqual((await policyOf(ivy)).left_minutes, DAILY - 2);
+        });
+
+        await check('pinned-jobs: an agent sign-in and an agent-home set-up on a shared node hold, are capped, are refused with 429 when the day is used, and their ends settle', async () => {
+            const hal = t.network.addUser('hal');
+            t.bot.addMachine({ id: SHARED, node_id: NODE, name: 'shared-1', online: true });
+            const me = (method, path, body) => t.get(`/api/v1/me${path}`, { as: hal, method, json: body });
+
+            const signIn = await me('POST', '/agents/codex/sign-in', { machine: NODE });
+            assert.strictEqual(signIn.status, 201, signIn.text);
+            let sent = calls[calls.length - 1];
+            assert.deepStrictEqual([sent.node, sent.limits.wall_ms], [SHARED, 10 * MIN], 'a sign-in holds its ten minutes');
+            const saved = await me('PUT', '/home', { spec: { format: 'openvibe.home@1', agents: ['codex'], repos: [] } });
+            assert.strictEqual(saved.status, 200, saved.text);
+            const home = await me('POST', '/home/apply', { machine: NODE });
+            assert.strictEqual(home.status, 201, home.text);
+            sent = calls[calls.length - 1];
+            assert.deepStrictEqual([sent.node, sent.limits.wall_ms], [SHARED, (DAILY - 10) * MIN], 'the set-up runs no longer than what is left');
+            let holds = await holdsOf(hal.subject);
+            assert.deepStrictEqual(holds.map((h) => [h.state, Number(h.held_ms), h.job_id]), [['held', 10 * MIN, signIn.json().job_id], ['held', (DAILY - 10) * MIN, home.json().job_id]]);
+
+            // The day is held: another sign-in is a 429 with the reason, and nothing is sent.
+            const sends = calls.length;
+            const refused = await me('POST', '/agents/claude-code/sign-in', { machine: NODE });
+            assert.strictEqual(refused.status, 429, refused.text);
+            assert.strictEqual(refused.json().code, 'codes.free_minutes_used');
+            assert.strictEqual(calls.length, sends, 'no job was sent');
+
+            // Their ends settle by event: the sign-in ran a minute; the set-up's end came late, and is never charged
+            // more than its hold.
+            const t0 = Date.now() - 3 * 60 * MIN;
+            await deliver(signIn.json().job_id, { state: 'succeeded', placement: { node: SHARED, provider: null, region: null }, timings: { placed_at: iso(t0), started_at: iso(t0), finished_at: iso(t0 + MIN) } });
+            await deliver(home.json().job_id, { state: 'succeeded', placement: { node: SHARED, provider: null, region: null }, timings: { placed_at: iso(t0), started_at: iso(t0), finished_at: iso(t0 + 2 * 60 * MIN) } });
+            holds = await holdsOf(hal.subject);
+            assert.deepStrictEqual(holds.map((h) => [h.state, Number(h.used_ms)]), [['settled', MIN], ['settled', (DAILY - 10) * MIN]]);
+            assert.strictEqual((await policyOf(hal)).left_minutes, 9);
+
+            // Her own machine holds nothing and is never refused.
+            t.bot.addMachine({ id: OWN, node_id: 'lnk_hal_own', name: 'own', online: true });
+            const own = await me('POST', '/agents/opencode/sign-in', { machine: 'lnk_hal_own' });
+            assert.strictEqual(own.status, 201, own.text);
+            assert.deepStrictEqual([calls[calls.length - 1].node, calls[calls.length - 1].limits.wall_ms], [OWN, 10 * MIN]);
+            assert.strictEqual((await holdsOf(hal.subject)).length, 2);
+        });
+
+        await check('settle-capped: an end later than the hold is charged the hold, never more', async () => {
+            const jo = t.network.addUser('jo');
+            const fm = t.ctx.freeMinutes;
+            const hold = await fm.hold({ subject: jo.subject, key: 'fmk-capped', node: SHARED, wallMs: 5 * MIN });
+            await fm.attach(hold.id, 'job_01J8Z3Q4R5S6T7V8W9X0Y1ZCAP');
+            const t0 = Date.now() - 60 * MIN;
+            const settled = await fm.settle({ jobId: 'job_01J8Z3Q4R5S6T7V8W9X0Y1ZCAP', state: 'succeeded', startedAt: iso(t0), finishedAt: iso(t0 + 40 * MIN), machine: SHARED, timed: true });
+            assert.deepStrictEqual([settled.state, Number(settled.used_ms)], ['settled', 5 * MIN], 'five minutes held, five charged');
+            assert.strictEqual((await policyOf(jo)).left_minutes, DAILY - 5);
         });
     } finally {
         await t.close();

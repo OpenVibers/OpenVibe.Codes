@@ -274,6 +274,27 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
     async function freeAttach(free, jobId) {
         if (free && free.hold && freeMinutes) await freeMinutes.attach(free.hold.id, jobId);
     }
+    /**
+     * A Run job that is not a task's (a race's check, an agent sign-in, an agent-home set-up) moved: its hold learns
+     * when it started, and its end settles it, as a task's job does in recordState. `subject` is whose job the event
+     * says it is; only that person's hold moves. Run's timings count as said only when they name started_at.
+     */
+    async function freeJobEvent(jobId, { state, job = null, timings = null, placement = null, subject = null } = {}) {
+        if (!freeMinutes || !freeMinutes.enforced || !jobId) return null;
+        const jt = job && job.timings && typeof job.timings === 'object' ? job.timings : null;
+        const et = timings && typeof timings === 'object' ? timings : null;
+        const startedAt = (et && et.started_at) || (jt && jt.started_at) || null;
+        if (!TERMINAL.has(state)) {
+            if (startedAt) await freeMinutes.started(jobId, startedAt, subject);
+            return null;
+        }
+        return await freeMinutes.settle({
+            jobId, subject, state, startedAt,
+            finishedAt: (et && et.finished_at) || (jt && jt.finished_at) || null,
+            machine: machineOf(job) || machineOf({ placement }) || null,
+            timed: !!((et && Object.prototype.hasOwnProperty.call(et, 'started_at')) || (jt && Object.prototype.hasOwnProperty.call(jt, 'started_at'))),
+        });
+    }
 
     /** Record one placement outcome at the task's end, exactly once. A stopped task is the person's own act: not counted. */
     async function recordPlacementOutcome(row) {
@@ -1620,7 +1641,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
 
     return {
         start, attachWakeJob, rejectWake, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
-        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn, freePlacement, freeRelease, freeAfterFailedSubmit, freeAttach,
+        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn, freePlacement, freeRelease, freeAfterFailedSubmit, freeAttach, freeJobEvent,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,
         setForge(f) { forge = f || null; },

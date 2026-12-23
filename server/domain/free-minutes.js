@@ -6,11 +6,12 @@
  *
  * Only minutes on a shared node count. A person's own machine costs OpenVibe nothing, so it never counts and is never
  * refused here. Every Run job that may run on a shared node (a first try, a retry, the owner's next turn, a conductor's
- * turn) takes a hold before anything of it is written or sent: a bounded number of minutes, granted under a lock on
- * the person so two starts never both take the last minute, and the job's wall clock is capped to it. The hold is
- * charged to the UTC day it was granted on. When the job ends it is settled with the time the job really ran (from
- * Run's start to its end; an idle conductor between turns runs nothing) and the rest is released; a job that was
- * never sent, never placed, or ran on a machine that is not shared releases all of it.
+ * turn, a race's check, an agent sign-in, an agent-home set-up) takes a hold before anything of it is written or sent:
+ * a bounded number of minutes, granted under a lock on the person so two starts never both take the last minute, and
+ * the job's wall clock is capped to it. The hold is charged to the UTC day it was granted on. When the job ends it is
+ * settled with the time the job really ran (from Run's start to its end, never more than the hold; an idle conductor
+ * between turns runs nothing) and the rest is released; a job that was never sent, never placed, or ran on a machine
+ * that is not shared releases all of it.
  *
  * Off by default: with CODES_FREE_MINUTES_DAILY unset or 0, or no CODES_SHARED_NODES, nothing is held, enforced or
  * refused and the policy says so. No price, plan or entitlement is read or changed here.
@@ -22,10 +23,10 @@
  *                                    | throws { status: 429, code: 'codes.free_minutes_used' }
  *     attach(holdId, jobId)        the Run job the hold is for
  *     release(holdId)              the job was never sent: nothing was used
- *     started(jobId, at)           Run started the job
+ *     started(jobId, at, subject?) Run started the job
  *     attachKey(key, jobId)        a receipt recovered later (a PR wake whose reply was lost) names its job
- *     settle({ jobId, state, startedAt, finishedAt, machine, timed })
- *                                  the job ended: what it ran is used, the rest released
+ *     settle({ jobId, subject?, state, startedAt, finishedAt, machine, timed })
+ *                                  the job ended: what it ran (never more than its hold) is used, the rest released
  *     isShared(node) · wallOf(args) · enforced
  */
 
@@ -138,11 +139,12 @@ function createFreeMinutes({ store, config }) {
             [holdId, store.iso()]);
     }
 
-    async function started(jobId, at) {
+    async function started(jobId, at, subject = null) {
         const ms = msOf(at);
         if (!enforced || !jobId || ms == null) return;
-        await db.exec("UPDATE codes_free_minute_holds SET started_at = $2::timestamptz WHERE job_id = $1 AND state = 'held' AND started_at IS NULL",
-            [String(jobId), new Date(ms).toISOString()]);
+        await db.exec(`UPDATE codes_free_minute_holds SET started_at = $2::timestamptz
+                        WHERE job_id = $1 AND state = 'held' AND started_at IS NULL AND ($3::text IS NULL OR subject = $3::text)`,
+            [String(jobId), new Date(ms).toISOString(), subject || null]);
     }
 
     /**
@@ -150,18 +152,21 @@ function createFreeMinutes({ store, config }) {
      * not shared, or expired before it was placed, used nothing. `timed` says Run's own timings came with the end
      * (run.job-read-result@1 timings, whose started_at is null until the process started): a job they say never
      * started — stopped or failed while it waited — used nothing. Without them the start is unknown, and the job is
-     * charged its whole hold: the hold is the bound, and an unknown is not free.
+     * charged its whole hold: the hold is the bound, and an unknown is not free. Never more than the hold: the job's
+     * wall clock was capped to it, so a later end (a late event, a clock that differs) is Run's lag, not minutes the
+     * person ran. `subject`, when given, must be the hold's person (an event names whose job it is).
      */
-    async function settle({ jobId, state = null, startedAt = null, finishedAt = null, machine = null, timed = false }) {
+    async function settle({ jobId, subject = null, state = null, startedAt = null, finishedAt = null, machine = null, timed = false }) {
         if (!jobId) return null;
         const h = await db.maybe("SELECT * FROM codes_free_minute_holds WHERE job_id = $1 AND state = 'held'", [String(jobId)]);
-        if (!h) return null;
+        if (!h || (subject && h.subject !== subject)) return null;
         const now = store.now();
         const from = msOf(startedAt) ?? msOf(h.started_at);
         let used;
         if (machine && !isShared(machine)) used = 0;
         else if (from == null) used = timed || state === 'expired' ? 0 : Number(h.held_ms);
         else used = Math.max(0, (msOf(finishedAt) ?? now) - from);
+        used = Math.min(used, Number(h.held_ms));
         return await db.maybe(
             `UPDATE codes_free_minute_holds SET state = 'settled', used_ms = $2, settled_at = $3::timestamptz,
                 started_at = COALESCE(started_at, $4::timestamptz) WHERE id = $1 AND state = 'held' RETURNING *`,
