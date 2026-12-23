@@ -190,6 +190,40 @@ const REPO = 'https://github.com/Octocat/Hello-World';
             assert.strictEqual(calls[calls.length - 1].limits.wall_ms, 5 * MIN - 20_000);
         });
 
+        await check('every start route: /improve holds like the rest, and a used-up day is a 429 with its reason, never a 500', async () => {
+            const hal = t.network.addUser('hal');
+            await onMachine(hal.subject, SHARED);
+            const improve = { repo: 'https://git.openvibe.codes/OpenVibers/OpenVibe.Codes', prompt: 'Fix the typo', agent: 'codex', permission: 'edit' };
+            // The guided run on /improve: it holds the day's minutes and its job runs no longer than the hold.
+            let sends = calls.length;
+            const first = await t.get('/improve/start', { as: hal, method: 'POST', form: improve });
+            assert.strictEqual(first.status, 303, first.text);
+            assert.strictEqual(calls.length, sends + 1);
+            assert.strictEqual(calls[calls.length - 1].limits && calls[calls.length - 1].limits.wall_ms, 5 * MIN, 'capped to the hold');
+            const taskId = String(first.headers.get('location')).split('/').pop();
+            assert.deepStrictEqual((await holdsOf(hal.subject)).map((h) => [h.task_id, h.state, Number(h.held_ms)]), [[taskId, 'held', 5 * MIN]]);
+            // Nothing is left today: each way in answers 429 and says why, and nothing of the task exists.
+            const tasksBefore = await count('SELECT count(*)::int AS n FROM run_tasks WHERE subject = $1', [hal.subject]);
+            sends = calls.length;
+            const why = /free minutes on shared nodes are used for today/;
+            for (const [path, o] of [
+                ['/api/v1/tasks', { json: { repo: REPO, prompt: 'Fix it', agent: 'codex' } }],
+                ['/api/v1/me/tasks', { json: { repo: REPO, prompt: 'Fix it', agent: 'codex' } }],
+            ]) {
+                const res = await t.get(path, { as: hal, method: 'POST', ...o });
+                assert.strictEqual(res.status, 429, `${path}: ${res.text}`);
+                assert.strictEqual(res.json().code, 'codes.free_minutes_used', path);
+                assert.match(res.json().detail, why, path);
+            }
+            for (const [path, form] of [['/chat', { text: 'Fix it', mode: 'code', repo: REPO, who: 'codex|' }], ['/improve/start', improve]]) {
+                const res = await t.get(path, { as: hal, method: 'POST', form });
+                assert.strictEqual(res.status, 429, `${path}: ${res.status} ${res.text}`);
+                assert.match(res.text, why, path);
+            }
+            assert.strictEqual(await count('SELECT count(*)::int AS n FROM run_tasks WHERE subject = $1', [hal.subject]), tasksBefore, 'no task row');
+            assert.strictEqual(calls.length, sends, 'no job was sent');
+        });
+
         await check('the API says what the setup page shows', async () => {
             const fay = t.network.addUser('fay');
             await onMachine(fay.subject, SHARED);

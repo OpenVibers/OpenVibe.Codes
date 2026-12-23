@@ -427,6 +427,14 @@ async function createApp(opts = {}) {
 
     // eslint-disable-next-line no-unused-vars
     app.use((err, req, res, _next) => {
+        // A start refused because today's free minutes on shared nodes are used (domain/free-minutes.js) is the
+        // person's own limit, not a fault: every start route answers it as a 429 with its plain message.
+        if (err && err.code === 'codes.free_minutes_used' && !res.headersSent) {
+            res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+            const detail = String(err.message || 'Your free minutes on shared nodes are used for today.').slice(0, 300);
+            if (req.path.startsWith('/api/')) return contracts.http.sendProblem(res, 429, err.code, { detail, ctx: req.ov });
+            return res.status(429).type('text/plain').send(`${detail}\n`);
+        }
         // Never log request bodies: forms here carry secrets.
         log.error('[Codes]', err && err.message ? err.message.slice(0, 300) : err);
         if (res.headersSent) return;
