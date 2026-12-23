@@ -152,11 +152,12 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             // event may recover only an existing automatic slot, preserving that slot's original input.
             if (old && !sameDelivery && (!automatic || !old.automatic)) return { waiting: !automatic };
             const now = store.now();
-            if (old && old.phase !== 'unknown' && now - old.at < LEASE_MS) return { waiting: Boolean(sameDelivery) };
+            // Another red check holds this slot: this delivery passes over it (busy) and may look again later.
+            if (old && old.phase !== 'unknown' && now - old.at < LEASE_MS) return { waiting: Boolean(sameDelivery), busy: !sameDelivery };
             const fixes = rows.reduce((n, r) => n + Number(r.fix_count), 0);
             if (!old && automatic && fixes >= MAX_FIXES_PER_PR) return { capped: true };
             // One unresolved automatic slot per PR. This also keeps its "N of 3" stable over a refusal/retry.
-            if (!old && automatic && rows.some((r) => r.wake_claim?.automatic)) return {};
+            if (!old && automatic && rows.some((r) => r.wake_claim?.automatic)) return { busy: true };
             const parent = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [b.task_id]);
             if (!parent || !current.branch) return {};
             if (!TERMINAL.has(parent.state)) return { waiting: !automatic };
@@ -286,33 +287,45 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         let refused = false;
         let waiting = false;
         // When resuming, settle the outstanding slot before considering any other binding.
-        for (const b of [...rows].sort((a, b) => Number(!!b.wake_claim) - Number(!!a.wake_claim))) {
-            if (!roles.has(b.role)) continue;
-            const picked = await claimWake(b, { evidence, automatic, eventId, eventAt });
-            if (picked.capped) capped = true;
-            if (picked.waiting) waiting = true;
-            if (!picked.claim) continue;
-            const { claim, parent, binding } = picked;
-            try {
-                const task = await tasks.start({
-                    subject: parent.subject, project: parent.project_id, args: claim.args, via: parent.via,
-                    actorRef: actorOf(parent.actor_ref),
-                    prWake: { id: claim.id, uncertain: claim.uncertain, admit: () => admit(binding, claim), accept: (job) => accept(claim.id, job.id) },
-                });
-                if (task.job_id) {
-                    if (task.outcome !== 'stopped') started.push(task.id);
-                    log.info(`[Codes] pr-follow ${b.repo}#${b.pr_number} woke ${task.id} (${reason}, ${eventId})`);
-                } else {
-                    await settleUnaccepted(binding, claim, task.wakeOutcome, task.wakeError);
-                    if (task.wakeOutcome === 'unknown' || claim.uncertain) unknown = true;
-                    else if (task.wakeOutcome === 'refused') refused = true;
+        const order = [...rows].sort((a, b) => Number(!!b.wake_claim) - Number(!!a.wake_claim));
+        // Two racing red checks each pass over a binding while the other holds the PR's one automatic slot, so
+        // both can pass the same binding and leave the budget unspent. A delivery that was passed over a binding
+        // but started a wake itself looks at its bindings again; its settled deliveries and the cap stay checked
+        // under the PR lock. One pass per binding at most: every further pass needs a new claim.
+        for (let pass = 0; pass <= order.length; pass++) {
+            let busy = false;
+            let claimed = false;
+            for (const b of order) {
+                if (!roles.has(b.role)) continue;
+                const picked = await claimWake(b, { evidence, automatic, eventId, eventAt });
+                if (picked.capped) capped = true;
+                if (picked.waiting) waiting = true;
+                if (picked.busy) busy = true;
+                if (!picked.claim) continue;
+                claimed = true;
+                const { claim, parent, binding } = picked;
+                try {
+                    const task = await tasks.start({
+                        subject: parent.subject, project: parent.project_id, args: claim.args, via: parent.via,
+                        actorRef: actorOf(parent.actor_ref),
+                        prWake: { id: claim.id, uncertain: claim.uncertain, admit: () => admit(binding, claim), accept: (job) => accept(claim.id, job.id) },
+                    });
+                    if (task.job_id) {
+                        if (task.outcome !== 'stopped') started.push(task.id);
+                        log.info(`[Codes] pr-follow ${b.repo}#${b.pr_number} woke ${task.id} (${reason}, ${eventId})`);
+                    } else {
+                        await settleUnaccepted(binding, claim, task.wakeOutcome, task.wakeError);
+                        if (task.wakeOutcome === 'unknown' || claim.uncertain) unknown = true;
+                        else if (task.wakeOutcome === 'refused') refused = true;
+                    }
+                } catch (e) {
+                    // A local unexpected failure may be after dispatch. Keep the key until Run proves the outcome.
+                    await settleUnaccepted(binding, claim, 'unknown');
+                    unknown = true;
+                    log.warn(`[Codes] pr-follow ${b.repo}#${b.pr_number} could not confirm a wake`);
                 }
-            } catch (e) {
-                // A local unexpected failure may be after dispatch. Keep the key until Run proves the outcome.
-                await settleUnaccepted(binding, claim, 'unknown');
-                unknown = true;
-                log.warn(`[Codes] pr-follow ${b.repo}#${b.pr_number} could not confirm a wake`);
             }
+            if (!busy || !claimed || unknown) break;
         }
         return { started, capped, unknown, refused, waiting };
     }

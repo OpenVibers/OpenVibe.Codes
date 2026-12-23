@@ -462,6 +462,80 @@ const deadline = (promise) => {
             await outcome(red(n + 1), 'woke');
             assert.equal(await count(n + 1), 1);
         });
+
+        await check('a binding both racing red checks passed over while the other held the slot is still woken', async () => {
+            // The interleaving CI hit on PostgreSQL, forced: each check passes over a binding while the other
+            // holds the PR's one automatic slot, so in a single pass nobody wakes it and only 2 of 3 fixes run.
+            const n = 2140;
+            for (let k = 0; k < 3; k++) await seed(n);
+            const [b1, b2, b3] = await bindings(n);
+            const i = sent.length;
+            const store = t.ctx.store;
+            const originalTx = store.tx;
+            const originalMany = db.many;
+            const originalMaybe = db.maybe;
+            let depth = 0;
+            let reads = 0;
+            let accepted = false;
+            let hold = null;
+            // Pauses happen only before an outermost transaction, so no paused delivery holds a lock.
+            store.tx = async (fn) => {
+                if (depth === 0 && hold && hold.when()) { const g = hold.gate; hold = null; await g.wait(); }
+                depth++;
+                try { return await originalTx.call(store, fn); } finally { depth--; }
+            };
+            db.many = async (...args) => {
+                if (args[0].startsWith('SELECT * FROM pr_bindings WHERE repo') && args[1][1] === n) reads++;
+                return originalMany.apply(db, args);
+            };
+            db.maybe = async (...args) => {
+                if (args[0].startsWith("SELECT * FROM pr_bindings WHERE wake_claim->>'id'")) accepted = true;
+                return originalMaybe.apply(db, args);
+            };
+            const held = (g) => async (o) => { const j = mint(o); await g.wait(); return j; };
+            const gB = gate(); const gA = gate(); const gB2 = gate(); const gA2 = gate();
+            let reqA; let reqB;
+            try {
+                // 1. Check B claims b1 and waits on Run.
+                next = held(gB);
+                reqB = deliver(red(n, 'ci one'));
+                await deadline(gB.entered);
+                // 2. Check A passes over b1 and b2 (B holds the slot) and stops before it looks at b3.
+                reads = 0;
+                hold = { gate: gA, when: () => reads >= 3 };
+                reqA = deliver(red(n, 'ci two'));
+                await deadline(gA.entered);
+                // 3. B's wake is accepted (the slot is free) and B stops before it looks at b2.
+                accepted = false;
+                hold = { gate: gB2, when: () => accepted };
+                gB.open();
+                await deadline(gB2.entered);
+                // 4. A claims b3 and waits on Run.
+                next = held(gA2);
+                gA.open();
+                await deadline(gA2.entered);
+                // 5. B passes over b2 and b3 (A holds the slot) and replies.
+                gB2.open();
+                assert.equal((await deadline(reqB)).json().outcome, 'woke');
+                // 6. A's wake is accepted; b2 has been passed over by both and must still be woken.
+                gA2.open();
+                assert.equal((await deadline(reqA)).json().outcome, 'woke');
+                assert.equal(sent.length - i, 3);
+                assert.equal(await count(n), 3);
+                assert.deepEqual(sent.slice(i).map((o) => Number(o.args.prompt.match(/Automatic follow-up (\d) of 3/)[1])), [1, 2, 3]);
+                const after = new Map((await bindings(n)).map((b) => [b.id, b]));
+                for (const b of [b1, b2, b3]) {
+                    assert.equal(Number(after.get(b.id).fix_count), 1, 'every binding woken exactly once');
+                    assert.equal(after.get(b.id).wake_claim, null);
+                }
+                await outcome(red(n, 'ci three'), 'ignored:max_fixes');
+            } finally {
+                hold = null; next = null;
+                store.tx = originalTx; db.many = originalMany; db.maybe = originalMaybe;
+                for (const g of [gB, gA, gB2, gA2]) g.open();
+                await Promise.all([reqA, reqB].map((r) => r && deadline(r).catch(() => {})));
+            }
+        });
     } finally { await t.close(); }
     done();
 })().catch((e) => { process.stderr.write((e.stack || String(e)) + '\n'); process.exit(1); });
