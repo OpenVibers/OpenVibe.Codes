@@ -12,7 +12,7 @@
  *   createFleet({ config, store, fetchImpl, log, now })
  *     refresh(subject, token)   read Bot now and replace the stored rows → { ok, machines } or { ok: false, problem }
  *     latest(subject)           the stored rows per machine, no provider read → { machines: [{ id, node_id, name, online,
- *                               reported_at, agents: [{ agent, installed, signed_in, windows, reported_at }] }], at }
+ *                               reported_at, agents: [{ agent, installed, signed_in, windows, credit_expiry, reported_at }] }], at }
  *     byHarness(subject)        per harness id, the best state across the person's machines (the router's input)
  *     agents(subject, harnesses) one row per agent for the Agents page, usable first
  *
@@ -52,6 +52,39 @@ function windowOf(w) {
     const name = str(w.name ?? w.label ?? w.id ?? w.window, 40);
     if (name == null && used == null && limit == null && pct == null) return null;
     return { name: name || 'window', used, limit, pct: pct == null ? null : Math.round(pct), resets_at: iso(w.resets_at ?? w.reset_at ?? w.resets) };
+}
+
+/**
+ * One promotional credit grant the machine reported in its own list, `credit_expiry` (plan card 59): a label, what is
+ * left, the currency and when it expires. It is not a window: nothing comes back at `expires_at`, so it never becomes
+ * one, and a reading with no readable expiry is no reading at all.
+ */
+function creditOf(c) {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return null;
+    const expires = iso(c.expires_at ?? c.expires ?? c.expiry);
+    if (!expires) return null;
+    const currency = str(c.currency, 8);
+    return {
+        name: str(c.name ?? c.label ?? c.id, 40) || 'credit',
+        balance: num(c.balance ?? c.left ?? c.remaining),
+        currency: currency && /^[A-Za-z]{3,8}$/.test(currency) ? currency.toUpperCase() : null,
+        expires_at: expires,
+    };
+}
+
+/** The credits of one agent across machines: one per grant (name and expiry); the lowest balance read wins, as a credit
+ *  only goes down until it expires. Soonest expiry first. */
+function mergeCredits(lists) {
+    const by = new Map();
+    for (const list of lists) {
+        for (const c of list || []) {
+            if (!c || !c.expires_at) continue;
+            const key = `${c.name}|${c.expires_at}`;
+            const seen = by.get(key);
+            if (!seen || (seen.balance == null && c.balance != null) || (c.balance != null && c.balance < seen.balance)) by.set(key, c);
+        }
+    }
+    return [...by.values()].sort((a, b) => Date.parse(a.expires_at) - Date.parse(b.expires_at));
 }
 
 /** The windows of one agent, merged across machines by name: the fullest reading wins (a stale machine never hides one). */
@@ -174,14 +207,15 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
                 for (const entry of m.fleet) {
                     if (!entry || !AGENT.test(String(entry.agent || ''))) continue;
                     const windows = (Array.isArray(entry.windows) ? entry.windows : []).map(windowOf).filter(Boolean).slice(0, 10);
+                    const credits = (Array.isArray(entry.credit_expiry) ? entry.credit_expiry : []).map(creditOf).filter(Boolean).slice(0, 10);
                     await db.exec(
-                        `INSERT INTO codes_machine_fleet (subject, machine, node_id, name, agent, installed, signed_in, windows, online, reported_at, updated_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::timestamptz, now())
+                        `INSERT INTO codes_machine_fleet (subject, machine, node_id, name, agent, installed, signed_in, windows, credit_expiry, online, reported_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11::timestamptz, now())
                          ON CONFLICT (subject, machine, agent) DO UPDATE SET node_id = EXCLUDED.node_id, name = EXCLUDED.name,
                              installed = EXCLUDED.installed, signed_in = EXCLUDED.signed_in, windows = EXCLUDED.windows,
-                             online = EXCLUDED.online, reported_at = EXCLUDED.reported_at, updated_at = now()`,
+                             credit_expiry = EXCLUDED.credit_expiry, online = EXCLUDED.online, reported_at = EXCLUDED.reported_at, updated_at = now()`,
                         [subject, machine, str(m.node_id, 128), str(m.name, 120), String(entry.agent), !!entry.installed, !!entry.signed_in,
-                            JSON.stringify(windows), m.online !== false, iso(m.fleet_at) || at],
+                            JSON.stringify(windows), JSON.stringify(credits), m.online !== false, iso(m.fleet_at) || at],
                     );
                 }
             }
@@ -205,7 +239,8 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             if (reported && (!machine.reported_at || Date.parse(reported) > Date.parse(machine.reported_at))) machine.reported_at = reported;
             machine.agents.push({
                 agent: row.agent, installed: !!row.installed, signed_in: !!row.signed_in,
-                windows: Array.isArray(row.windows) ? row.windows : [], reported_at: reported,
+                windows: Array.isArray(row.windows) ? row.windows : [],
+                credit_expiry: Array.isArray(row.credit_expiry) ? row.credit_expiry : [], reported_at: reported,
             });
             by.set(key, machine);
         }
@@ -227,11 +262,12 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         for (const machine of machines) {
             for (const a of machine.agents) {
                 const cur = out[a.agent] || (out[a.agent] = {
-                    installed: false, signed_in: false, windows: [], machines: [], _lists: [], _room: false, _best: null,
+                    installed: false, signed_in: false, windows: [], credit_expiry: [], machines: [], _lists: [], _credits: [], _room: false, _best: null,
                 });
                 cur.installed = cur.installed || a.installed;
                 cur.signed_in = cur.signed_in || a.signed_in;
                 cur._lists.push(a.windows);
+                cur._credits.push(a.credit_expiry);
                 const room = a.installed && a.signed_in && !a.windows.some((w) => windowFull(w, now()));
                 cur._room = cur._room || room;
                 cur.machines.push({ machine: machine.id, node_id: machine.node_id, name: machine.name, online: machine.online, room });
@@ -240,12 +276,13 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         }
         for (const [agent, row] of Object.entries(out)) {
             row.windows = mergeWindows(row._lists);
+            row.credit_expiry = mergeCredits(row._credits);
             row.machine = row._best || (row.machines[0] && row.machines[0].machine) || null;
             const account = money[agent];
             row.balance_usd = account ? account.usd : null;
             row.balance_at = account ? account.at : null;
             row.room = row._room || roomFor({ [agent]: row }, agent, now());
-            delete row._lists; delete row._best;
+            delete row._lists; delete row._credits; delete row._best;
         }
         return out;
     }
@@ -275,7 +312,7 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             const used = row.windows.reduce((max, w) => Math.max(max, w.pct == null ? 0 : w.pct), 0);
             return {
                 agent, name: (offer && offer.name) || agent, state, installed: row.installed, signed_in: row.signed_in,
-                windows: row.windows, machines: row.machines, machine: row.machine, used,
+                windows: row.windows, credit_expiry: row.credit_expiry, machines: row.machines, machine: row.machine, used,
                 balance_usd: row.balance_usd ?? null, balance_at: row.balance_at ?? null,
             };
         });
@@ -319,4 +356,4 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
     return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
 }
 
-module.exports = { createFleet, stateOf, windowOf, mergeWindows, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
+module.exports = { createFleet, stateOf, windowOf, creditOf, mergeWindows, mergeCredits, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
