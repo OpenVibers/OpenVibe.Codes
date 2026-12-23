@@ -26,8 +26,8 @@ function createLifecycle({ server, ctx, exit, signals }) {
             () => { if (ctx.knowledgeDreamJob) ctx.knowledgeDreamJob(); },
             () => ctx.keys.client.stop(),
             async () => { if (ctx.telemetryRetention) await ctx.telemetryRetention.stop(); await telemetry.stop(); },
-            () => { if (ctx.analytics) return ctx.analytics.stop(); return undefined; },
             () => ctx.store.close(),
+            () => ctx.analytics?.stop(),
         ],
     });
 }

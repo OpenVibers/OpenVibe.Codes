@@ -28,7 +28,6 @@ const { createSso } = require('./auth/sso');
 const { createHarnesses } = require('./domain/harnesses');
 const { createPageRoutes } = require('./http/pages');
 const { createSharing } = require('./sharing');
-const { createAnalyticsCollector } = require('./analytics');
 const { createSkills } = require('./domain/skills');
 const { createSkillsApi } = require('./http/skills-api');
 const { createSkillPageRoutes } = require('./http/skills-pages');
@@ -233,9 +232,15 @@ async function createApp(opts = {}) {
     require('./render/layout').setRelease(release.release);
     const metrics = require('openvibe-shared/metrics').instrument(app, { service: 'codes', release: release.release });
     app.use(require('openvibe-sdk/service').telemetryMiddleware);   // request telemetry: a no-op until server/index.js calls telemetry.init()
-    // Analytics P1 (plan-analytics-1219): one bounded event per finished request, env-gated and inert
-    // when unconfigured. Created once per app from env + config (see server/analytics.js).
-    ctx.analytics = opts.analytics !== undefined ? opts.analytics : createAnalyticsCollector({ config, env: opts.env || process.env, fetchImpl: fetchImpl || globalThis.fetch, log });
+    // Request analytics (plan-analytics-1219 P1, openvibe-sdk/analytics forService): one bounded event per finished request
+    // to Network's ingest with Codes' own token. Null (nothing mounted) unless ANALYTICS_INGEST_URL is set, and in a drill.
+    // `mounts` names the prefixes the routers below are mounted at, so a route is counted as its template.
+    ctx.analytics = opts.analytics !== undefined ? opts.analytics : require('openvibe-sdk/analytics').forService({
+        service: 'Codes', baseUrl: config.baseUrl, networkUrl: config.networkInternalUrl,
+        clientId: config.oauth.clientId, clientSecret: config.oauth.clientSecret, drill: config.drill,
+        mounts: ['/internal/events', '/internal/sandbox-workers', '/auth', '/api/v1'],
+        env: opts.env || process.env, fetch: fetchImpl, log,
+    });
     if (ctx.analytics) app.use(ctx.analytics);
     app.locals.metrics = metrics.registry;
     app.locals.ctx = ctx;
