@@ -10,8 +10,8 @@
  * windows, and Codes refuses one that arrives among the windows.
  *
  *   isCreditExpiry(item)   is a reported item a credit grant rather than a window?
- *                          (its kind, type or category says credit, grant, promo, bonus or trial; or it has an expiry
- *                          and no reset)
+ *                          (it has an expiry that reads as a date, and its kind, type or category says credit, grant,
+ *                          promo, bonus or trial, or it has no reset); then creditExpiryOf(item) is never null
  *   creditExpiryOf(item, { declared })
  *                          → { kind: 'credit_expiry', name, balance, currency?, expires_at } or null (no readable date).
  *                          `declared` says the item came from a list that holds only credit grants (a login's
@@ -85,8 +85,12 @@ function balanceOf(v) {
 
 function isCreditExpiry(item) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    // Only an item whose expiry reads as a date is a credit: one taken out of the windows must leave as a credit
+    // reading, or it vanishes, and a full window that vanished would let the router and the planner start work on a
+    // spent plan. With no readable expiry it stays the window it says it is (a "credits" plan that resets is one).
+    if (isoOf(first(item, EXPIRY)) == null) return false;
     if (LABELS.some((k) => typeof item[k] === 'string' && CREDIT.test(item[k]))) return true;
-    return first(item, EXPIRY) !== undefined && first(item, RESET) === undefined;
+    return first(item, RESET) === undefined;
 }
 
 function creditExpiryOf(item, { declared = false } = {}) {

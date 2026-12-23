@@ -13,7 +13,8 @@ const { check, done } = require('./helpers/boot');
 const { isCreditExpiry, creditExpiryOf } = require('../engine/credit-expiry');
 const { probe, windowsOf, creditsOf } = require('../engine/logins');
 const { createStore } = require('../server/db');
-const { createFleet } = require('../server/domain/fleet');
+const { createFleet, windowOf } = require('../server/domain/fleet');
+const { roomFor } = require('../engine/router');
 const { plan, createSpare } = require('../server/domain/spare');
 const { testDb } = require('./helpers/db');
 
@@ -160,6 +161,34 @@ const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_
         assert.match(p.agents[0].why, /next reset is in 120 h/, 'it names the plan\'s own reset');
         const fullCredit = [{ agent: 'command-code', signed_in: true, windows: [{ ...promo, pct: 100 }, { name: '5h', pct: 30, resets_at: SOON }] }];
         assert.equal(plan({ settings: SETTINGS, tasks: [TASK], agents: fullCredit, now: NOW }).picks.length, 1, 'a spent credit does not block a plan window with room');
+    });
+
+    await check('credit-expiry::unreadable-expiry-stays-a-window: a full window is never dropped as a credit that gives no reading', () => {
+        // What reaches Codes is what the machine's windowsOf keeps (the Link and Bot pass name, used, limit and reset
+        // only), so the chain is followed from the login file to the router's and the planner's decision.
+        const decide = (item) => {
+            const windows = windowsOf({ limits: [item, { name: '5h', used: 30, limit: 100, resets_at: SOON }] }).map(windowOf).filter(Boolean);
+            const agents = [{ agent: 'command-code', signed_in: true, windows }];
+            return { names: windows.map((w) => w.name), room: roomFor({ 'command-code': { signed_in: true, windows } }, 'command-code', NOW), picks: plan({ settings: SETTINGS, tasks: [TASK], agents, now: NOW }).picks.length };
+        };
+        const full = { name: 'month', used: 100, limit: 100 };
+        const shapes = [
+            ...[false, 0, 'never', '2026-13-45', '2026-12-22T10:00', 1e20].map((exp) => [`expires_at ${JSON.stringify(exp)}`, { ...full, expires_at: exp }]),
+            ['a credits plan that resets', { ...full, name: 'monthly credits', type: 'credit', resets_at: LATER }],
+            ['a trial plan that resets', { ...full, name: 'trial', kind: 'trial', resets_at: LATER }],
+        ];
+        for (const [what, item] of shapes) {
+            assert.equal(isCreditExpiry(item), false, `${what}: no readable expiry, so no credit`);
+            const d = decide(item);
+            assert.deepEqual(d.names, [item.name, '5h'], `${what}: it stays a window`);
+            assert.equal(d.room, false, `${what}: the full window still stops the router`);
+            assert.equal(d.picks, 0, `${what}: the planner starts nothing on a full plan`);
+        }
+        // Whatever is taken out of the windows leaves as a credit reading: nothing is lost between the two.
+        for (const item of [promo, { name: 'trial', amount: 5, expiresAt: SOON }, { kind: 'bonus', used: 5, limit: 5, expires_at: LATER }, ...shapes.map(([, i]) => i)]) {
+            assert.equal(isCreditExpiry(item), creditExpiryOf(item) != null, JSON.stringify(item));
+        }
+        assert.deepEqual(decide({ kind: 'bonus', name: 'bonus', used: 5, limit: 5, expires_at: LATER }), { names: ['5h'], room: true, picks: 1 }, 'a spent credit with a real expiry still does not block the plan');
     });
 
     const testdb = await testDb();
