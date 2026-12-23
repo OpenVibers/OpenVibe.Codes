@@ -417,7 +417,8 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
      * (GET /api/v1/run-budgets/:jti). An attempt on the person's own plan has no token and spends nothing here.
      */
     async function taskSpend(taskId) {
-        const out = { usd: 0, tokens: 0, known: true };
+        // unread: the attempts whose spend AI could not say in this very read (the sum holds a guess for them).
+        const out = { usd: 0, tokens: 0, known: true, unread: [] };
         if (!runTokens || !taskId) return out;
         const tokens = await runTokens.forTask(taskId);
         for (const t of tokens) {
@@ -429,6 +430,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             }
             // AI cannot say (its row goes with the token): what the harness reported is the next best thing.
             out.known = false;
+            if (t.attempt_id) out.unread.push(t.attempt_id);
             const a = t.attempt_id ? await attemptStore.get(t.attempt_id) : null;
             out.usd += Number(a && a.cost_usd) || 0;
             out.tokens += Number(a && a.tokens) || 0;
@@ -1241,21 +1243,36 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             return { attempt: null, created: false, row: stopped, error: 'the task has no budget left' };
         }
         // A job its worker lost reported no spend of its own: only OpenVibe.AI's count says what it spent. When that
-        // cannot be read, what is left is a guess, so the automatic restart does not start on it.
-        if (ending && ending.state === 'interrupted' && left.capped && runTokens) {
-            const minted = await db.maybe('SELECT jti FROM codes_run_tokens WHERE attempt_id = $1 ORDER BY created_at DESC LIMIT 1', [ending.id]);
-            if (minted && !(await runTokens.spend(minted.jti))) {
-                const held = await db.one(`UPDATE run_tasks SET outcome = 'unfinished', outcome_note = $2, updated_at = $3 WHERE id = $1 RETURNING *`,
+        // cannot be read, what is left is a guess, so the automatic restart does not start on it. The budget left was
+        // worked out from that one read: a second read that answers would not change the guess the budget holds.
+        // Two processes can get the same ending (a redelivery while Codes restarts) and read AI apart: the hold and the
+        // restart are decided under the task's lock, so a task is either held or carried on, never told one and doing
+        // the other.
+        const restart = !!(ending && ending.state === 'interrupted');
+        if (restart && left.capped && (left.spent.unread || []).includes(ending.id)) {
+            const held = await store.tx(async () => {
+                await db.maybe('SELECT id FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
+                if (await db.maybe('SELECT id FROM codes_attempts WHERE follow_up_of = $1', [ending.id])) return null;
+                return await db.one(`UPDATE run_tasks SET outcome = 'unfinished', outcome_note = $2, updated_at = $3 WHERE id = $1 RETURNING *`,
                     [row.id, 'its worker restarted, and what the lost job spent could not be read, so it was not carried on: continue it to go on', store.now()]);
-                await notifyOutcome(held);
-                await recordPlacementOutcome(held);
-                return { attempt: null, created: false, row: held, error: 'the spend of the lost job could not be read' };
-            }
+            });
+            // The other process already carried it on, on a spend it could read.
+            if (!held) return { attempt: null, created: false, row };
+            await notifyOutcome(held);
+            await recordPlacementOutcome(held);
+            return { attempt: null, created: false, row: held, error: 'the spend of the lost job could not be read' };
         }
-        const { attempt, created } = await attemptStore.create({
+        const create = () => attemptStore.create({
             task: row, agent: plan.agent || null, model: plan.model || null, session: plan.session || null,
             why: plan.why || null, kind: plan.kind || 'manual', followUpOf: ending.id, state: 'queued', budget: left.left,
         });
+        const made = restart ? await store.tx(async () => {
+            const current = await db.maybe('SELECT outcome FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
+            // Held (or stopped) meanwhile by the other process: the restart does not start behind it.
+            if (current && current.outcome) return { attempt: null, created: false };
+            return await create();
+        }) : await create();
+        const { attempt, created } = made;
         // Someone else already started the follow-up of this ending: no second job.
         if (!created) return { attempt, created: false, row };
         let args;

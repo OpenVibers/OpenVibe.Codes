@@ -33,6 +33,7 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P3';
     const budgets = new Map();
     const registered = [];
     const unreadable = new Set();   // run tokens whose spend AI cannot answer for (503)
+    const unreadableOnce = new Set();   // run tokens whose spend AI answers 503 for once, then answers again
     const ai = http.createServer((req, res) => {
         const chunks = [];
         req.on('data', (c) => chunks.push(c));
@@ -47,6 +48,7 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P3';
                 return send(200, { jti, ...body });
             }
             if (unreadable.has(jti)) return send(503, { detail: 'AI is restarting too' });
+            if (unreadableOnce.delete(jti)) return send(503, { detail: 'AI is restarting too' });
             const row = budgets.get(jti) || { budget_usd: null, budget_tokens: null, spent_usd: 0, spent_tokens: 0 };
             return send(200, { jti, ...row, reached: false });
         });
@@ -217,6 +219,44 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P3';
             const held = await rowOf(row.id);
             assert.strictEqual(held.outcome, 'unfinished');
             assert.match(held.outcome_note, /could not be read/, held.outcome_note);
+        });
+
+        await check('AI cannot say what the lost job spent once, then can: the restart still does not start on the guess', async () => {
+            // The budget left is worked out from the first read (503: the lost job counts as $0); a second read that
+            // answers must not let the restart go on with a budget that never took off the lost job's $0.40.
+            const row = await startTask({ agent: 'codex', model: 'gpt-5-codex', limits: { usd: 0.5 } });
+            await running(row.id);
+            const first = lastToken();
+            budgets.get(first.jti).spent_usd = 0.4;
+            unreadableOnce.add(first.jti);
+            const jobsBefore = submits.length;
+            await workerRestarted(B, row.id);
+            await B.afterEnd(row.id);
+            const next = (await attemptsOf(row.id))[1] || null;
+            assert.ok(!next || Number(next.budget_usd) <= 0.1, `the restart was given $${next && next.budget_usd} of a $0.50 task that had spent $0.40`);
+            assert.strictEqual(submits.length, jobsBefore, 'no job on a budget worked out from an unread spend');
+            const held = await rowOf(row.id);
+            assert.strictEqual(held.outcome, 'unfinished');
+            assert.match(held.outcome_note, /could not be read/, held.outcome_note);
+        });
+
+        await check('both processes get the ending and only one of them can read the spend: one decision, held or carried on', async () => {
+            const row = await startTask({ agent: 'codex', model: 'gpt-5-codex', limits: { usd: 0.5 } });
+            await running(row.id);
+            const first = lastToken();
+            budgets.get(first.jti).spent_usd = 0.1;
+            unreadableOnce.add(first.jti);
+            const noticesBefore = notices.length;
+            const jobsBefore = submits.length;
+            await workerRestarted(B, row.id);
+            await Promise.all([B.afterEnd(row.id), A.afterEnd(row.id)]);
+            const after = await rowOf(row.id);
+            const attempts = await attemptsOf(row.id);
+            const seen = JSON.stringify({ state: after.state, outcome: after.outcome, jobs: submits.length - jobsBefore, notices: notices.length - noticesBefore, budgets: attempts.map((a) => a.budget_usd) });
+            const carried = submits.length === jobsBefore + 1 && after.outcome === null && notices.length === noticesBefore && attempts.length === 2;
+            const held = submits.length === jobsBefore && after.outcome === 'unfinished' && /could not be read/.test(after.outcome_note || '') && notices.length === noticesBefore + 1 && attempts.length === 1;
+            assert.ok(carried || held, `told one thing and doing another: ${seen}`);
+            if (carried) assert.strictEqual(Number(attempts[1].budget_usd), 0.4, `carried on with what was left: ${seen}`);
         });
 
         await check('a worker failure that comes after Stop starts nothing', async () => {
