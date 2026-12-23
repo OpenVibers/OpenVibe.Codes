@@ -11,7 +11,8 @@
  *
  *   createFleet({ config, store, fetchImpl, log, now })
  *     refresh(subject, token)   read Bot now and replace the stored rows → { ok, machines } or { ok: false, problem }
- *     latest(subject)           the stored rows per machine → { machines: [{ id, node_id, name, online, agents }], at }
+ *     latest(subject)           the stored rows per machine, no provider read → { machines: [{ id, node_id, name, online,
+ *                               reported_at, agents: [{ agent, installed, signed_in, windows, reported_at }] }], at }
  *     byHarness(subject)        per harness id, the best state across the person's machines (the router's input)
  *     agents(subject, harnesses) one row per agent for the Agents page, usable first
  *
@@ -204,10 +205,12 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         for (const row of rows) {
             const key = row.machine;
             const machine = by.get(key) || { id: key, node_id: row.node_id || null, name: row.name || null, online: !!row.online, reported_at: null, agents: [] };
-            if (row.reported_at && (!machine.reported_at || String(row.reported_at) > machine.reported_at)) machine.reported_at = iso(row.reported_at);
+            // The machine's newest report, compared as times: a driver's Date and an ISO string do not compare as text.
+            const reported = iso(row.reported_at);
+            if (reported && (!machine.reported_at || Date.parse(reported) > Date.parse(machine.reported_at))) machine.reported_at = reported;
             machine.agents.push({
                 agent: row.agent, installed: !!row.installed, signed_in: !!row.signed_in,
-                windows: Array.isArray(row.windows) ? row.windows : [],
+                windows: Array.isArray(row.windows) ? row.windows : [], reported_at: reported,
             });
             by.set(key, machine);
         }

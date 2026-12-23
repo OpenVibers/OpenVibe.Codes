@@ -104,7 +104,10 @@ const { createPublisher } = require('../server/events/outbox');
                 assert.ok(event, `published ${row.event_id}`);
                 assert.strictEqual(event.event_type, row.topic);
                 assert.strictEqual(event.source, 'codes');
-                assert.deepStrictEqual(event.subject, { type: 'user', id: ada.subject });
+                // An activity count is the service's own work: its subject is the service, not the account.
+                assert.deepStrictEqual(event.subject, row.topic === 'ai.activity'
+                    ? { type: 'service', id: 'codes' }
+                    : { type: 'user', id: ada.subject });
                 assert.strictEqual(event.visibility, 'internal');
                 assert.deepStrictEqual(event.payload, row.payload);
             }
