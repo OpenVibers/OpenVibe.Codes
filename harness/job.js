@@ -1122,6 +1122,10 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                 wait('the held clone could not be taken over');
             }
             taken = { name, from, claimed, root: takenRoot };
+            // From here the work is measured, saved and held from where the task's work started, even if this attempt
+            // fails before its agent starts: a receipt on the earlier attempt's commit would need a commit no fresh
+            // clone has, and the held clone goes once that receipt is saved.
+            startHead = heldBase;
             result.recovered = { state: 'reused' };
             say({ t: 'step', text: 'Picked up the earlier attempt\'s clone, held on this machine' });
         }
@@ -1143,8 +1147,10 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
             result.base = base;
             say({ t: 'step', text: `Working on ${base}` });
             // A turn of a conversation starts from the work of the turns before it. A diff that no longer applies
-            // (the branch moved under it) is said, and the turn starts from the branch as it is.
-            if (job.base_patch && !held) {
+            // (the branch moved under it) is said, and the turn starts from the branch as it is. Beside a recovery (a
+            // receipt or a held clone, which already hold those turns), the diff is only for job runners that know no
+            // recovery: it is never applied here, where it would dirty the clone the receipt is restored into.
+            if (job.base_patch && !job.recovery) {
                 const file = path.join(dir, 'conversation.patch');
                 fs.writeFileSync(file, job.base_patch.endsWith('\n') ? job.base_patch : `${job.base_patch}\n`);
                 try {

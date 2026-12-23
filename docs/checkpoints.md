@@ -103,11 +103,14 @@ recovery off here, another task or repository) the attempt waits without running
 The site sends `held` only for a result that names a held clone; a result that is `off`, or names neither a receipt nor
 a held clone, gives the next attempt, the engine's or the owner's Continue, the bounded diff as before, never a wait for
 work nothing can find. After an attempt that finished with nothing kept, nothing changes either; one that kept its work
-(above) gives the owner's next turn the receipt or the held clone instead of a diff that lacks it.
+(above) gives the owner's next turn the receipt or the held clone, which the job works from rather than the diff that
+lacks it.
 
 The next attempt of the same task passes the receipt back as the job's `recovery`: the site does this for every
-follow-up, the engine's own and the owner's (`server/domain/run-tasks.js`), with the task's `task_id`, and sends the
-receipt instead of the bounded diff. An attempt that could not restore it carries the same receipt on in its own result
+follow-up, the engine's own and the owner's (`server/domain/run-tasks.js`), with the task's `task_id`. The bounded diff
+the owner's Continue always carried still goes beside it, for a job runner from before W1-R01 on another of the
+person's machines, which knows no `recovery`; a job that knows it never applies that diff (it would dirty the clone the
+receipt needs clean). An attempt that could not restore it carries the same receipt on in its own result
 (`recovery: { state: 'pending', reason, receipt }`), so the work is never replaced by an empty clone's receipt. `handoffPlan()` says what it does:
 `reuse` the clone if it is still there (a routine hand-off), `restore` a receipt that verifies, or `wait`.
 `restoreReceipt()` puts the work into the fresh clone only when the receipt's ref and bundle file are the ones its own

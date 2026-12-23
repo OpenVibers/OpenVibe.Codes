@@ -400,7 +400,7 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
                 const auto = lastArgs();
                 assert.strictEqual(auto.task_id, id);
                 assert.deepStrictEqual(auto.recovery, receipt);
-                assert.strictEqual(auto.base_patch, undefined, 'no diff beside the receipt (it would dirty the clone)');
+                assert.strictEqual(auto.base_patch, undefined, 'the engine\'s own follow-up carries no diff, as before');
                 // The machine restores it: the binary file and the long edit, byte for byte.
                 const second = await jobFrom(auto, 'claude-code');
                 assert.strictEqual(second.recovered && second.recovered.state, 'restored', JSON.stringify(second.recovered));
@@ -452,7 +452,10 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             const continued = await call('POST', `/tasks/${id}/continue`, { body: { note: 'Finish it.' } });
             assert.strictEqual(continued.status, 200, JSON.stringify(continued.json));
             assert.deepStrictEqual(lastArgs().recovery, { state: 'held', clone });
-            assert.strictEqual(lastArgs().base_patch, undefined);
+            // Beside it, the bounded diff the owner's Continue always carried: a job runner from before W1-R01 on another
+            // of the person's machines knows no `recovery`, and without it would start over from the bare branch. A job
+            // that knows `recovery` never applies it (test/checkpoints.test.js).
+            assert.strictEqual(lastArgs().base_patch, patch, 'the previous release still gets the earlier turns as the diff');
 
             // Recovery off for the attempt (no store on that machine that outlives the job), or a result that names
             // neither a receipt nor a held clone: nothing can find that work, so the retry and the owner's Continue
@@ -500,7 +503,7 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             await endAttempt(binary, { state: 'succeeded', result: { ok: true, summary: 'I added the image.', files: [{ path: 'img.bin', added: null, removed: null }], patch: binPatch, recovery: { state: 'saved', receipt }, log: [{ t: 'done', ok: true, text: 'I added the image.' }] } });
             assert.strictEqual((await call('POST', `/tasks/${binary}/continue`, { body: { note: 'Now the tests.' } })).status, 200);
             assert.deepStrictEqual(lastArgs().recovery, receipt);
-            assert.strictEqual(lastArgs().base_patch, undefined);
+            assert.strictEqual(lastArgs().base_patch, binPatch, 'the diff goes beside the receipt for a runner that knows no recovery');
         });
 
         await check('the owner needs no token: their own task reads, continues and stops', async () => {

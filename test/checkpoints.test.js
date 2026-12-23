@@ -286,6 +286,16 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'carried on',
             assert.strictEqual(second.recovery && second.recovery.state, 'saved', 'a finished run its result cannot rebuild keeps a receipt');
             assert.notStrictEqual(second.recovery.receipt.file, first.recovery.receipt.file);
 
+            // The owner's Continue also carries the bounded diff beside the receipt, for a job runner from before
+            // W1-R01 that knows no `recovery`. This job never applies it: the receipt holds that work already, and the
+            // diff would dirty the clone it is restored into.
+            const textPatch = 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n';
+            const beside = await job({ agent: 'claude-code', recovery: first.recovery.receipt, base_patch: textPatch });
+            assert.strictEqual(beside.recovered.state, 'restored', JSON.stringify(beside.recovered));
+            assert.strictEqual(beside.base_patch, undefined, 'the diff beside a receipt is not applied');
+            assert.strictEqual(beside.ok, true);
+            assert.deepStrictEqual(beside.files.map((f) => f.path).sort(), ['a.js', 'img.bin']);
+
             const stale = await job({ agent: 'claude-code', recovery: { ...first.recovery.receipt, bytes: 1 } });
             assert.deepStrictEqual(stale.recovered, { state: 'pending', reason: 'stale' });
             assert.match(stale.error, /waits/);
@@ -643,6 +653,85 @@ out({ type: 'result', subtype: 'success', is_error: false, result: 'done', sessi
             const more = await job({ agent: 'claude-code', recovery: { state: 'held', clone: again } });
             assert.strictEqual(more.ok, true);
             assert.deepStrictEqual(more.files.map((f) => f.path).sort(), ['a.txt', 'b.txt']);
+        } finally {
+            process.env.PATH = pathWas;
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    await check('a held clone taken over by an attempt that fails before its agent starts is saved on the task\'s start commit (W1-R01)', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-held-early-'));
+        const repo = path.join(dir, 'repo');
+        const bin = path.join(dir, 'bin');
+        const gitBin = path.join(dir, 'gitbin');
+        const tmp = path.join(dir, 'tmp');
+        [repo, bin, gitBin, tmp].forEach((p) => fs.mkdirSync(p));
+        fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n');
+        git(repo, ['init', '-q']);
+        git(repo, ['add', '-A']);
+        git(repo, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']);
+        const origin = git(repo, ['rev-parse', 'HEAD']);
+        const refuse = path.join(dir, 'refuse-bundles');
+        const ran = path.join(dir, 'claude-ran');
+        bundleRefuser(gitBin, refuse);
+        // Codex commits a.txt, leaves a plain file named .openvibe behind, and hits its limit.
+        fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+const fs = require('fs');
+const { execFileSync } = require('child_process');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'cx-e' }));
+fs.writeFileSync('a.txt', 'a\\n');
+execFileSync('git', ['add', 'a.txt']);
+execFileSync('git', ['-c', 'user.name=a', '-c', 'user.email=a@a', 'commit', '-qm', 'dummy a.txt']);
+fs.writeFileSync('.openvibe', 'notes\\n');
+console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'You have hit your usage limit.' } }));
+process.exit(1);
+`, { mode: 0o755 });
+        fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
+const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(ran)}, 'ran\\n');
+const out = (o) => console.log(JSON.stringify(o));
+out({ type: 'system', subtype: 'init', session_id: 'cl-e', model: 'fake-claude' });
+out({ type: 'result', subtype: 'success', is_error: false, result: 'done', session_id: 'cl-e' });
+`, { mode: 0o755 });
+        const store = path.join(dir, 'store');
+        const env = {
+            ...process.env, PATH: `${bin}:${path.dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim())}`,
+            OPENVIBE_CODES_HOME: path.join(dir, 'home'), OPENVIBE_CODES_ALLOW_FILE_REPO: '1', OPENVIBE_CODES_RECOVERY_DIR: store,
+            DEEPSEEK_API_KEY: '', OPENVIBE_AI_TOKEN: '', OPENVIBE_APP_ID: '', OPENVIBE_APP_SECRET: '', GITHUB_TOKEN: '',
+        };
+        delete env.OPENVIBE_JOB_ID;
+        const pathWas = process.env.PATH;
+        const job = async (args) => {
+            let doc = null;
+            process.env.PATH = `${gitBin}:${pathWas}`;
+            try {
+                await runJob({ input: JSON.stringify({ kind: 'code', repo: pathToFileURL(repo).href, prompt: 'Work', task_id: TASK, ...args }),
+                    harness: createHarness({ env }), env, tmp, emit: () => {}, writeResult: (d) => { doc = d; } });
+            } finally { process.env.PATH = pathWas; }
+            return doc;
+        };
+        try {
+            fs.writeFileSync(refuse, '');
+            const first = await job({ agent: 'codex' });
+            fs.rmSync(refuse);
+            const name = first.recovery.held;
+            assert.ok(name, JSON.stringify(first.recovery));
+
+            // The owner carries on with a file attached: it cannot be written beside the earlier work (.openvibe is a
+            // file there), so the attempt fails after taking the held clone over and before its agent starts. A receipt
+            // can be written now; it must sit on where the task's work started, or no fresh clone can ever restore it.
+            const early = await job({ agent: 'claude-code', recovery: { state: 'held', clone: name },
+                attachments: [{ url: 'http://127.0.0.1:9/shot.png', name: 'shot.png', mime: 'image/png', size: 10 }] });
+            assert.strictEqual(early.ok, false);
+            assert.ok(!fs.existsSync(ran), 'no agent ran');
+            assert.strictEqual(early.recovery.state, 'saved', JSON.stringify(early.recovery));
+            assert.strictEqual(early.recovery.receipt.base, origin, 'the receipt sits on the task\'s start, not the earlier attempt\'s commit');
+
+            // A fresh clone restores it, the earlier attempt's committed a.txt included.
+            const next = await job({ agent: 'claude-code', recovery: early.recovery.receipt });
+            assert.strictEqual(next.recovered.state, 'restored', JSON.stringify(next.recovered));
+            assert.strictEqual(next.ok, true);
+            assert.ok(next.files.map((f) => f.path).includes('a.txt'), JSON.stringify(next.files));
         } finally {
             process.env.PATH = pathWas;
             fs.rmSync(dir, { recursive: true, force: true });

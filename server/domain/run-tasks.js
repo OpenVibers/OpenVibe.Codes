@@ -1478,11 +1478,13 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             ...(plan.effort ? { effort: plan.effort } : {}),
             // The work so far. An unfinished attempt that saved a recovery receipt (harness/job.js, W1-R01) is picked
             // up from it whole, binary files and long diffs included; the receipt holds every earlier turn's changes
-            // too, and the job restores it only into a clean clone, so the diff is not sent beside it. One whose receipt
-            // could not be written is picked up from the clone held in the same store, or the attempt waits. Otherwise the last
-            // turn's diff (against the branch the task started from); a diff cut to fit the result channel would not
-            // apply, so it is not sent.
-            ...(recovery ? { recovery } : plan.basePatch ? { base_patch: plan.basePatch } : {}),
+            // too. One whose receipt could not be written is picked up from the clone held in the same store, or the
+            // attempt waits. Beside it, the last turn's diff (against the branch the task started from), as before: a job
+            // that knows `recovery` never applies the diff beside it (it would dirty the clone the receipt needs clean),
+            // and a job runner from before W1-R01, which knows no `recovery`, still carries the earlier turns on from it.
+            // A diff cut to fit the result channel would not apply, so it is not sent.
+            ...(recovery ? { recovery } : {}),
+            ...(plan.basePatch ? { base_patch: plan.basePatch } : {}),
             ...(row.push ? { push: { pull_request: !!row.pull_request } } : {}),
             ...(plan.session ? { resume: plan.session } : {}),
             ...(plan.attachments && plan.attachments.length ? { attachments: plan.attachments } : {}),
