@@ -170,7 +170,9 @@ function load(env = process.env) {
         },
 
         // OpenVibe.Run (plan T16): a coding task on the person's own machine is a Run job Codes starts for them.
-        run: { url: trim(env.CODES_RUN_URL || neighbour('http://127.0.0.1:4920')) },
+        // sharedPlacement (plan new 269, domain/shared-nodes.js): a task of a person with no machine of their own may be
+        // pinned to one of the shared nodes in CODES_SHARED_NODES. Off by default, and only with the daily free minutes set.
+        run: { url: trim(env.CODES_RUN_URL || neighbour('http://127.0.0.1:4920')), sharedPlacement: bool(env.CODES_SHARED_PLACEMENT) },
 
         // GitHub (Codes C4b): the repository search behind the Home picker, and the CI and merge state beside a task's
         // pull request. Read-only, public answers; the token only raises GitHub's limits and is never shown or logged.
@@ -208,6 +210,12 @@ function load(env = process.env) {
         sse: { heartbeatMs: Math.max(1000, int(env.CODES_SSE_HEARTBEAT_MS, 15_000)) },
         // The chat plays sandbox workers (Agent Streams S6, sandbox/worker.js): the secret their heartbeats are signed
         // with (a comma list during a rotation), and how long a worker that stopped checking in still counts.
+        // Free coding minutes on OpenVibe's shared nodes (domain/free-minutes.js): minutes per person per UTC day, and the
+        // Bot device ids (dev_…) of the shared nodes they count on. Off unless both are set; a person's own machine never counts.
+        freeMinutes: {
+            daily: Math.max(0, int(env.CODES_FREE_MINUTES_DAILY, 0)),
+            nodes: String(env.CODES_SHARED_NODES || '').split(',').map((s) => s.trim()).filter(Boolean),
+        },
         sandbox: {
             workerSecrets: String(env.CODES_SANDBOX_WORKER_SECRET || '').split(',').map((s) => s.trim()).filter(Boolean),
             staleMs: Math.max(10_000, int(env.CODES_SANDBOX_STALE_MS, 90_000)),
