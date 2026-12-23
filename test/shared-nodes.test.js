@@ -76,6 +76,28 @@ const ON = { CODES_SHARED_PLACEMENT: '1', CODES_FREE_MINUTES_DAILY: '30', CODES_
             assert.strictEqual(row.pin, SHARED, 'the task keeps the pin, so its retries and next turns go there too');
         });
 
+        await check('a person whose machine Bot lists, with no fleet report in Codes yet, is never sent to a shared node', async () => {
+            // The machine is paired (Bot lists it) but its Link has not reported a fleet, so Codes stores no row of it:
+            // the task belongs on the person's own machine, unpinned, as before.
+            const eve = t.network.addUser('eve');
+            t.bot.addMachine({ id: OWN, node_id: 'lnk_eve', name: 'Desk' });
+            try {
+                const row = await tasks.start({ subject: eve.subject, project: PROJECT, args: args() });
+                assert.strictEqual(calls[calls.length - 1].node, undefined, 'their own machine: Run places it, as before');
+                assert.strictEqual(row.pin, null, 'no shared pin is kept');
+            } finally { t.bot.state.machines.length = 0; }
+        });
+
+        await check('a person whose machines Bot cannot list right now is never sent to a shared node', async () => {
+            const fay = t.network.addUser('fay');
+            t.bot.setDown(true);
+            try {
+                const row = await tasks.start({ subject: fay.subject, project: PROJECT, args: args() });
+                assert.strictEqual(calls[calls.length - 1].node, undefined, 'an unreadable machine list places nothing on a shared node');
+                assert.strictEqual(row.pin, null);
+            } finally { t.bot.setDown(false); }
+        });
+
         await check('a person with a machine, a machine they named and a benchmark are placed as before', async () => {
             const bea = t.network.addUser('bea');
             await onMachine(bea.subject, OWN);

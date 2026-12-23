@@ -316,7 +316,23 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         try { return await refresh(subject, token, { asService: true }); } catch (e) { return { ok: false, problem: { status: e.status || 503 } }; }
     }
 
-    return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
+    /**
+     * Whether the person has any machine paired at Bot, read now as Codes itself (bot.machine.read): true or false from
+     * Bot's own list, which also names a machine whose Link has reported no fleet yet (codes_machine_fleet has no row
+     * of it). null when it cannot be told: no client secret or Bot, a Bot that does not answer, or an answer with no list.
+     */
+    async function hasMachines(subject) {
+        if (!serviceTokens || !USER.test(String(subject || ''))) return null;
+        try {
+            const doc = await read(await serviceTokens.getToken(), subject);
+            return Array.isArray(doc.machines) ? doc.machines.some(Boolean) : null;
+        } catch (e) {
+            log.warn(`[Codes] the machines of ${subject} could not be read: ${String((e && e.message) || e).slice(0, 200)}`);
+            return null;
+        }
+    }
+
+    return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, hasMachines, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
 }
 
 module.exports = { createFleet, stateOf, windowOf, mergeWindows, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };

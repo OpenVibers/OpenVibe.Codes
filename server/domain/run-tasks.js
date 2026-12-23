@@ -235,12 +235,14 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
 
     /**
      * The shared node for a person's task (plan new 269, domain/shared-nodes.js): only while shared placement is on, and
-     * only when the fleet was read and lists no machine of theirs. A fleet that cannot be read places nothing there.
+     * only when Bot was read now and lists no machine of theirs. The stored fleet alone is not enough: it has no row of
+     * a machine whose Link has not reported yet. Machines that cannot be read place nothing there.
      */
     async function sharedPin(subject) {
-        if (!sharedNodes.enabled) return null;
+        if (!sharedNodes.enabled || !fleet || typeof fleet.hasMachines !== 'function') return null;
         const f = await fleetFor(subject);
         if (!f || typeof f !== 'object' || Object.keys(f).length) return null;
+        if (await fleet.hasMachines(subject) !== false) return null;
         return sharedNodes.pick(subject);
     }
 
