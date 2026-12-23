@@ -37,7 +37,17 @@ const SECRET = `fixture_${'race-events'.repeat(3)}`;
             return { ok: true, created: recorded.length === 1, match };
         },
     };
-    const t = await boot({ run, matchRecorder: recorder, random: () => 0.6, env: { CODES_TASK_USD: '2', CODES_TASK_TOKENS: '1000', CODES_EVENTS_SECRET: SECRET } });
+    // GitHub's answer for the sides' pull requests: the run page and the task pages read it, and a test never calls out.
+    const prReads = [];
+    const github = {
+        async pullRequest(url) {
+            prReads.push(url);
+            const number = Number(String(url).split('/').pop());
+            const merged = number === 8;
+            return { url, number, owner: 'OpenVibers', name: 'OpenVibe.Codes', state: merged ? 'merged' : 'open', merged, merge: merged ? 'Merged' : 'Open', ci: null, checked_at: new Date().toISOString() };
+        },
+    };
+    const t = await boot({ run, github, matchRecorder: recorder, random: () => 0.6, env: { CODES_TASK_USD: '2', CODES_TASK_TOKENS: '1000', CODES_EVENTS_SECRET: SECRET } });
     const db = t.ctx.store.db;
     const ada = t.network.addUser('ada');
     const project = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
@@ -152,6 +162,7 @@ const SECRET = `fixture_${'race-events'.repeat(3)}`;
     await check('the run page shows both sides side by side, and the task page offers the race', async () => {
         const page = await t.get(`/run/races/${race.id}`, { as: ada });
         assert.strictEqual(page.status, 200, page.text.slice(0, 300));
+        assert.ok(prReads.includes('https://github.com/OpenVibers/OpenVibe.Codes/pull/7'), 'the page reads the open side through the injected GitHub');
         assert.ok(page.text.includes('run-race-sides') && page.text.includes('Side A') && page.text.includes('Side B'), page.text.slice(0, 500));
         assert.ok(page.text.includes(match.id), 'the match id');
         assert.ok(page.text.includes('100% of checks passed') && page.text.includes('50% of checks passed'));
