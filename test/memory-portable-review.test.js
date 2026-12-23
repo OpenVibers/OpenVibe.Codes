@@ -7,6 +7,7 @@ const { once } = require('node:events');
 const express = require('express');
 const { createMemoryRoutes } = require('../server/http/memory');
 const { createMemory } = require('../server/domain/memory');
+const { formBody } = require('../server/http/upload');
 const { check, done } = require('./helpers/boot');
 
 const OWNER = 'usr_' + 'C'.repeat(26);
@@ -21,6 +22,14 @@ const FILE = {
         { text: 'Use tabs.', kind: 'project_rule', scope: 'user', source: 'claude-code' },
         { text: '' },
     ],
+};
+// A file of many items (the store takes up to 10 000), every one new, so every one starts ticked.
+const MANY = 1200;
+const BIG_FILE = { ...FILE, items: Array.from({ length: MANY }, (_, i) => ({ text: 'Note ' + i + '.', kind: 'fact', scope: 'user', source: 'claude-code' })) };
+const BIG_PREVIEW = {
+    format: 'openvibe.memory-export@1', version: 1, preview: true, file_hash: 'e'.repeat(64), store_revision: REVISION,
+    counts: { new: MANY, same: 0, conflict: 0, skip: 0 },
+    items: BIG_FILE.items.map((item, index) => ({ index, change: 'new', ...item, source_ref: null })),
 };
 const PREVIEW = {
     format: 'openvibe.memory-export@1', version: 1, preview: true, file_hash: HASH, store_revision: REVISION,
@@ -45,13 +54,14 @@ const PREVIEW = {
         const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null;
         calls.push({ method: req.method, path: req.url, auth: req.headers.authorization, body });
         const reply = (status, out) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); };
-        if (req.method === 'POST' && req.url === '/api/v1/memory/import:preview') return reply(200, PREVIEW);
+        if (req.method === 'POST' && req.url === '/api/v1/memory/import:preview') return reply(200, body.items.length === MANY ? BIG_PREVIEW : PREVIEW);
         if (req.method === 'POST' && req.url === '/api/v1/memory/import') return reply(...nextImport);
         return reply(404, { code: 'memory.not_found' });
     });
     ai.listen(0, '127.0.0.1');
     await once(ai, 'listening');
     const servers = [];
+    const errors = [];
     try {
         async function site(portableReview) {
             const config = { ai: { internalUrl: 'http://127.0.0.1:' + ai.address().port }, memory: { portableReview } };
@@ -64,10 +74,11 @@ const PREVIEW = {
                 page: (_req, res, _title, body) => res.type('html').send(body),
                 wrap: (body) => body, header: (title, subtitle) => '<h1>' + title + '</h1><p>' + subtitle + '</p>',
                 pill: (text) => text, flash: () => '', signIn: () => '',
-                form: express.urlencoded({ extended: false }),
+                form: formBody(),  // the site's own form parser (server/http/c4.js)
                 viewer: (req) => ({ owner: OWNER, other: OTHER })[req.get('cookie')] || null,
                 sameOrigin: (req) => !req.get('origin') || req.get('origin') === 'http://' + req.get('host'),
             }));
+            app.use((err, _req, res, _next) => { errors.push(err); if (!res.headersSent) res.status(500).end(); });
             const server = app.listen(0, '127.0.0.1');
             servers.push(server);
             await once(server, 'listening');
@@ -128,6 +139,21 @@ const PREVIEW = {
             assert.match(flash(r), /no longer here/);
         });
 
+        await check('a session that names no person is sent to sign in, and the store is never called', async () => {
+            // A verified token without a subject is a session whose viewer() is empty but which still holds a token.
+            calls.length = 0;
+            errors.length = 0;
+            let r = await upload(request, 'nosubject');
+            assert.equal(r.status, 303);
+            assert.match(r.headers.get('location') || '', /^\/auth\/login/);
+            r = await request(reviewPath, { who: 'nosubject', form: { file_hash: HASH, keep: '0' } });
+            assert.equal(r.status, 303);
+            assert.match(r.headers.get('location') || '', /^\/auth\/login/);
+            assert.equal(calls.length, 0, 'nothing reached the store');
+            assert.deepEqual(errors.map((e) => e.code || e.message), [], 'the route stopped at the sign-in redirect');
+            assert.equal((await request(reviewPath)).status, 200, 'the owner\'s review is still there');
+        });
+
         await check('a different fingerprint is refused and writes nothing', async () => {
             calls.length = 0;
             const r = await request(reviewPath, { form: { file_hash: 'c'.repeat(64), keep: '0' } });
@@ -159,6 +185,22 @@ const PREVIEW = {
             r = await request(reviewPath, { form: { file_hash: HASH, keep: '0' } });
             assert.match(flash(r), /memory changed since the review/);
             assert.equal((await request(reviewPath)).status, 303);
+        });
+
+        await check('Keep selected keeps a large file whose items are all ticked', async () => {
+            const r0 = await request('/memory/import', { form: { tab: 'export', document: JSON.stringify(BIG_FILE) } });
+            reviewPath = r0.headers.get('location');
+            const html = await (await request(reviewPath)).text();
+            const ticked = [...html.matchAll(/name="keep" value="(\d+)" checked/g)].map((m) => m[1]);
+            assert.equal(ticked.length, MANY);
+            calls.length = 0;
+            nextImport = [200, { imported: MANY, created: MANY, deduped: 0, skipped: 0, left: 0, conflicts: 0 }];
+            const form = new URLSearchParams([['tab', 'export'], ['file_hash', BIG_PREVIEW.file_hash], ...ticked.map((i) => ['keep', i])]);
+            const r = await request(reviewPath, { form });
+            assert.equal(r.status, 303);
+            assert.equal(imports().length, 1);
+            assert.equal(imports()[0].body.keep.length, MANY);
+            assert.match(flash(r), new RegExp('Kept ' + MANY + ' notes'));
         });
 
         await check('Discard all writes nothing', async () => {

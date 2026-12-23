@@ -133,6 +133,7 @@ const IMPORT_ID = /^mimp_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
 const REVIEW_TTL = 30 * 60 * 1000;  // a portable review is held this long, one per person
 const REVIEW_MAX = 50;              // and at most this many at once (each holds a file of up to 25 MB)
+const PORTABLE_ITEMS = 10000;       // the most items a portable file holds (OpenVibe.AI's own limit), each a tick
 
 function createMemoryRoutes(ctx, kit) {
     const { page, wrap, header, pill, flash, sameOrigin, viewer, form, signIn } = kit;
@@ -204,6 +205,10 @@ function createMemoryRoutes(ctx, kit) {
         if (!hit || Date.now() > hit.expiresAt) { reviews.delete(token); return null; }
         return hit.owner === String(viewer(req) || '') ? hit : null;
     }
+
+    // Keep selected posts one field per ticked item, up to the store's 10 000; the page's ordinary form parser stops at
+    // 1 000 fields, so a large file could never be kept.
+    const reviewForm = express.urlencoded({ extended: false, limit: '1mb', parameterLimit: PORTABLE_ITEMS + 10 });
 
     const importUpload = (req, res, next) => importBody(req, res, (err) => {
         if (!err) return next();
@@ -745,7 +750,8 @@ function createMemoryRoutes(ctx, kit) {
 
     // The writes: every one a same-origin form post, and every answer a redirect back to the tab it came from.
     const refuse = (req, res) => {
-        if (!viewer(req)) return res.redirect(303, '/auth/login?next=' + encodeURIComponent('/memory'));
+        // res.redirect answers undefined, so the gate answers res itself: the route stops here, before the store.
+        if (!viewer(req)) { res.redirect(303, '/auth/login?next=' + encodeURIComponent('/memory')); return res; }
         if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.');
         return null;
     };
@@ -805,7 +811,7 @@ function createMemoryRoutes(ctx, kit) {
 
     // Keep selected: the same file back to the store with the ticked indexes, the fingerprint the person saw and the
     // store's revision. The store refuses a different file or a store that moved, and writes only what was ticked.
-    router.post('/memory/import/portable/:token', form, async (req, res) => {
+    router.post('/memory/import/portable/:token', reviewForm, async (req, res) => {
         if (refuse(req, res)) return;
         const token = String(req.params.token || '');
         const hit = peekReview(req);
