@@ -42,8 +42,8 @@ const redCheck = (name) => ({
         async read() { throw new Error('not used'); },
         async cancel() { return { state: 'cancelled' }; },
     };
-    // Every launch first reads the PR's state from GitHub (AW-07): here it is open.
-    const github = { async pullRequestState() { return 'open'; } };
+    // Every launch first reads the PR from GitHub (AW-07): here it is open, and merges the ticket's branch.
+    const github = { async pullRequestNow() { return { state: 'open', head_ref: 'al5-scratch', head_same_repo: true }; } };
     const t = await boot({ run, github, env: { CODES_PR_FOLLOW_ENABLED: '1' } });
     const db = t.ctx.store.db;
     const ada = t.network.addUser('ada');
@@ -82,7 +82,8 @@ const redCheck = (name) => ({
         await db.exec("UPDATE pr_bindings SET branch = NULL WHERE id = $1", [row.id]);
         const before = submissions.length;
         const failed = await bindings.handleGithubEvent(redCheck('ci-c'));
-        assert.strictEqual(failed.outcome, 'ignored:fix_running', failed.outcome);
+        // A binding with no branch is not the PR's head branch on GitHub: nothing is claimed or started.
+        assert.strictEqual(failed.outcome, 'ignored:not_pr_branch', failed.outcome);
         assert.strictEqual(submissions.length, before, 'a failed start submits nothing');
         assert.strictEqual((await bindingRow()).fix_count, 1, 'a failed start spends no fix');
         await db.exec("UPDATE pr_bindings SET branch = 'al5-scratch' WHERE id = $1", [row.id]);

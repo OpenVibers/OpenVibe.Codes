@@ -72,6 +72,8 @@ const merged = () => ghEvent('github.pr.updated', SUBJECT, { repo: 'openvibers/o
     };
     // GitHub as the fake api.github.com has it: owner-person can write; each PR's state can be changed per check.
     const prState = { 999: { state: 'open', merged: false }, 1000: { state: 'open', merged: false } };
+    // Each PR's head: the branch its ticket pushed, in the repository itself (GitHub's pulls answer).
+    const heads = { 999: BRANCH, 1000: 'al5-other' };
     const github = createGitHub({
         config: { github: { token: 'fixture-github-token' } },
         log: { info() {}, warn() {}, error() {} },
@@ -83,7 +85,7 @@ const merged = () => ghEvent('github.pr.updated', SUBJECT, { repo: 'openvibers/o
             m = /^\/repos\/openvibers\/openvibe\.codes\/collaborators\/([^/]+)\/permission$/.exec(path);
             if (m) return reply(200, { permission: m[1] === 'owner-person' ? 'admin' : 'read', user: { login: m[1], id: m[1] === 'owner-person' ? 77 : 78, type: 'User' } });
             m = /^\/repos\/openvibers\/openvibe\.codes\/pulls\/(\d+)$/.exec(path);
-            if (m && prState[m[1]]) return reply(200, { number: Number(m[1]), ...prState[m[1]] });
+            if (m && prState[m[1]]) return reply(200, { number: Number(m[1]), head: { ref: heads[m[1]], repo: { id: 5 } }, base: { ref: 'main', repo: { id: 5 } }, ...prState[m[1]] });
             return reply(404, { message: 'Not Found' });
         },
     });

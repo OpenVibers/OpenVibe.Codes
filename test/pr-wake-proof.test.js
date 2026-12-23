@@ -56,7 +56,8 @@ function fakeGitHub() {
     const permissions = { 'wake-owner': 'admin', 'wake-maintainer': 'write', 'org-member': 'read', 'read-collab': 'read', outsider: 'none', 'former-owner': 'none' };
     const prs = { 7: { state: 'open', merged: false } };
     const reads = [];
-    const gh = { prs, reads, fault: null, prFault: null, during: null, untyped: false };
+    // heads: a PR's head as GitHub answers it, when it is not the branch wake-<n> of the repository itself.
+    const gh = { prs, reads, heads: {}, fault: null, prFault: null, during: null, untyped: false };
     const fetchImpl = async (url, opts) => {
         const path = new URL(url).pathname;
         reads.push({ path, token: Boolean(opts && opts.headers && opts.headers.Authorization) });
@@ -75,7 +76,8 @@ function fakeGitHub() {
         m = /^\/repos\/openvibers\/openvibe\.wake\/pulls\/(\d+)$/.exec(path);
         if (m && gh.prFault === 'throw') throw new Error('connect ETIMEDOUT');
         if (m && gh.prFault) return reply(gh.prFault, { message: 'unavailable' });
-        if (m && prs[m[1]]) return reply(200, { number: Number(m[1]), ...prs[m[1]] });
+        // Each PR merges the branch its ticket pushed (wake-<n>), from the repository itself.
+        if (m && prs[m[1]]) return reply(200, { number: Number(m[1]), head: gh.heads[m[1]] || { ref: `wake-${m[1]}`, repo: { id: 7 } }, base: { ref: 'main', repo: { id: 7 } }, ...prs[m[1]] });
         return reply(404, { message: 'Not Found' });
     };
     gh.github = createGitHub({ config: { github: { token: 'fixture-github-token' } }, fetchImpl, log: quiet });
@@ -86,10 +88,18 @@ const closed = (merged, pr = 7) => ev('github.pr.updated', { repo: REPO, pr_numb
 async function mount(enabled) {
     const gh = fakeGitHub();
     const jobs = [];
+    // cancels: the Run jobs Codes cancelled; hooks.submitted runs once after Run accepted a job, before Codes hears it.
+    const cancels = [];
+    const hooks = { submitted: null };
     const run = {
         enabled: true,
-        async submit({ args, key }) { jobs.push(args); return { id: `job_${ids.ulid()}`, state: 'queued', idempotency_key: key }; },
-        async read() { throw new Error('not used'); }, async cancel() { return { state: 'cancelled' }; }, async streamUrl() { throw new Error('not used'); },
+        async submit({ args, key }) {
+            jobs.push(args);
+            const job = { id: `job_${ids.ulid()}`, state: 'queued', idempotency_key: key };
+            if (hooks.submitted) { const h = hooks.submitted; hooks.submitted = null; await h(job); }
+            return job;
+        },
+        async read() { throw new Error('not used'); }, async cancel(id) { cancels.push(id); return { state: 'cancelled' }; }, async streamUrl() { throw new Error('not used'); },
     };
     const t = await boot({ run, github: gh.github, env: { CODES_EVENTS_SECRET: SECRET, ...(enabled ? { CODES_PR_FOLLOW_ENABLED: '1' } : {}) } });
     const db = t.ctx.store.db;
@@ -129,7 +139,7 @@ async function mount(enabled) {
     const inbox = (event) => db.maybe('SELECT outcome FROM codes_events_inbox WHERE event_id = $1', [event.event_id]);
     const topics = async () => (await db.many("SELECT topic FROM codes_outbox WHERE topic LIKE 'codes.pr.%' ORDER BY created_at")).map((r) => r.topic);
     jobs.length = 0; // the ticket's own job is not a wake
-    return { t, db, jobs, send, deliver, binding, bindings, startPr, finishPr, bindPr, ended, inbox, topics, finish, gh, ticket: task.id };
+    return { t, db, jobs, cancels, hooks, ada, send, deliver, binding, bindings, startPr, finishPr, bindPr, ended, inbox, topics, finish, gh, ticket: task.id };
 }
 
 (async () => {
@@ -504,20 +514,93 @@ async function mount(enabled) {
             on.gh.prs[27] = { state: 'closed', merged: true };
             assert.strictEqual((await on.send(comment('one more fix', 'wake-owner', { pr: 27 }))).outcome, 'ended:merged');
             assert.deepStrictEqual(await on.ended(27), ['ended', 'merged']);
-            // Its follow-up still runs when the person stops it: a comment then starts nothing and re-opens nothing.
-            await on.bindPr(28);
-            assert.strictEqual((await on.send(check_('failure', `${REPO}#28`))).outcome, 'woke');
+            // The ticket's task runs again (its owner carried it on): a comment then starts nothing and re-opens nothing.
+            const ticket28 = await on.bindPr(28);
             assert.strictEqual((await on.send(comment('stop', 'wake-owner', { pr: 28 }))).outcome, 'stopped');
+            await on.db.exec("UPDATE run_tasks SET state = 'running' WHERE id = $1", [ticket28]);
             const jobs = on.jobs.length;
             assert.strictEqual((await on.send(comment('one more fix', 'wake-owner', { pr: 28 }))).outcome, 'ignored:fix_running');
             assert.deepStrictEqual(await on.ended(28), ['ended', 'stopped_by_person']);
-            // The follow-up cannot start (this binding names no branch to push again): the re-open is undone.
+            const ticket = await on.db.one('SELECT state, outcome FROM run_tasks WHERE id = $1', [ticket28]);
+            assert.deepStrictEqual([ticket.state, ticket.outcome], ['running', null], 'the ticket\'s own task is never stopped by a PR');
+            // The follow-up cannot start (the binding's branch is not the PR's head on GitHub): the re-open is undone.
             const id = await on.startPr(29);
-            await on.finish(id, { ok: true, summary: 'done', push: { pushed: true, pull_request: 'https://github.com/OpenVibers/OpenVibe.Wake/pull/29' } });
+            await on.finish(id, { ok: true, summary: 'done', push: { pushed: true, branch: 'not-the-head', pull_request: 'https://github.com/OpenVibers/OpenVibe.Wake/pull/29' } });
             assert.strictEqual((await on.send(comment('stop', 'wake-owner', { pr: 29 }))).outcome, 'stopped');
-            assert.strictEqual((await on.send(comment('one more fix', 'wake-owner', { pr: 29 }))).outcome, 'ignored:fix_running');
+            assert.strictEqual((await on.send(comment('one more fix', 'wake-owner', { pr: 29 }))).outcome, 'ignored:not_pr_branch');
             assert.deepStrictEqual(await on.ended(29), ['ended', 'stopped_by_person']);
             assert.strictEqual(on.jobs.length, jobs + 1, 'only #29\'s own ticket job');
+        });
+
+        await check('a task binds only a pull request of its own repository and branch: another repository\'s PR is not taken from its ticket', async () => {
+            // bob's machine reports a result whose push names ada's pull request #60 of another repository.
+            const bob = on.t.network.addUser('bob');
+            const bobs = await on.t.ctx.tasks.start({ subject: bob.subject, project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P2',
+                args: parseArgs(JSON.stringify({ repo: 'https://github.com/bob/own', prompt: 'mine', permission: 'edit', push: { pull_request: true } })) });
+            await on.finish(bobs.id, { ok: true, summary: 'done', push: { pushed: true, branch: 'wake-60', pull_request: 'https://github.com/OpenVibers/OpenVibe.Wake/pull/60' } });
+            assert.strictEqual((await on.bindings(60)).length, 0, 'a PR of another repository binds nothing');
+            // A result that names no branch binds nothing either (no follow-up could push it, yet it would hold the PR).
+            const nameless = await on.startPr(61);
+            await on.finish(nameless, { ok: true, summary: 'done', push: { pushed: true, pull_request: 'https://github.com/OpenVibers/OpenVibe.Wake/pull/61' } });
+            assert.strictEqual((await on.bindings(61)).length, 0);
+            // ada's own ticket, which opened #60, binds it, and a writer's comment wakes ada's ticket, never bob's.
+            const adas = await on.bindPr(60);
+            assert.deepStrictEqual((await on.bindings(60)).map((b) => b.task_id), [adas]);
+            assert.strictEqual((await on.send(comment('please rename the helper', 'wake-owner', { pr: 60 }))).outcome, 'woke');
+            const told = await on.db.many("SELECT subject FROM run_tasks WHERE prompt LIKE '%please rename the helper%'");
+            assert.deepStrictEqual(told.map((r) => r.subject), [on.ada.subject], 'the comment reaches only the PR\'s own ticket');
+        });
+
+        await check('a binding whose branch GitHub does not name as the PR\'s head wakes nothing: no comment or log reaches it', async () => {
+            // bob ran a task on the same repository and his machine claims pull request #62, which merges wake-62, with
+            // another branch; and #63 is a PR from a fork, whose head is not in the repository a follow-up pushes.
+            const bob = on.t.network.addUser('bob2');
+            const bobs = await on.t.ctx.tasks.start({ subject: bob.subject, project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P3',
+                args: parseArgs(JSON.stringify({ repo: 'https://github.com/OpenVibers/OpenVibe.Wake', prompt: 'mine', permission: 'edit', push: { pull_request: true } })) });
+            on.gh.prs[62] = { state: 'open', merged: false };
+            await on.finish(bobs.id, { ok: true, summary: 'done', push: { pushed: true, branch: 'bob-x', pull_request: 'https://github.com/OpenVibers/OpenVibe.Wake/pull/62' } });
+            await on.bindPr(63);
+            on.gh.heads[63] = { ref: 'wake-63', repo: { id: 8 } };
+            const jobs = on.jobs.length;
+            for (const pr of [62, 63]) {
+                const red = await on.send({ ...check_('failure', `${REPO}#${pr}`), payload: { repo: REPO, kind: 'check_run', conclusion: 'failure', check_name: 'ci', head_sha: 'abc123', output: { text: 'secret log line' } } });
+                assert.strictEqual(red.outcome, 'ignored:not_pr_branch', `#${pr}`);
+                assert.strictEqual((await on.send(comment('the private plan is in docs/plan.md', 'wake-owner', { pr }))).outcome, 'ignored:not_pr_branch', `#${pr}`);
+                assert.deepStrictEqual(await on.ended(pr), ['active', null]);
+            }
+            assert.strictEqual(on.jobs.length, jobs, 'no worker starts');
+            assert.strictEqual(await on.db.value("SELECT count(*)::int FROM run_tasks WHERE prompt LIKE '%secret log line%' OR prompt LIKE '%private plan%'"), 0);
+        });
+
+        await check('a stop, a merge or a close also stops the follow-up already running, even one Run accepted meanwhile', async () => {
+            const follow = async (pr) => {
+                await on.bindPr(pr);
+                const woke = await on.send(check_('failure', `${REPO}#${pr}`));
+                assert.strictEqual(woke.outcome, 'woke');
+                return on.db.one('SELECT * FROM run_tasks WHERE id = $1', [woke.task_ids[0]]);
+            };
+            const stoppedNow = async (row) => {
+                const now = await on.db.one('SELECT state, outcome FROM run_tasks WHERE id = $1', [row.id]);
+                assert.deepStrictEqual([now.state, now.outcome], ['cancelled', 'stopped'], row.id);
+                assert.ok(on.cancels.includes(row.job_id), 'Run\'s job is cancelled');
+            };
+            const a = await follow(70);
+            assert.strictEqual((await on.send(comment('stop', 'wake-owner', { pr: 70 }))).outcome, 'stopped');
+            await stoppedNow(a);
+            const b = await follow(71);
+            assert.strictEqual((await on.send(closed(true, 71))).outcome, 'ended:merged');
+            await stoppedNow(b);
+            const c = await follow(72);
+            assert.strictEqual((await on.send(closed(false, 72))).outcome, 'ended:closed');
+            await stoppedNow(c);
+            // A merge delivered after admission, while Run has the request: the job Run accepted is cancelled too.
+            await on.bindPr(73);
+            on.hooks.submitted = async () => { assert.strictEqual((await on.send(closed(true, 73))).outcome, 'ended:merged'); };
+            const late = await on.send(check_('failure', `${REPO}#73`));
+            assert.strictEqual(late.outcome, 'ignored:ended');
+            const d = await on.db.one('SELECT * FROM run_tasks WHERE id = (SELECT task_id FROM pr_bindings WHERE repo = $1 AND pr_number = 73)', [REPO]);
+            await stoppedNow(d);
+            assert.deepStrictEqual(await on.ended(73), ['ended', 'merged']);
         });
 
         await check('a writer who renamed their login still steers: the account id, not the login, is the person', async () => {

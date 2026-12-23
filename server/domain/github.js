@@ -18,6 +18,7 @@
  *     writeAccess(repo, { id }) → whether the GitHub account with that stable id can write to owner/name now
  *                               (uncached; false: GitHub said no; null: unavailable now, retried by the caller)
  *     pullRequestState(repo, n) → 'open' | 'merged' | 'closed' now (uncached; null: unread)
+ *     pullRequestNow(repo, n)   → { state, head_ref, head_same_repo } now (uncached; null: unread)
  *
  * The optional token (CODES_GITHUB_TOKEN) raises GitHub's limits, and writeAccess needs it (without one the
  * permission is unavailable, so no comment steers or stops a bound worker until it can be read); it is never logged, never in an answer and never sent
@@ -296,24 +297,39 @@ function createGitHub({ config = {}, store = null, fetchImpl = globalThis.fetch,
     }
 
     /**
-     * A pull request's state now, read from GitHub uncached: 'open', 'merged' or 'closed' (closed without merging).
+     * A pull request now, read from GitHub uncached: its state ('open', 'merged' or 'closed' without merging), the branch
+     * it merges (head_ref) and whether that branch lives in the PR's own repository (head_same_repo: false for a fork, a
+     * deleted head repository or an answer without both repositories).
      * → null when it could not be read (any failure, a malformed answer); a caller treats null as "not verified".
      */
-    async function pullRequestState(repo, number, { timeoutMs = 6000 } = {}) {
+    async function pullRequestNow(repo, number, { timeoutMs = 6000 } = {}) {
         const parts = repoParts(repo);
         if (!parts || !Number.isInteger(number) || number <= 0) return null;
         try {
             const out = await getJson(`/repos/${encodeURIComponent(parts.owner)}/${encodeURIComponent(parts.name)}/pulls/${number}`, timeoutMs);
             if (!out.ok || !out.doc || typeof out.doc !== 'object' || !['open', 'closed'].includes(out.doc.state)) return null;
-            if (out.doc.merged === true || out.doc.merged_at) return 'merged';
-            return out.doc.state;
+            const state = out.doc.merged === true || out.doc.merged_at ? 'merged' : out.doc.state;
+            const head = out.doc.head && typeof out.doc.head === 'object' ? out.doc.head : null;
+            const base = out.doc.base && typeof out.doc.base === 'object' ? out.doc.base : null;
+            const idOf = (side) => (side && side.repo && typeof side.repo === 'object' && Number.isSafeInteger(side.repo.id) ? side.repo.id : null);
+            return {
+                state,
+                head_ref: head && typeof head.ref === 'string' && head.ref ? head.ref : null,
+                head_same_repo: idOf(head) !== null && idOf(head) === idOf(base),
+            };
         } catch (e) {
             log.warn(`[Codes] pull request ${parts.owner}/${parts.name}#${number} could not be read: ${String(e && e.message).slice(0, 160)}`);
             return null;
         }
     }
 
-    return { search, pullRequest, recent, githubRepo, pullRequestParts, publicRepo, userRepos, writeAccess, pullRequestState };
+    /** A pull request's state now ('open' | 'merged' | 'closed'), or null when it could not be read (pullRequestNow). */
+    async function pullRequestState(repo, number, opts = {}) {
+        const now = await pullRequestNow(repo, number, opts);
+        return now ? now.state : null;
+    }
+
+    return { search, pullRequest, recent, githubRepo, pullRequestParts, publicRepo, userRepos, writeAccess, pullRequestState, pullRequestNow };
 }
 
 module.exports = { createGitHub, githubRepo, pullRequestParts, mergeWord, ciWord, MAX_FOUND };

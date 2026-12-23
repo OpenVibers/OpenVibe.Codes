@@ -68,7 +68,8 @@ const deadline = (promise) => {
         async cancel() { throw new Error('this fixture never calls Run cancellation'); },
     };
     // GitHub as Codes reads it before a comment steers and before any launch (AW-07): a writer, an open PR.
-    const github = { async writeAccess(repo, { id }) { return id === 4242; }, async pullRequestState() { return 'open'; } };
+    const github = { async writeAccess(repo, { id }) { return id === 4242; },
+        async pullRequestNow(repo, n) { return { state: 'open', head_ref: `fixture-${n}`, head_same_repo: true }; } };
     const t = await boot({ run, github, env: { CODES_EVENTS_SECRET: SECRET, CODES_PR_FOLLOW_ENABLED: '1' } });
     const db = t.ctx.store.db;
     const ada = t.network.addUser('ada');
