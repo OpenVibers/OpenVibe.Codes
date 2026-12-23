@@ -6,6 +6,19 @@ const path = require('node:path');
 const { check, done } = require('./helpers/boot');
 const { runCheck, command, ending, bounded, window, MAX_OUTPUT } = require('../harness/goal-check');
 
+/**
+ * Whether a helper is gone: no such pid, or a process that no longer holds its output (Linux /proc: a killed process
+ * closes its files before its parent reaps it, so this needs no wait).
+ */
+function gone(pid) {
+    try { process.kill(pid, 0); } catch { return true; }
+    try { return !fs.existsSync(`/proc/${pid}/fd/1`); } catch { return true; }
+}
+/** A kill that cannot be delivered, as for a group the runner may not signal; it records whom it was asked to stop. */
+function failingKill(asked) {
+    return (pid) => { asked.push(pid); throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' }); };
+}
+
 (async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-check-'));
     try {
@@ -51,10 +64,11 @@ const { runCheck, command, ending, bounded, window, MAX_OUTPUT } = require('../h
 
         await check('the saved record says how a check really ended', async () => {
             const stopped = await runCheck({ kind: 'command', value: 'sleep 30 & echo done' }, { cwd: dir });
-            assert.deepEqual(ending(stopped), { timed_out: false, stopped_leftovers: true, output_bytes: stopped.output_bytes });
+            assert.deepEqual(ending(stopped), { timed_out: false, stopped_leftovers: true, cleanup_failed: false, output_bytes: stopped.output_bytes });
             const slow = await runCheck({ kind: 'command', value: 'sleep 30' }, { cwd: dir, timeoutMs: 200 });
             assert.equal(ending(slow).timed_out, true);
-            assert.deepEqual(ending({ ok: true }), { timed_out: false, stopped_leftovers: false, output_bytes: null });
+            assert.deepEqual(ending({ ok: true }), { timed_out: false, stopped_leftovers: false, cleanup_failed: false, output_bytes: null });
+            assert.equal(ending({ cleanup_failed: true }).cleanup_failed, true);
             const src = fs.readFileSync(path.join(__dirname, '..', 'harness', 'job.js'), 'utf8');
             assert.equal((src.match(/\.\.\.ending\(checked\)/g) || []).length, 2, 'job.js puts it in both the evidence and the saved check');
         });
@@ -79,13 +93,12 @@ const { runCheck, command, ending, bounded, window, MAX_OUTPUT } = require('../h
             assert.equal(r.stopped_leftovers, true);
             assert.equal(r.output.trim(), 'done');
             const pid = Number(fs.readFileSync(path.join(dir, 'helper.pid'), 'utf8'));
-            await new Promise((res) => setTimeout(res, 100));
-            assert.throws(() => process.kill(pid, 0), 'the helper is gone');
+            assert.ok(gone(pid), 'the helper is gone: the check settled only once the stop closed its output');
         });
 
         await check('a check that exits inside its time limit is its exit code, even while a helper holds the output past the limit', async () => {
-            // bash exits at once; the helper keeps the pipe open past the 300 ms limit but inside the 1 s drain
-            const r = await command('sleep 30 & echo done', { cwd: dir, timeoutMs: 300, drainMs: 1000 });
+            // bash exits at once; the helper keeps the pipe open past the 2 s limit but inside the 4 s drain
+            const r = await command('sleep 30 & echo done', { cwd: dir, timeoutMs: 2000, drainMs: 4000 });
             assert.equal(r.timed_out, false, 'the command itself ended inside the limit');
             assert.equal(r.exit_code, 0);
             assert.equal(r.ok, true);
@@ -105,11 +118,101 @@ const { runCheck, command, ending, bounded, window, MAX_OUTPUT } = require('../h
         });
 
         await check('a check past its time limit is a timeout, not an exit code, and keeps what it printed', async () => {
-            const r = await runCheck({ kind: 'command', value: 'echo started; sleep 30' }, { cwd: dir, timeoutMs: 300 });
+            const r = await runCheck({ kind: 'command', value: 'echo started; sleep 30' }, { cwd: dir, timeoutMs: 2000 });
             assert.equal(r.ok, false);
             assert.equal(r.timed_out, true);
             assert.equal(r.exit_code, null);
             assert.equal(r.output.trim(), 'started');
+        });
+
+        await check('a cleanup that failed after exit 0 is not a pass, and the record says so', async () => {
+            const asked = [];
+            try {
+                const r = await command('sleep 30 & echo $! > held.pid; echo done', { cwd: dir, drainMs: 100, settleMs: 300, kill: failingKill(asked) });
+                assert.equal(asked.length, 1, 'the leftovers were asked to stop');
+                assert.equal(r.exit_code, 0, 'the command itself exited 0');
+                assert.equal(r.ok, false, 'a helper still running is not a plain pass');
+                assert.equal(r.cleanup_failed, true);
+                assert.equal(r.stopped_leftovers, undefined, 'nothing was stopped');
+                assert.equal(r.output.trim(), 'done');
+                assert.equal(ending(r).cleanup_failed, true);
+            } finally {
+                for (const pid of asked) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+            }
+        });
+
+        await check('a kill that fails at the time limit cannot hold the check open: it settles on its own deadline', async () => {
+            const asked = [];
+            try {
+                const started = Date.now();
+                const r = await command('echo started; sleep 30', { cwd: dir, timeoutMs: 2000, settleMs: 300, kill: failingKill(asked) });
+                assert.ok(Date.now() - started < 10_000, 'settled long before the leader ends');
+                assert.equal(asked.length, 1);
+                assert.equal(r.timed_out, true);
+                assert.equal(r.exit_code, null);
+                assert.equal(r.ok, false);
+                assert.equal(r.cleanup_failed, true);
+                assert.equal(r.output.trim(), 'started');
+            } finally {
+                for (const pid of asked) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+            }
+        });
+
+        await check('a helper that left the process group and still holds the output fails the cleanup', async () => {
+            if (process.platform !== 'linux') return;
+            let pid = null;
+            try {
+                // the helper names itself through a FIFO only once it has its own session, so the command ends after that
+                const script = "rm -f ready; mkfifo ready; setsid sh -c 'echo $$ > ready; exec sleep 30' & read pid < ready; echo $pid > escaped.pid; echo done";
+                const r = await command(script, { cwd: dir, drainMs: 100, settleMs: 300 });
+                pid = Number(fs.readFileSync(path.join(dir, 'escaped.pid'), 'utf8'));
+                assert.equal(r.exit_code, 0);
+                assert.equal(r.ok, false, 'the group kill missed it, so this is not a pass');
+                assert.equal(r.cleanup_failed, true);
+                assert.equal(r.stopped_leftovers, undefined);
+            } finally {
+                if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+            }
+        });
+
+        await check('output that fits the window is kept whole, to the last byte', async () => {
+            for (const size of [MAX_OUTPUT - 64, MAX_OUTPUT - 1, MAX_OUTPUT]) {
+                const w = window();
+                const raw = Buffer.alloc(size, 'a');
+                for (let i = 0; i < raw.length; i += 65536) w.add(raw.subarray(i, i + 65536));
+                const text = w.text();
+                assert.equal(Buffer.byteLength(text), size, `${size} bytes`);
+                assert.ok(!text.includes('left out'));
+            }
+            const over = window();
+            over.add(Buffer.alloc(MAX_OUTPUT + 1, 'a'));
+            assert.match(over.text(), /bytes of output left out/);
+            assert.ok(Buffer.byteLength(over.text()) <= MAX_OUTPUT);
+        });
+
+        await check('output that is not UTF-8 never decodes past the window, and the marker still counts every byte', async () => {
+            for (const raw of [
+                Buffer.alloc(MAX_OUTPUT, 0xff),
+                Buffer.alloc(MAX_OUTPUT * 3, 0xfe),
+                Buffer.concat([Buffer.from('FIRST\n'), Buffer.alloc(100_000, 0xc3), Buffer.from('日'.repeat(60_000)), Buffer.alloc(100_000, 0x80), Buffer.from('\nLAST')]),
+            ]) {
+                const w = window();
+                for (let i = 0; i < raw.length; i += 4093) w.add(raw.subarray(i, i + 4093));
+                const text = w.text();
+                assert.ok(Buffer.byteLength(text) <= MAX_OUTPUT, `${raw.length} bytes gave ${Buffer.byteLength(text)}`);
+                const m = /\n… (\d+) bytes of output left out …\n/.exec(text);
+                assert.ok(m, 'a cut says so');
+                const [front, back] = text.split(m[0]);
+                const rawOf = (t) => [...t].reduce((n, ch) => n + (ch === '\ufffd' ? 1 : Buffer.byteLength(ch)), 0);
+                assert.equal(Number(m[1]) + rawOf(front) + rawOf(back), raw.length);
+            }
+            const mixed = window();
+            mixed.add(Buffer.concat([Buffer.from('FIRST\n'), Buffer.alloc(300_000, 0xff), Buffer.from('\nLAST')]));
+            assert.match(mixed.text(), /^FIRST\n/);
+            assert.match(mixed.text(), /\nLAST$/);
+            const small = window();
+            small.add(Buffer.alloc(1000, 0xff));
+            assert.equal(small.text(), '\ufffd'.repeat(1000), 'fits as text: kept whole');
         });
 
         await check('a URL check passes only on a 2xx', async () => {
