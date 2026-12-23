@@ -82,6 +82,11 @@ class PermissionUnavailable extends Error {
 class PrStateUnavailable extends Error {
     constructor(message) { super(message); this.name = 'PrStateUnavailable'; this.code = 'codes.pr_state_unavailable'; this.retry = true; }
 }
+/** A follow-up of an ended binding still runs at Run because Run did not confirm its cancel: the event is retried (the
+ *  task is not marked stopped, so the retry cancels it again), never read as "stopped". */
+class HaltUnconfirmed extends Error {
+    constructor(message) { super(message); this.name = 'HaltUnconfirmed'; this.code = 'codes.pr_halt_unconfirmed'; this.retry = true; }
+}
 const MAX_BODY = 4000;
 const MAX_EVIDENCE = 6000;
 
@@ -90,6 +95,12 @@ const num = (v) => (Number.isInteger(v) && v > 0 ? v : null);
 const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : null);
 const actorOf = (v) => {
     try { return typeof v === 'string' ? JSON.parse(v) : v; } catch { return null; }
+};
+
+/** Whether a task's repository URL is the GitHub repository `slug` (owner/name, lowercased). */
+const sameRepo = (url, slug) => {
+    const home = githubRepo(url);
+    return Boolean(home && `${home.owner}/${home.name}`.toLowerCase() === slug);
 };
 
 /** owner/name and the PR number of a github.com pull URL, or null. */
@@ -157,8 +168,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         // Only a pull request of the repository the task ran on, naming the branch it pushed, is the task's: a result
         // that names another repository's PR (or no branch) would take that PR's one binding from its own ticket and
         // follow a PR its pushes never reach.
-        const home = githubRepo(row.repo);
-        if (!home || `${home.owner}/${home.name}`.toLowerCase() !== pr.repo || !branch) {
+        if (!sameRepo(row.repo, pr.repo) || !branch) {
             log.info(`[Codes] pr-bind ${row.id}: not bound, ${pr.repo}#${pr.number} is not a pull request of the task's own repository and branch`);
             return null;
         }
@@ -245,7 +255,9 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     /**
      * The follow-ups a wake started on the PR's ended bindings that still run at Run: stopped (Run's job cancelled, the
      * task stopped), so a person's stop, a merge or a close also ends the worker, not only the binding. Only tasks a wake
-     * started (pr_wake_deliveries) with a Run job; the ticket's own task is never touched. → the ids stopped.
+     * started (pr_wake_deliveries) with a Run job; the ticket's own task is never touched. When Run does not confirm a
+     * cancel, that task is left as it is and HaltUnconfirmed is thrown after the others were tried, so the event is
+     * retried: a delivery for a PR whose bindings ended calls this again first. → the ids stopped.
      */
     async function haltEnded(repo, number) {
         if (!tasks || typeof tasks.stopTask !== 'function') return [];
@@ -253,14 +265,20 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             SELECT d.wake_id FROM pr_wake_deliveries d JOIN pr_bindings b ON b.id = d.binding_id
             WHERE b.repo = $1 AND b.pr_number = $2 AND b.state = 'ended')`, [repo, number]);
         const halted = [];
+        const unconfirmed = [];
         for (const t of live) {
             if (TERMINAL.has(t.state)) continue;
             try {
-                const out = await tasks.stopTask(t);
+                const out = await tasks.stopTask(t, { confirmCancel: true });
                 if (out && !out.error) halted.push(t.id);
-            } catch (e) { log.warn(`[Codes] pr-follow ${repo}#${number}: could not stop ${t.id}: ${String(e && e.message).slice(0, 160)}`); }
+                else if (out && out.retry) unconfirmed.push(t.id);
+            } catch (e) {
+                unconfirmed.push(t.id);
+                log.warn(`[Codes] pr-follow ${repo}#${number}: could not stop ${t.id}: ${String(e && e.message).slice(0, 160)}`);
+            }
         }
         if (halted.length) log.info(`[Codes] pr-follow ${repo}#${number}: stopped ${halted.join(', ')} (the binding ended)`);
+        if (unconfirmed.length) throw new HaltUnconfirmed(`Run did not confirm the cancel of ${unconfirmed.join(', ')} on ${repo}#${number}; retry later`);
         return halted;
     }
 
@@ -315,7 +333,8 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             // One unresolved automatic slot per PR. This also keeps its "N of 3" stable over a refusal/retry.
             if (!old && automatic && rows.some((r) => r.wake_claim?.automatic)) return {};
             const parent = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [b.task_id]);
-            if (!parent || !current.branch) return {};
+            // A binding the previous release made for a task of another repository is not the PR's worker.
+            if (!parent || !current.branch || !sameRepo(parent.repo, current.repo)) return {};
             if (!TERMINAL.has(parent.state)) return { waiting: !automatic };
             const claim = old ? { ...old, uncertain: old.uncertain || old.phase !== 'reserved' } : {
                 id: store.newId('tsk'), eventId, automatic, fixN: fixes + 1, reason: evidence.slice(0, 120),
@@ -422,7 +441,12 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         if (row && matched) {
             // Accepted after its binding ended (a stop, a merge or a close while Run had the request): the worker stops.
             const b = await db.maybe('SELECT repo, pr_number FROM pr_bindings WHERE task_id = $1', [row.id]);
-            if (b && (await haltEnded(b.repo, b.pr_number)).includes(row.id)) row = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
+            // A cancel Run does not confirm is left to the GitHub delivery that started this wake: it is unsettled while
+            // Run had not answered it, and its retry halts the PR's ended follow-ups first; this Run event still applies.
+            let halted = [];
+            try { halted = b ? await haltEnded(b.repo, b.pr_number) : []; }
+            catch (e) { if (!(e instanceof HaltUnconfirmed)) throw e; log.warn(`[Codes] ${String(e.message).slice(0, 200)}`); }
+            if (halted.includes(row.id)) row = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
         }
         return row ? { row, job } : null;
     }
@@ -460,7 +484,13 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             const out = await endPr(rows[0].repo, rows[0].pr_number, live.state, store.now());
             return { started, terminal: out.reason };
         }
-        const mine = (list) => list.filter((b) => roles.has(b.role) && onPrBranch(b, live));
+        // A binding is the PR's worker only when its task ran on the PR's repository: maybeBind binds nothing else now, but
+        // a binding the previous release made (it took any PR a result named) may belong to a task of another repository.
+        const homes = new Map((await db.many('SELECT id, repo FROM run_tasks WHERE id = ANY($1::text[])', [rows.map((b) => b.task_id)]))
+            .map((t) => [t.id, t.repo]));
+        // (A task a later pass meets, a follow-up the binding moved to, is checked by claimWake under the lock.)
+        const foreign = (b) => homes.has(b.task_id) && !sameRepo(homes.get(b.task_id), b.repo);
+        const mine = (list) => list.filter((b) => roles.has(b.role) && onPrBranch(b, live) && !foreign(b));
         if (!mine(rows).length) {
             log.warn(`[Codes] pr-follow ${rows[0].repo}#${rows[0].pr_number}: no binding pushes the PR's head branch on GitHub, nothing wakes (${eventId})`);
             return { started, foreign: true };
@@ -494,8 +524,15 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                     if (task.job_id) {
                         released = true;
                         // A stop, a merge or a close written while Run had the request: the binding ended, so the worker
-                        // Run accepted stops too.
-                        if ((await haltEnded(b.repo, b.pr_number)).includes(task.id)) ended = true;
+                        // Run accepted stops too. Run not confirming that cancel leaves the event unsettled (retried).
+                        let halted;
+                        try { halted = await haltEnded(b.repo, b.pr_number); } catch (e) {
+                            if (!(e instanceof HaltUnconfirmed)) throw e;
+                            log.warn(`[Codes] ${String(e.message).slice(0, 200)}`);
+                            unknown = true;
+                            continue;
+                        }
+                        if (halted.includes(task.id)) ended = true;
                         else if (task.outcome !== 'stopped') started.push(task.id);
                         log.info(`[Codes] pr-follow ${b.repo}#${b.pr_number} woke ${task.id} (${reason}, ${eventId})`);
                     } else {
@@ -550,6 +587,9 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         }
         const rows = await forPr(repo, number);
         if (!rows.length) return { outcome: 'ignored:no_binding', task_ids: [], followed_up: [] };
+        // A follow-up of an ended binding whose cancel Run did not confirm (the event that ended it, or that started it,
+        // was answered 503): this delivery, often that event again, cancels it first, or is retried itself.
+        if (rows.some((b) => b.state === 'ended')) await haltEnded(repo, number);
         const active = rows.filter((b) => b.state === 'active');
         const isPerson = payload.author_type === 'User';
 
@@ -680,4 +720,4 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     return { maybeBind, handleGithubEvent, recoverRunJob, stopWake, listForTask, forPr, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS };
 }
 
-module.exports = { createPrBindings, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS, STOP_RE, FINAL_REASONS, PermissionUnavailable, PrStateUnavailable };
+module.exports = { createPrBindings, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS, STOP_RE, FINAL_REASONS, PermissionUnavailable, PrStateUnavailable, HaltUnconfirmed };

@@ -65,7 +65,8 @@ const deadline = (promise) => {
             if (!byId.has(id)) throw new RunError(404, 'run.job_not_found');
             return byId.get(id);
         },
-        async cancel() { throw new Error('this fixture never calls Run cancellation'); },
+        // A binding that ends stops the follow-up Run accepted (AW-07): Run confirms the cancel.
+        async cancel(id) { return { id, state: 'cancelled' }; },
     };
     // GitHub as Codes reads it before a comment steers and before any launch (AW-07): a writer, an open PR.
     const github = { async writeAccess(repo, { id }) { return id === 4242; },

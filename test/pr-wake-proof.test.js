@@ -90,7 +90,8 @@ async function mount(enabled) {
     const jobs = [];
     // cancels: the Run jobs Codes cancelled; hooks.submitted runs once after Run accepted a job, before Codes hears it.
     const cancels = [];
-    const hooks = { submitted: null };
+    // hooks.cancelFault: Run's cancel fails with that HTTP status (503: Run is down; 404: Run no longer has the job).
+    const hooks = { submitted: null, cancelFault: null };
     const run = {
         enabled: true,
         async submit({ args, key }) {
@@ -99,7 +100,10 @@ async function mount(enabled) {
             if (hooks.submitted) { const h = hooks.submitted; hooks.submitted = null; await h(job); }
             return job;
         },
-        async read() { throw new Error('not used'); }, async cancel(id) { cancels.push(id); return { state: 'cancelled' }; }, async streamUrl() { throw new Error('not used'); },
+        async read() { throw new Error('not used'); }, async cancel(id) {
+            if (hooks.cancelFault) throw Object.assign(new Error(`Run answered ${hooks.cancelFault}`), { status: hooks.cancelFault });
+            cancels.push(id); return { state: 'cancelled' };
+        }, async streamUrl() { throw new Error('not used'); },
     };
     const t = await boot({ run, github: gh.github, env: { CODES_EVENTS_SECRET: SECRET, ...(enabled ? { CODES_PR_FOLLOW_ENABLED: '1' } : {}) } });
     const db = t.ctx.store.db;
@@ -601,6 +605,74 @@ async function mount(enabled) {
             const d = await on.db.one('SELECT * FROM run_tasks WHERE id = (SELECT task_id FROM pr_bindings WHERE repo = $1 AND pr_number = 73)', [REPO]);
             await stoppedNow(d);
             assert.deepStrictEqual(await on.ended(73), ['ended', 'merged']);
+        });
+
+        await check('a follow-up Run could not cancel is not counted as stopped: the event is retried until Run cancels it', async () => {
+            const follow = async (pr) => {
+                await on.bindPr(pr);
+                const woke = await on.send(check_('failure', `${REPO}#${pr}`));
+                assert.strictEqual(woke.outcome, 'woke');
+                return on.db.one('SELECT * FROM run_tasks WHERE id = $1', [woke.task_ids[0]]);
+            };
+            const stateOf = async (row) => { const r = await on.db.one('SELECT state, outcome FROM run_tasks WHERE id = $1', [row.id]); return [r.state, r.outcome]; };
+            // A merge, a writer's stop and a close while Run's cancel answers 503: the binding ends, but the worker still
+            // runs at Run, so the delivery is not settled and the task is not marked stopped.
+            const cases = [[80, closed(true, 80), 'ended:merged'], [81, comment('stop', 'wake-owner', { pr: 81 }), 'ignored:ended'], [82, closed(false, 82), 'ended:closed']];
+            for (const [pr, end, settled] of cases) {
+                const a = await follow(pr);
+                on.hooks.cancelFault = 503;
+                try {
+                    const r = await on.deliver(end);
+                    assert.strictEqual(r.status, 503, `#${pr}: ${r.text}`);
+                    assert.deepStrictEqual(await on.inbox(end), { outcome: 'wake_unknown' }, `#${pr}`);
+                    assert.notStrictEqual((await stateOf(a))[1], 'stopped', `#${pr}: Run never cancelled it`);
+                    assert.strictEqual((await on.binding(pr)).state, 'ended');
+                } finally { on.hooks.cancelFault = null; }
+                // The same event once Run answers: the job is cancelled and the task stopped.
+                assert.strictEqual((await on.send(end)).outcome, settled, `#${pr}`);
+                assert.deepStrictEqual(await stateOf(a), ['cancelled', 'stopped'], `#${pr}`);
+                assert.ok(on.cancels.includes(a.job_id), `#${pr}`);
+            }
+            // A merge delivered while Run had the request, and the cancel of the job Run accepted fails: the red check is
+            // retried, and its redelivery cancels the job.
+            await on.bindPr(83);
+            const red = check_('failure', `${REPO}#83`);
+            on.hooks.submitted = async () => {
+                on.hooks.cancelFault = 503;
+                assert.strictEqual((await on.send(closed(true, 83))).outcome, 'ended:merged');
+            };
+            try {
+                const r = await on.deliver(red);
+                assert.strictEqual(r.status, 503, r.text);
+            } finally { on.hooks.cancelFault = null; }
+            const d = await on.db.one('SELECT * FROM run_tasks WHERE id = (SELECT task_id FROM pr_bindings WHERE repo = $1 AND pr_number = 83)', [REPO]);
+            assert.notStrictEqual((await stateOf(d))[1], 'stopped');
+            assert.strictEqual((await on.send(red)).outcome, 'ignored:ended');
+            assert.deepStrictEqual(await stateOf(d), ['cancelled', 'stopped']);
+            assert.ok(on.cancels.includes(d.job_id));
+            // Run no longer has the job (404): nothing runs there, so the stop is final at once.
+            const e = await follow(84);
+            on.hooks.cancelFault = 404;
+            try { assert.strictEqual((await on.send(closed(true, 84))).outcome, 'ended:merged'); } finally { on.hooks.cancelFault = null; }
+            assert.deepStrictEqual(await stateOf(e), ['cancelled', 'stopped']);
+        });
+
+        await check('a binding the previous release made for a task of another repository wakes nothing on that PR', async () => {
+            // Before this change maybeBind took any PR a result named: bob's task on bob/own, whose branch has the same
+            // name as the head of ada's #90, holds a binding on #90.
+            const bob = on.t.network.addUser('bob-legacy');
+            const bobs = await on.t.ctx.tasks.start({ subject: bob.subject, project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P4',
+                args: parseArgs(JSON.stringify({ repo: 'https://github.com/bob/own', prompt: 'mine', permission: 'edit' })) });
+            await on.finish(bobs.id, { ok: true, summary: 'done' });
+            on.gh.prs[90] = { state: 'open', merged: false };
+            await on.db.exec(`INSERT INTO pr_bindings (id, task_id, repo, pr_number, role, how_found, branch, state, fix_count, created_at, updated_at)
+                VALUES ($1, $2, $3, 90, 'fix', 'created', 'wake-90', 'active', 0, $4, $4)`, [on.t.ctx.store.newId('prb'), bobs.id, REPO, on.t.ctx.store.now()]);
+            const jobs = on.jobs.length;
+            const red = await on.send({ ...check_('failure', `${REPO}#90`), payload: { repo: REPO, kind: 'check_run', conclusion: 'failure', check_name: 'ci', head_sha: 'abc123', output: { text: 'legacy secret log' } } });
+            assert.strictEqual(red.outcome, 'ignored:not_pr_branch');
+            assert.strictEqual((await on.send(comment('the legacy private plan', 'wake-owner', { pr: 90 }))).outcome, 'ignored:not_pr_branch');
+            assert.strictEqual(on.jobs.length, jobs, 'no worker starts for bob');
+            assert.strictEqual(await on.db.value("SELECT count(*)::int FROM run_tasks WHERE prompt LIKE '%legacy secret log%' OR prompt LIKE '%legacy private plan%'"), 0);
         });
 
         await check('a writer who renamed their login still steers: the account id, not the login, is the person', async () => {
