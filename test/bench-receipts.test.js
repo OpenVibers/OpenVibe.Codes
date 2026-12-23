@@ -102,5 +102,23 @@ async function publish(rows) {
         assert.strictEqual(sameModel('gpt-4o', 'gpt-4o-2024-08-06'), true);
         assert.strictEqual(sameModel('m', ''), false);
     });
+    await check('a model asked by its listed name matches OpenVibe.AI\'s exact id of it; an asked revision must answer', async () => {
+        // AI's x_openvibe.resolved_model is the artifact's exact id <org>/<model>[:<quant>]@<revision> (AI's
+        // model-catalog facts(); its v1-models test answers acme/m2 as acme/m2@rev2).
+        const { posted, warnings } = await publish([
+            row('t1', 'a', 'deepseek/deepseek-chat', { ok: true, output: 'x', resolved_model: 'deepseek/deepseek-chat@v3', receipt_id: 'rcp_1' }),
+            row('t2', 'b', 'deepseek/deepseek-chat', { ok: true, output: 'y', resolved_model: 'deepseek/deepseek-chat@v3', receipt_id: 'rcp_2' }),
+        ]);
+        assert.strictEqual(posted[0].route.model_matched, true);
+        assert.strictEqual(posted[0].route.received_model, 'deepseek/deepseek-chat@v3');
+        assert.deepStrictEqual(warnings, []);
+        assert.strictEqual(sameModel('deepseek-chat', 'deepseek/deepseek-chat@2025-03-24'), true);
+        assert.strictEqual(sameModel('gpt-4o', 'openai/gpt-4o-2024-08-06@r1'), true);
+        assert.strictEqual(sameModel('deepseek/deepseek-chat@v3', 'deepseek/deepseek-chat@v3'), true);
+        assert.strictEqual(sameModel('deepseek/deepseek-chat@v3', 'deepseek/deepseek-chat@v4'), false);
+        assert.strictEqual(sameModel('deepseek/deepseek-chat@v3', 'deepseek/deepseek-chat'), false);
+        assert.strictEqual(sameModel('acme/m1', 'acme/m1:q4_k_m@rev1'), false);
+        assert.strictEqual(sameModel('gpt-4o', 'openai/gpt-4o-mini@r1'), false);
+    });
     done();
 })().catch((e) => { process.stderr.write(`${e.stack || e}\n`); process.exit(1); });

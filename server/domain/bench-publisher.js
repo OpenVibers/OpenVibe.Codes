@@ -25,10 +25,16 @@ const ROUTED = new Set(['auto', ...ALIASES]);
 const SNAPSHOT = /^(?:\d{8}|\d{4}-\d{2}-\d{2})$/;
 const tail = (v) => String(v || '').trim().toLowerCase().split('/').pop();
 
-/** True when the model that answered is the one asked for: the same name, maybe with a provider prefix or a dated snapshot. */
+/**
+ * True when the model that answered is the one asked for: the same name, maybe with a provider prefix or a dated
+ * snapshot. A name asked without a revision matches any revision of it: OpenVibe.AI names the answer by its exact id
+ * (<org>/<model>[:<quant>]@<revision>), so a listed `acme/m2` is answered as `acme/m2@rev2`. A revision that was asked
+ * for must be the one that answered.
+ */
 function sameModel(asked, got) {
-    const a = tail(asked); const g = tail(got);
+    const a = tail(asked); let g = tail(got);
     if (!a || !g) return false;
+    if (!a.includes('@')) g = g.replace(/@[^@]*$/, '');
     return g === a || (g.startsWith(`${a}-`) && SNAPSHOT.test(g.slice(a.length + 1)));
 }
 
