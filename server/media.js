@@ -18,9 +18,10 @@
  * Media allows each calling service 120 reads a minute, shared by every reader of Codes (Community #640, 12-16: a
  * proxy that asked for a new signed URL on every picture spent it after a restart, and a 429 became a missing
  * picture). So a signed URL is kept for the same person and object while at least half its life is left, two readers
- * asking at once share one call, and at most KEEP_MAX are kept. A 429, a 5xx or no answer is Media being busy, not a
- * missing picture: no more lookups until its Retry-After has passed, and the picture stays on its line marked
- * `busy` with `retry_after` (no URL) instead of being dropped. A 404 or 410 still drops it.
+ * asking at once share one call, and at most KEEP_MAX are kept. A 429, a 5xx, no answer within the time limit (headers
+ * and body), an answer cut off, or a success that is not JSON is Media being busy, not a missing picture: no more
+ * lookups until its Retry-After has passed, and the picture stays on its line marked `busy` with `retry_after` (no URL)
+ * instead of being dropped. A 404 or 410 still drops it.
  */
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
 
@@ -46,7 +47,7 @@ function busyError(retryAfter, message) {
     return err;
 }
 
-function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens = null, now = Date.now } = {}) {
+function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens = null, now = Date.now, timeoutMs = 30000 } = {}) {
     const media = (config && config.media) || {};
     const oauth = (config && config.oauth) || {};
     const url = String(media.url || '').replace(/\/+$/, '');
@@ -64,18 +65,23 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
         const headers = { ...(await auth.authHeaders()), accept: 'application/json' };
         if (subject) headers['x-ov-subject'] = String(subject);
         if (body != null) headers['content-type'] = 'application/json';
+        // The time limit covers the whole answer, its body too: a Media that sends its headers and then stalls is no
+        // answer, and every reader sharing this lookup would wait on it.
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 30000);
+        let timer;
+        const late = new Promise((_, no) => { timer = setTimeout(() => { ctrl.abort(); no(new Error(`no answer within ${timeoutMs} ms`)); }, timeoutMs); });
+        late.catch(() => {});
         let res;
+        let text;
         try {
-            res = await fetchImpl(apiUrl, { method, headers, body: body == null ? undefined : JSON.stringify(body), signal: ctrl.signal });
+            res = await Promise.race([fetchImpl(apiUrl, { method, headers, body: body == null ? undefined : JSON.stringify(body), signal: ctrl.signal }), late]);
+            if (res.status === 401 && auth.invalidate) auth.invalidate();
+            text = await Promise.race([res.text(), late]);
         } catch (e) {
             throw busyError(BUSY_DEFAULT_S, `Media did not answer: ${String(e && e.message).slice(0, 120)}`);
         } finally {
             clearTimeout(timer);
         }
-        if (res.status === 401 && auth.invalidate) auth.invalidate();
-        const text = await res.text();
         let json = null;
         try { json = text ? JSON.parse(text) : null; } catch { json = null; }
         if (!res.ok) {
@@ -85,6 +91,8 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
             if (res.status === 429 || res.status >= 500) { err.busy = true; err.retryAfter = retryAfterOf(res, json); }
             throw err;
         }
+        // A success whose body is not JSON (a proxy's page, a cut answer) says nothing about the object: busy, not gone.
+        if (raw && (json === null || typeof json !== 'object')) throw busyError(BUSY_DEFAULT_S, `Media answered HTTP ${res.status} with no readable answer`);
         return raw ? json : (json || {});
     }
 
