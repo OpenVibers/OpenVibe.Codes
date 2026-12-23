@@ -349,7 +349,10 @@ async function createApp(opts = {}) {
         if (timer.unref) timer.unref();
         app.locals.sharingTimer = timer;
     }
-    app.use('/api/v1', require('./http/task-bridge-api').createTaskBridgeApi({ config, keys, bridge: require('./domain/task-bridge').createTaskBridge({ store, now: store.now, secret: config.taskBridge.secret }), actorLimits: ctx.actorLimits, log }));
+    const taskBridge = require('./domain/task-bridge').createTaskBridge({ store, now: store.now, secret: config.taskBridge.secret });
+    app.use('/api/v1', require('./http/task-bridge-api').createTaskBridgeApi({ config, keys, bridge: taskBridge, actorLimits: ctx.actorLimits, log }));
+    // The same bridge as MCP tools for a person's own harness (POST /mcp/tasks, Network OAuth): off with the bridge.
+    app.use(require('./http/task-bridge-mcp').createTaskBridgeMcp({ config, keys, bridge: taskBridge, actorLimits: ctx.actorLimits, log }));
     app.use('/api/v1', require('./http/spare-api').createSpareApi({ config, keys, spare: ctx.spare, actorLimits: ctx.actorLimits, log }));
     app.use('/api/v1', createApi(ctx));
     app.use('/api/v1', createSkillsApi({ config, skills: ctx.skills, actorLimits: ctx.actorLimits, log }));
