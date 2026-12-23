@@ -34,7 +34,8 @@ const iso = (value) => {
     if (value == null || value === '') return null;
     const numeric = Number(value);
     const ms = Number.isFinite(numeric) && numeric > 0 ? (numeric < 1e12 ? numeric * 1000 : numeric) : Date.parse(String(value));
-    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+    // Past what a Date holds (±8.64e15 ms) is no time: toISOString would throw and take the whole refresh with it.
+    return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : null;
 };
 const num = (value) => {
     const n = Number(value);
@@ -72,14 +73,21 @@ function creditOf(c) {
     };
 }
 
-/** The credits of one agent across machines: one per grant (name and expiry); the lowest balance read wins, as a credit
- *  only goes down until it expires. Soonest expiry first. */
+/** The credits of one agent across machines: one per grant (name, expiry and currency); the lowest balance read wins, as
+ *  a credit only goes down until it expires. One machine's list is its own: two grants it reports with the same name and
+ *  expiry are two grants (their balances add up), so each machine's n-th such grant (largest first) is matched with the
+ *  others' n-th, and balances in different currencies are never compared. Soonest expiry first. */
 function mergeCredits(lists) {
     const by = new Map();
     for (const list of lists) {
-        for (const c of list || []) {
-            if (!c || !c.expires_at) continue;
-            const key = `${c.name}|${c.expires_at}`;
+        const n = new Map();
+        const mine = (list || []).filter((c) => c && c.expires_at)
+            .sort((a, b) => (b.balance ?? -Infinity) - (a.balance ?? -Infinity));
+        for (const c of mine) {
+            const grant = `${c.name}|${c.expires_at}|${c.currency || ''}`;
+            const k = n.get(grant) || 0;
+            n.set(grant, k + 1);
+            const key = `${grant}|${k}`;
             const seen = by.get(key);
             if (!seen || (seen.balance == null && c.balance != null) || (c.balance != null && c.balance < seen.balance)) by.set(key, c);
         }
