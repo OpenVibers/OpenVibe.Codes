@@ -7,7 +7,7 @@
 const assert = require('node:assert/strict');
 const { check, done } = require('./helpers/boot');
 const { createStore } = require('../server/db');
-const { createFleet } = require('../server/domain/fleet');
+const { createFleet, windowOf } = require('../server/domain/fleet');
 const { testDb } = require('./helpers/db');
 
 const SUBJECT = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AB';
@@ -88,6 +88,25 @@ const answer = (doc) => ({ ok: true, status: 200, json: async () => doc });
             assert.deepEqual(codex.signed_in_windows.map((w) => [w.name, w.pct, w.read_at]).sort(), [['5h', 0, null], ['week', 10, READ]],
                 'the plan\'s windows: the signed-in, online laptop\'s only, each with its own reading time (a malformed one is none)');
             assert.ok(!('read_at' in codex), 'no row-wide reading time from the heartbeat');
+        });
+
+        await check('a reading time no date can hold is no time: one such window never stops the whole fleet from being read', async () => {
+            const OK = new Date(NOW - 60e3).toISOString();
+            for (const v of [1e20, '1e20', 9e15, -1e20]) {
+                assert.equal(windowOf({ name: 'week', pct: 10, resets_at: RESET, read_at: v }).read_at, null, `read_at ${v} is unknown`);
+                assert.equal(windowOf({ name: 'week', pct: 10, resets_at: v, read_at: OK }).resets_at, null, `resets_at ${v} is unknown`);
+            }
+            const fleet = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log, now: () => NOW, fetchImpl: async () => machines([
+                { id: 'dev_ada_laptop', node_id: 'lnk_ada', name: 'ada-laptop', online: true, fleet_at: 1e20, fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: 'week', used: 10, limit: 100, resets_at: RESET, read_at: OK }] },
+                    { agent: 'opencode', installed: true, signed_in: true, windows: [{ name: 'week', used: 10, limit: 100, resets_at: 1e20, read_at: 1e20 }] },
+                ] },
+            ]) });
+            const out = await fleet.refresh(SUBJECT, 'tok');
+            assert.equal(out.ok, true, 'the answer is stored');
+            const rows = await fleet.agents(SUBJECT, null);
+            assert.deepEqual(rows.find((r) => r.agent === 'codex').signed_in_windows.map((w) => [w.pct, w.read_at]), [[10, OK]], 'the good reading is there');
+            assert.deepEqual(rows.find((r) => r.agent === 'opencode').signed_in_windows.map((w) => [w.read_at, w.resets_at]), [[null, null]], 'the other is stored with no times');
         });
 
         await check('merging machines: a stale fuller reading never masks a fresh emptier one; among fresh ones the fullest wins', async () => {

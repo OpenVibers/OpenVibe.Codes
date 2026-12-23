@@ -26,8 +26,9 @@
  * window past its reset with no new reading is unknown (providers reset late, and a refill is never assumed). Anything
  * else stops the agent, and the planner says which. The tick checks again, at the moment, before each start, with the
  * fleet and what is running read again: a reading can turn stale, a window reset, a machine go offline or the agent turn
- * busy while an earlier start is being accepted. A task the list started is an ordinary Codes task (via 'spare'): its
- * level, its approvals and its pull request are the person's as for any other.
+ * busy while an earlier start is being accepted; and the person's settings and the task itself are read again too, so a
+ * task paused or deleted, or spare usage turned off or limited, meanwhile does not start. A task the list started is an
+ * ordinary Codes task (via 'spare'): its level, its approvals and its pull request are the person's as for any other.
  */
 const { windowFull } = require('../../engine/router');
 const { READING_MAX_AGE_MS, READ_SKEW_MS } = require('./fleet');
@@ -291,27 +292,35 @@ function createSpare({ store, fleet = null, harnesses = null, tasks = null, noti
             const p = plan({ settings, tasks: rows, agents, busy, running: rows.filter((t) => t.state === 'running').length, now: now() });
             let moved = false;   // a start was tried since agents and busy were read
             for (const pick of p.picks) {
-                const project = settings.project_id || (typeof tasks.latestProject === 'function' ? await tasks.latestProject(subject).catch(() => null) : null);
+                // The person's own choices, read again at this moment: while an earlier start was being accepted they may
+                // have turned spare usage off, lowered how many run at once, taken the agent off their list, or paused,
+                // changed or deleted this task. What they withdrew never starts on their plan.
+                const current = await settingsOf(subject);
+                const queued = await db.maybe('SELECT * FROM codes_spare_tasks WHERE id = $1 AND subject = $2', [pick.task.id, subject]);
+                if (!current.enabled || !queued || queued.state !== 'queued') continue;
+                const running = Number(await db.value("SELECT count(*) FROM codes_spare_tasks WHERE subject = $1 AND state = 'running'", [subject]));
+                const project = current.project_id || (typeof tasks.latestProject === 'function' ? await tasks.latestProject(subject).catch(() => null) : null);
                 if (!project) { await db.exec("UPDATE codes_spare_tasks SET note = $2, updated_at = now() WHERE id = $1", [pick.task.id, 'waiting: open your spare-usage settings once so Codes knows which project to run in']); continue; }
                 // An earlier start may have taken a while: the agent may have turned busy, its machine gone offline or
                 // signed out, its reading stale or a window reset since the plan. Read the fleet and what is running
                 // again, and ask again at this moment for this one task and agent; what no longer holds does not start.
                 if (moved) { agents = await agentsOf(subject); busy = await busyOf(subject); moved = false; }
                 const a = agents.find((x) => x.agent === pick.agent);
-                const again = a ? plan({ settings: { ...settings, max_running: 1 }, tasks: [pick.task], agents: [a], busy, running: 0, now: now() }) : null;
+                const again = a ? plan({ settings: current, tasks: [queued], agents: [a], busy, running, now: now() }) : null;
                 if (!again || !again.picks.length) {
                     const why = again && again.agents[0] ? again.agents[0].why : 'its agent is gone from your fleet';
                     await db.exec('UPDATE codes_spare_tasks SET note = $2, updated_at = now() WHERE id = $1', [pick.task.id, `not started: ${String(why).slice(0, 200)}`]);
                     continue;
                 }
+                const go = again.picks[0];
                 moved = true;
                 try {
-                    const args = require('../../harness/job').parseArgs(JSON.stringify({ repo: pick.task.repo || null, prompt: pick.task.prompt, agent: pick.agent, permission: 'edit' }));
+                    const args = require('../../harness/job').parseArgs(JSON.stringify({ repo: go.task.repo || null, prompt: go.task.prompt, agent: go.agent, permission: 'edit' }));
                     const row = await tasks.start({ subject, project, args, via: 'spare' });
                     await db.exec(`UPDATE codes_spare_tasks SET state = 'running', task_id = $2, last_agent = $3, last_window = $4, note = $5, runs = runs + 1, started_at = now(), ended_at = NULL, updated_at = now() WHERE id = $1`,
-                        [pick.task.id, row.id, pick.agent, pick.window, pick.why]);
+                        [go.task.id, row.id, go.agent, go.window, go.why]);
                     started++;
-                    log.info && log.info(`[Codes] spare: ${subject} ${pick.task.id} → ${pick.agent} (${pick.why})`);
+                    log.info && log.info(`[Codes] spare: ${subject} ${go.task.id} → ${go.agent} (${go.why})`);
                 } catch (e) {
                     await db.exec('UPDATE codes_spare_tasks SET note = $2, updated_at = now() WHERE id = $1', [pick.task.id, `not started: ${String((e && e.message) || e).slice(0, 200)}`]);
                 }

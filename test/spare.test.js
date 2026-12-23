@@ -259,6 +259,44 @@ const task = (id, extra = {}) => ({ id, state: 'queued', priority: 3, agent: 'an
         assert.match(list.find((x) => x.agent === 'opencode').note, /not started: it is working on something of yours/, 'busy now');
     });
 
+    await check('each start rereads the person\'s list and settings: a task deleted or paused, or spare usage turned off, during an earlier start does not start', async () => {
+        const rows = () => [
+            agent('claude-code', [{ name: '5h', pct: 10, resets_at: inH(1) }]),
+            agent('codex', [{ name: '5h', pct: 10, resets_at: inH(2) }]),
+            agent('opencode', [{ name: '5h', pct: 10, resets_at: inH(3) }]),
+        ];
+        const run = async (PERSON, during) => {
+            const mine = [];
+            const s9 = createSpare({ store, fleet: { async agents(subject) { return subject === PERSON ? rows() : []; } }, tasks: { async start(x) {
+                const r = await fakeTasks.start(x);
+                mine.push(x.args.agent);
+                if (x.args.agent === 'claude-code') await during(s9, PERSON);
+                return r;
+            }, async latestProject() { return null; } }, log: { warn() {}, info() {} }, now: () => NOW });
+            await s9.saveSettings(PERSON, { enabled: true, max_running: 3 }, { project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2AB' });
+            for (const [prompt, a] of [['First', 'claude-code'], ['Second', 'codex'], ['Third', 'opencode']]) await s9.add(PERSON, { prompt, repo: 'OpenVibers/OpenVibe.Codes', agent: a });
+            await s9.tick();
+            return { mine, list: await s9.list(PERSON) };
+        };
+        // While the first task is being accepted, the person deletes the second and pauses the third.
+        const withdrawn = await run('usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AK', async (s, p) => {
+            const l = await s.list(p);
+            await s.remove(p, l.find((t) => t.agent === 'codex').id);
+            await s.update(p, l.find((t) => t.agent === 'opencode').id, { state: 'paused' });
+        });
+        assert.deepEqual(withdrawn.mine, ['claude-code'], 'a deleted or paused task never starts on the person\'s plan');
+        assert.equal(withdrawn.list.find((t) => t.agent === 'opencode').state, 'paused', 'the pause stands');
+        assert.ok(!withdrawn.list.some((t) => t.agent === 'codex'), 'the deleted task stays deleted');
+        // While the first task is being accepted, the person turns spare usage off.
+        const off = await run('usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AM', (s, p) => s.saveSettings(p, { enabled: false }));
+        assert.deepEqual(off.mine, ['claude-code'], 'once spare usage is off, nothing more of the list starts');
+        assert.ok(off.list.filter((t) => t.agent !== 'claude-code').every((t) => t.state === 'queued'), 'the rest stays on the list');
+        // While the first task is being accepted, the person lowers how many of the list may run at once to one.
+        const one = await run('usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AN', (s, p) => s.saveSettings(p, { max_running: 1 }));
+        assert.deepEqual(one.mine, ['claude-code'], 'the lower limit holds for the rest of the tick');
+        assert.match(one.list.find((t) => t.agent === 'codex').note, /not started: .*1 of the list already running/);
+    });
+
     await check('the meters show every reading the fleet holds, also a signed-out or offline machine\'s; the plan still ignores them', async () => {
         const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AJ';
         const row = { ...agent('codex', [{ name: 'week', pct: 40, resets_at: inH(5) }]), signed_in_windows: [] };

@@ -34,7 +34,8 @@ const iso = (value) => {
     if (value == null || value === '') return null;
     const numeric = Number(value);
     const ms = Number.isFinite(numeric) && numeric > 0 ? (numeric < 1e12 ? numeric * 1000 : numeric) : Date.parse(String(value));
-    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+    // Past what a date can hold (±8.64e15 ms) is no time: toISOString would throw and lose the whole answer with it.
+    return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : null;
 };
 const num = (value) => {
     const n = Number(value);
