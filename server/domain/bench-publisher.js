@@ -1,7 +1,7 @@
 'use strict';
 
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
-const { usageOf } = require('./run-tasks');
+const { ALIASES } = require('../data/ai-catalog');
 
 const object = (v) => {
     if (v && typeof v === 'object' && !Array.isArray(v)) return v;
@@ -20,7 +20,8 @@ function grade(expected, output) {
     return null;
 }
 
-const AUTO = /^(?:openvibe\/)?auto$/i;
+// A routed request (auto, or one of AI's policy aliases: openvibe/balanced, …) names no one model, so no answer can match it.
+const ROUTED = new Set(['auto', ...ALIASES]);
 const SNAPSHOT = /^(?:\d{8}|\d{4}-\d{2}-\d{2})$/;
 const tail = (v) => String(v || '').trim().toLowerCase().split('/').pop();
 
@@ -31,22 +32,45 @@ function sameModel(asked, got) {
     return g === a || (g.startsWith(`${a}-`) && SNAPSHOT.test(g.slice(a.length + 1)));
 }
 
+const label = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 300) : null);
+const named = (v) => (v && typeof v === 'object' ? label(v.resolved_model) || label(v.reported_model) : null);
+
 /**
- * The proof of which model answered a run: per task, the model the harness reported for the final answer (after any
- * hand-off) and the AI receipt, next to the model asked for. model_matched is true only when every task has a receipt
- * that names the asked model, false when any task names another one, and null when that cannot be told (an "auto"
- * request, or a task with no model reported).
+ * The model the final answer named: resolved_model or reported_model, from the result, then the last harness's
+ * terminal line, then its init (a hand-off drops the earlier harness's lines). A plain `model` is never evidence:
+ * the adapters set it to the model they were asked to run (harness/adapters/cli.js, api.js answerModel()).
+ */
+function answeredBy(result) {
+    const d = object(result) || {};
+    const top = named(d);
+    if (top) return top;
+    let init = null; let done = null; let clipped = false;
+    for (const line of Array.isArray(d.log) ? d.log : []) {
+        if (!line || typeof line !== 'object') continue;
+        if (line.t === 'agent' || line.t === 'handoff') { init = line.t === 'agent' ? line : null; done = null; }
+        else if (line.t === 'done') done = line;
+        else if (line.t === 'note' && line.text === 'The rest of this session was too long to keep.') clipped = true;
+    }
+    if (clipped && !done) init = null;
+    return named(done) || named(init);
+}
+
+/**
+ * The proof of which model answered a run: per task, the model the final answer named (after any hand-off) and the
+ * AI receipt, next to the model asked for. model_matched is true only when every task's answer names the asked model,
+ * false when any task's answer names another one, and null when that cannot be told (a routed request such as
+ * "auto" or "openvibe/balanced", or a task whose answer named no model).
  */
 function modelReceipts(requested, rows) {
     const receipts = rows.map((taskRow) => {
         const taskMeta = (object(taskRow.actor_ref) || {}).bench || {};
         const result = object(taskRow.result) || {};
-        const model = usageOf(result).model || null;
+        const model = answeredBy(result);
         return { task_id: String(taskMeta.task_id || taskRow.id), model, receipt_id: typeof result.receipt_id === 'string' ? result.receipt_id.slice(0, 200) : null };
     });
     const received = [...new Set(receipts.map((r) => r.model).filter(Boolean))];
     let matched = null;
-    if (!AUTO.test(String(requested || '').trim())) {
+    if (!ROUTED.has(String(requested || '').trim().toLowerCase())) {
         if (receipts.some((r) => r.model && !sameModel(requested, r.model))) matched = false;
         else if (receipts.every((r) => r.model)) matched = true;
     }
@@ -120,4 +144,4 @@ function createBenchPublisher({ config, store, fetchImpl = globalThis.fetch, log
     return { onTaskTerminal };
 }
 
-module.exports = { createBenchPublisher, grade, modelReceipts, sameModel };
+module.exports = { createBenchPublisher, grade, modelReceipts, sameModel, answeredBy };
