@@ -7,6 +7,12 @@
  * The registry comes from OpenVibe.Network (GET /api/v1/terms, public and versioned) and is matched with
  * openvibe-shared/ov-terms, the one linker every site runs. It is compiled once per registry version and kept for
  * ten minutes. A registry that cannot be read leaves the text exactly as it was: a post is never lost to a link.
+ *
+ * Bounds (plan 197): the registry is another service's reply, so it is bounded before it is parsed or walked. A body
+ * over MAX_BODY_BYTES is refused (a declared length unread, a stream cancelled at the limit), and only the first
+ * MAX_TERMS terms are looked at (the registry lists its curated terms first). These are the limits of openvibe-shared's
+ * terms linker and OpenVibe.Live's glossary; ov-terms' compile() then bounds each term's aliases and fields. One
+ * read is in flight per registry at a time: callers that arrive while it runs wait for that read, not a second one.
  */
 const OVTerms = require('openvibe-shared/ov-terms');
 const { catalog } = require('openvibe-shared/crawlable');
@@ -17,7 +23,10 @@ const RETRY_MS = 30_000;           // a registry that failed is not asked again 
 const DENSITY = 60;                // one link per ~60 words: the spacing the shared linker keeps
 const MAX_LINKS = 40;              // and never more than forty links in one text
 const MAX_TEXT = 50_000;           // and never more than fifty thousand characters in one text
+const MAX_BODY_BYTES = 2 * 1024 * 1024; // a registry reply larger than this is refused before it is parsed
+const MAX_TERMS = 10_000;          // and only its first ten thousand terms are looked at
 const compiled = new Map();        // registry url -> { matcher, version, at, failedAt }
+const inflight = new Map();        // registry url -> the read that is running now
 
 /** Where the registry lives. OPENVIBE_NETWORK_URL points the tool at another network (a test, a staging one). */
 function registryUrl(env) {
@@ -60,20 +69,30 @@ function isOurs(url, hosts) {
  */
 async function matcher(url, options) {
     const opts = options || {};
-    const fetchFn = opts.fetchImpl || globalThis.fetch;
     const now = opts.now || (() => Date.now());
     const at = now();
     const hit = compiled.get(url);
     if (hit && hit.matcher && at - hit.at < TTL_MS) return hit.matcher;
     if (hit && hit.failedAt && at - hit.failedAt < RETRY_MS) return null;
+    // A cold or expired registry is read once, however many callers ask for it at the same time.
+    const running = inflight.get(url);
+    if (running) return running;
+    const read = refresh(url, opts, now).finally(() => inflight.delete(url));
+    inflight.set(url, read);
+    return read;
+}
+
+async function refresh(url, opts, now) {
+    const fetchFn = opts.fetchImpl || globalThis.fetch;
+    const maxBytes = Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : MAX_BODY_BYTES;
     try {
         const res = await fetchFn(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(5000) });
-        if (!res || !res.ok) throw new Error('the term registry answered ' + (res ? res.status : 'nothing'));
-        const doc = await res.json();
+        if (!res || !res.ok) { await cancelBody(res); throw new Error('the term registry answered ' + (res ? res.status : 'nothing')); }
+        const doc = JSON.parse(await readBounded(res, maxBytes));
         if (!doc || !Array.isArray(doc.terms)) throw new Error('the term registry answered no terms');
-        const version = doc.version == null ? '' : String(doc.version);
+        const version = doc.version == null ? '' : String(doc.version).slice(0, 200);
         const hosts = ourHosts(url);
-        const terms = doc.terms.filter((t) => isOurs(t && t.url, hosts));
+        const terms = doc.terms.slice(0, MAX_TERMS).filter((t) => isOurs(t && t.url, hosts));
         const m = OVTerms.compile(terms, { version });
         compiled.set(url, { matcher: m, version, at: now(), failedAt: 0 });
         return m;
@@ -82,6 +101,36 @@ async function matcher(url, options) {
         compiled.set(url, { matcher: null, version: '', at: 0, failedAt: now() });
         return null;
     }
+}
+
+async function cancelBody(res) {
+    try { if (res && res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch { /* already closed */ }
+}
+
+/**
+ * The reply's text, never more than maxBytes of it: a declared Content-Length over the limit is refused unread, and
+ * the stream is read chunk by chunk and cancelled at the limit. A reply with no stream to read is refused rather
+ * than read whole.
+ */
+async function readBounded(res, maxBytes) {
+    const tooLarge = () => new Error('the term registry answered more than ' + maxBytes + ' bytes');
+    const declared = Number(res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-length') : NaN);
+    if (Number.isFinite(declared) && declared > maxBytes) { await cancelBody(res); throw tooLarge(); }
+    if (!res.body || typeof res.body.getReader !== 'function') throw new Error('the term registry reply has no body to read');
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+            try { await reader.cancel(); } catch { /* already closed */ }
+            throw tooLarge();
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
 }
 
 /** The text with our terms linked, and the terms it names. */
@@ -258,4 +307,4 @@ function segments(line) {
     return parts;
 }
 
-module.exports = { linkTerms, matcher, registryUrl, linkMarkdown, isOurs, ourHosts, MAX_TEXT };
+module.exports = { linkTerms, matcher, registryUrl, linkMarkdown, isOurs, ourHosts, MAX_TEXT, MAX_BODY_BYTES, MAX_TERMS };
