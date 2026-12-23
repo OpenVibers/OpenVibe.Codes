@@ -88,6 +88,36 @@ const red = (n) => gh(n, 'github.check.completed', { conclusion: 'failure', chec
             assert.equal(stopped.state, 'cancelled');
             assert.equal(pushes.length, pushesBefore, 'an ended wake is not a task that needs the person');
         });
+
+        // The real Run client admits the wake only after its service token arrives; a token failure before that
+        // (Network answers 5xx) is a refusal with nothing sent. If the PR was merged, or the person said "stop",
+        // during that wait, the end wins as it does at admission: the wake is cancelled and nobody is told.
+        for (const [label, n, end] of [
+            ['merged', 3103, () => gh(3103, 'github.pr.updated', { action: 'closed', merged: true })],
+            ['stopped by a comment', 3104, () => gh(3104, 'github.pr.commented', { body: 'stop', author_type: 'User' })],
+        ]) {
+            await check(`a wake refused before admission after the PR was ${label} tells no one`, async () => {
+                await seed(n);
+                const pushesBefore = pushes.length;
+                run.admitsBeforeSubmit = true;
+                next = async () => {
+                    await bindings.handleGithubEvent(end());
+                    throw new RunError(503, 'run.unavailable', 'OpenVibe.Run did not answer: the token endpoint answered 502');
+                };
+                try {
+                    await bindings.handleGithubEvent(red(n));
+                } finally { delete run.admitsBeforeSubmit; }
+                const id = sent[sent.length - 1].key;
+                const row = await db.one('SELECT * FROM run_tasks WHERE id = $1', [id]);
+                assert.equal(row.state, 'cancelled');
+                assert.equal(row.outcome, 'stopped');
+                assert.equal(needsFor(id).length, 0, 'no "needs you" for a pull request the person ended');
+                assert.equal(pushes.length, pushesBefore);
+                const b = await db.one('SELECT state, wake_claim FROM pr_bindings WHERE repo = $1 AND pr_number = $2', [SLUG, n]);
+                assert.equal(b.state, 'ended');
+                assert.equal(b.wake_claim, null, 'the claim is released');
+            });
+        }
     } finally {
         await t.close();
     }

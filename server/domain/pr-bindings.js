@@ -267,11 +267,13 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                 WHERE id = $1 AND wake_claim->>'lease' = $2`, [binding.id, claim.lease]);
         } else {
             const rejected = await store.tx(async () => {
-                const released = await db.maybe("UPDATE pr_bindings SET wake_claim = NULL WHERE id = $1 AND wake_claim->>'lease' = $2 RETURNING id",
+                const released = await db.maybe("UPDATE pr_bindings SET wake_claim = NULL WHERE id = $1 AND wake_claim->>'lease' = $2 RETURNING id, state",
                     [binding.id, claim.lease]);
                 if (!released) return null;
                 await db.exec('UPDATE pr_wake_deliveries SET settled = true WHERE wake_id = $1', [claim.id]);
-                return tasks.rejectWake(claim.id, outcome, error);
+                // A close, merge or Stop comment that ended the binding first wins, as at admission: the wake ended
+                // before it was sent, and nobody is told a fix for an ended pull request could not start.
+                return tasks.rejectWake(claim.id, released.state === 'active' ? outcome : 'stopped', error);
             });
             // Outside the transaction, as for any task that could not start; the refusal itself is settled.
             if (rejected && tasks.wakeRejected) {
