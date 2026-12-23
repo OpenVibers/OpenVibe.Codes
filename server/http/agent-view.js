@@ -10,6 +10,8 @@
  *   POST /api/v1/me/agent-view/curtain  → { agent }   { up } → Live's curtain, raised as the owner's own button
  *   POST /api/v1/me/agent-view/mute     → { agent }   { muted } → Live's voice mute (S5)
  *   POST /api/v1/me/agent-view/end      → { agent }   Live's end
+ *   POST /api/v1/me/agent-view/wipe     → { agent, outcome, stream_id, wipe_request_id } on acceptance
+ *                                          202 with outcome unknown if Live did not confirm acceptance (S6)
  *
  * The person's own token does all of it, passed through to OpenVibe.Live: Codes mints the view ticket server-side
  * (Agent Streams S1: an iframe on another site has no Live cookie), and Live decides — the stream is theirs, so the
@@ -29,6 +31,33 @@ const { asyncRouter } = require('./router');
 
 const AGENT = /^ags_[0-9A-HJKMNP-TV-Z]{26}$/;
 const CORS_HEADERS = 'authorization, content-type';
+const WIPE_REQUEST = /^wrq_[a-f0-9]{12}$/;
+const PRIVATE_WIPE_RECEIPT = /wrp_[a-f0-9]{18}/gi;
+const publicWipeId = (value) => typeof value === 'string' && WIPE_REQUEST.test(value) ? value : null;
+
+function wipeInstant(value) {
+    if (typeof value !== 'string') return null;
+    // Older Live rows can store a UTC SQL timestamp without an explicit offset.
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value)) value = value.replace(' ', 'T') + 'Z';
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) return null;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function wipeOf(row) {
+    const id = publicWipeId(row?.plays_wipe_request_id);
+    const requested = wipeInstant(row?.plays_wipe_requested_at);
+    if (id && requested) {
+        // Live preserves the last successful stamp while a newer request is pending.
+        return { wipe_request_id: id, wipe_requested_at: requested, wiped_at: null };
+    }
+    const wiped = wipeInstant(row?.plays_wiped_at);
+    if (id && row.plays_wipe_requested_at === null && wiped) {
+        return { wipe_request_id: id, wipe_requested_at: null, wiped_at: wiped };
+    }
+    // Older/partial rows and bare timestamps never establish the identity of a reset.
+    return { wipe_request_id: null, wipe_requested_at: null, wiped_at: null };
+}
 
 function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch(...a), log = console }) {
     const r = asyncRouter();
@@ -86,7 +115,7 @@ function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch
      * What the Dock reads. The embed's address is built here from the stream's id and the ticket, never from a URL in
      * Live's answer, so a foreign address can never end up in the Dock's frame.
      */
-    function present(row, { ticket, expiresAt }) {
+    function present(row, { ticket, expiresAt }, observeWipe = true) {
         if (!row || !AGENT.test(String(row.id || ''))) return null;
         return {
             // S5: the pause and the voice's mute, shown by the Dock's four controls.
@@ -111,6 +140,8 @@ function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch
             page_url: typeof row.page_url === 'string' && row.page_url.startsWith('https://openvibe.live/') ? row.page_url : `https://openvibe.live/@${encodeURIComponent(row.channel || 'you')}/agents/${row.id}`,
             // The player, with the view ticket Codes just minted. It is in the address and nowhere else in the answer.
             embed_url: ticket ? `https://openvibe.live/embed/agent/${row.id}?vt=${encodeURIComponent(ticket)}` : null,
+            // Only the latest public request and its own state; never the desk receipt.
+            ...wipeOf(observeWipe ? row : null),
             // The picture when nothing is live: Codes serves it, because an <img> cannot carry the person's token.
             last_frame_url: row.last_frame_url ? `${String(config.baseUrl).replace(/\/+$/, '')}/api/v1/me/agent-view/frame` : null,
         };
@@ -256,13 +287,14 @@ function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch
         if (!out.ok) throw Object.assign(new Error(`OpenVibe.Live answered ${out.status} for ${name}`), { status: 502, code: 'agent_view.unavailable' });
         return viewOf(token);
     };
-    const controlWithBody = (name, run) => async (req, res) => {
+    const controlWithBody = (name, run, reply = (res, agent) => res.json({ agent })) => async (req, res) => {
         if (!signedIn(req)) return problem(req, res, 401, 'auth.required', `sign in to ${name} your agent stream`);
         try {
-            const agent = await sso.asViewer(req, res, (token) => { req.ov = { token }; return run(req); });
-            return res.json({ agent });
+            const result = await sso.asViewer(req, res, (token) => { req.ov = { ...req.ov, token }; return run(req); });
+            return reply(res, result);
         } catch (e) {
             if (e && e.status === 401) return problem(req, res, 401, 'auth.required', `sign in to ${name} your agent stream`);
+            if (e && e.code && e.status >= 400 && e.status < 500) return problem(req, res, e.status, e.code, e.message);
             log.warn(`[Codes] agent view ${name}: ${String(e && e.message).slice(0, 200)}`);
             return problem(req, res, 502, 'agent_view.unavailable', 'OpenVibe.Live did not answer. Try again in a moment.');
         }
@@ -272,6 +304,69 @@ function createAgentView({ config, sso, actorLimits, fetchImpl = (...a) => fetch
     r.post('/me/agent-view/curtain', dockWrite, actorLimits.budget('codes.agent_view.control'), json, control('curtain', act('/curtain', { up: true, reason: 'manual' })));
     r.post('/me/agent-view/mute', dockWrite, actorLimits.budget('codes.agent_view.control'), json, controlWithBody('mute', actControl('mute', (req) => ({ control: 'mute', muted: !!(req.body && req.body.muted) }))));
     r.post('/me/agent-view/end', dockWrite, actorLimits.budget('codes.agent_view.control'), json, control('end', act('/end', {})));
+    // Wipe (S6): stops the chat-plays run and resets its sandbox. Live's control route owns the rules
+    // (owner/moderator, logged); the Dock only shows it for a chatplays stream. The request names the
+    // stream the person saw (stream_id): a changed, ended or non-chatplays target is refused here,
+    // without dispatch — reselecting whatever stream is current could wipe another run.
+    r.post('/me/agent-view/wipe', dockWrite, actorLimits.budget('codes.agent_view.control'), json, controlWithBody('wipe', async (req) => {
+        const token = req.ov && req.ov.token;
+        // The displayed stream id is validated BEFORE any lookup: a wipe that does not name a
+        // well-formed target targets nothing, and a vanished stream is refused, never answered 200.
+        const want = req.body && typeof req.body.stream_id === 'string' ? req.body.stream_id.trim() : '';
+        if (!want) {
+            throw Object.assign(new Error('wipe names the stream on screen (stream_id is required)'), { status: 400, code: 'agent_view.stream_required' });
+        }
+        if (!AGENT.test(want)) {
+            throw Object.assign(new Error(`stream_id ${JSON.stringify(want)} is not a stream id`), { status: 400, code: 'agent_view.stream_invalid' });
+        }
+        const row = await streamOf(token);
+        if (!row) {
+            throw Object.assign(new Error(`the stream on screen (${want}) no longer exists`), { status: 404, code: 'agent_view.stream_gone' });
+        }
+        if (want !== row.id) {
+            throw Object.assign(new Error(`the stream on screen (${want}) is no longer your current stream (${row.id})`), { status: 409, code: 'agent_view.stream_changed' });
+        }
+        if (row.state !== 'live' || row.mode !== 'chatplays') {
+            throw Object.assign(new Error(`wipe needs a live chatplays stream (this one is ${row.state}/${row.mode || 'watch'})`), { status: 409, code: 'agent_view.not_wipeable' });
+        }
+        const unknown = () => ({
+            outcome: 'unknown', stream_id: want, code: 'agent_view.wipe_unknown',
+            error: 'Wipe acceptance is unknown. Check the agent view; do not retry blindly.',
+        });
+        let res;
+        try {
+            res = await live(token, `/api/streams/agent/${encodeURIComponent(row.id)}/control`, {
+                method: 'POST', body: JSON.stringify({ control: 'wipe' }), redirect: 'manual',
+            });
+        } catch { return unknown(); }
+        if (!res.ok) {
+            // A dropped or failed upstream call may already have accepted the reset.
+            // Only a definite 4xx response is a refusal; timeouts are ambiguous.
+            if (res.status < 400 || res.status >= 500 || res.status === 408) return unknown();
+            let detail = `OpenVibe.Live answered ${res.status} for /control`;
+            let code = 'agent_view.wipe_refused';
+            try {
+                const b = await res.json();
+                if (b && typeof b.code === 'string' && b.code) code = b.code.replace(PRIVATE_WIPE_RECEIPT, 'redacted');
+                const said = b && (typeof b.detail === 'string' && b.detail ? b.detail : typeof b.error === 'string' ? b.error : null);
+                if (said) detail = said.replace(PRIVATE_WIPE_RECEIPT, '[private receipt]');
+            } catch { /* keep the status-line detail */ }
+            throw Object.assign(new Error(detail), { status: res.status, code });
+        }
+        const accepted = await res.json().catch(() => null);
+        const control = accepted?.control;
+        if (res.status !== 200 || control?.control !== 'wipe' || control.stream !== want || !wipeInstant(control.at)) return unknown();
+        const id = publicWipeId(accepted.wipe_request_id);
+        if (Object.hasOwn(accepted, 'wipe_request_id') && !id) return unknown();
+
+        // Live's same-stream acknowledgement is authoritative. Do not delay it on a view,
+        // ticket or voice reread: that request can fail, move to another stream, see a newer
+        // wipe, or outlive Network's relay deadline. The Dock polls for the current state.
+        return {
+            outcome: 'accepted', stream_id: want, wipe_request_id: id,
+            agent: present(row, { ticket: null, expiresAt: null }, false),
+        };
+    }, (res, result) => res.status(result.outcome === 'unknown' ? 202 : 200).json(result)));
 
     return r;
 }

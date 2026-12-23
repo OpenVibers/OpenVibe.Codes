@@ -59,7 +59,7 @@ readline.createInterface({ input: process.stdin }).on('line', (raw) => {
     const m = JSON.parse(raw);
     log(m);
     if (m.id !== undefined && waiting.has(m.id) && !m.method) { const r = waiting.get(m.id); waiting.delete(m.id); return r(m); }
-    if (m.method === 'initialize') return send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: {} }, authMethods: [] } });
+    if (m.method === 'initialize') return send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: process.env.MOCK_ACP_NO_LOAD !== '1', promptCapabilities: {} }, authMethods: [] } });
     if (m.method === 'session/new') { cwd = m.params.cwd; return send({ id: m.id, result: { sessionId: 'mock-1', models: { currentModelId: 'mock-small', availableModels: [{ modelId: 'mock-small', name: 'Small' }, { modelId: 'mock-large', name: 'Large' }] } } }); }
     if (m.method === 'session/load') {
         cwd = m.params.cwd;
