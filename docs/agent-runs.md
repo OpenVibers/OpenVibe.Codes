@@ -43,3 +43,12 @@ without `codes:` before it or `~N` after it.
   repeat with the first answer for ten minutes. Attachments are refused here (422): attach files on the task's page.
 - `POST /api/v1/runs/:id/stop` (`codes.task.cancel`) stops the running attempt, as `POST /tasks/:id/stop`, and answers
   `{ id, ref, status: "stopped" }`.
+
+## When the worker restarts
+
+A job whose worker lost it (Run's `run.job.worker_failed` after the job started, with no result) is an `interrupted`
+attempt, not the agent failing. The next attempt keeps the agent, its model and effort, the task's permission
+(`review` stays read-only, `full` stays full; migration 0057) and what is left of the task's budget. It resumes the
+conversation when its session is known, else starts again on the same agent. After the third restart in one task, or
+when OpenVibe.AI cannot say what the lost job spent, nothing more starts and the task waits for the person. A
+conductor's pending approval keeps waiting through the restart. `test/restart-keeps-choices.test.js` covers this.
