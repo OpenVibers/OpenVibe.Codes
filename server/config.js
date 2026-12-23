@@ -190,6 +190,9 @@ function load(env = process.env) {
         know: { lessons: String(env.CODES_KNOW_LESSONS || env.OPENVIBE_CODES_LESSONS || '').trim() },
         // The task's timeline (stage C2): how many automatic continues one task may have before it needs a person.
         task: { maxContinues: Math.max(0, int(env.CODES_TASK_MAX_CONTINUES, 2)) },
+        // The Memory page's portable import shows a review (one tick per item, conflicts side by side) before
+        // anything is written. Off by default: it needs OpenVibe.AI's import preview.
+        memory: { portableReview: bool(env.CODES_MEMORY_PORTABLE_REVIEW) },
         // Goal and independent-verification flow (AL1) stays opt-in: a task without a goal behaves exactly as before.
         // The verifier is a cheap fast model on OpenVibe.AI; CODES_GOALS_MODEL may name another rung.
         goals: {
