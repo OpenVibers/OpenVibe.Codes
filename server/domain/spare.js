@@ -46,7 +46,8 @@ const OK_END = new Set(['succeeded']);
 const iso = (v) => (v instanceof Date ? v.toISOString() : v == null ? null : String(v));
 const clampInt = (v, [lo, hi]) => (Number.isInteger(Number(v)) ? Math.max(lo, Math.min(hi, Number(v))) : null);
 
-const num = (v) => (v == null || v === '' ? NaN : Number(v));
+// Only a number or a string that spells one is a number: false, a blank string or [] is unknown, never 0.
+const num = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim()) ? Number(v) : NaN);
 const inTime = (ms) => (ms < 3600e3 ? `${Math.max(1, Math.round(ms / 60e3))} min` : `${Math.round(ms / 3600e3)} h`);
 
 /** A window's percent used, or null when it is not known now: no number, a negative one, or past its reset with no new
@@ -292,19 +293,21 @@ function createSpare({ store, fleet = null, harnesses = null, tasks = null, noti
             const p = plan({ settings, tasks: rows, agents, busy, running: rows.filter((t) => t.state === 'running').length, now: now() });
             let moved = false;   // a start was tried since agents and busy were read
             for (const pick of p.picks) {
-                // The person's own choices, read again at this moment: while an earlier start was being accepted they may
-                // have turned spare usage off, lowered how many run at once, taken the agent off their list, or paused,
-                // changed or deleted this task. What they withdrew never starts on their plan.
+                // An earlier start may have taken a while: the agent may have turned busy, its machine gone offline or
+                // signed out, its reading stale or a window reset since the plan. Read the fleet and what is running
+                // again (reading the fleet may wait on Bot), and ask again at this moment for this one task and agent;
+                // what no longer holds does not start.
+                if (moved) { agents = await agentsOf(subject); busy = await busyOf(subject); moved = false; }
+                // The person's own choices, read again last, after every wait and right before the start: while an
+                // earlier start was being accepted or the fleet read they may have turned spare usage off, lowered how many
+                // run at once, taken the agent off their list, or paused, changed or deleted this task. What they withdrew
+                // never starts on their plan.
                 const current = await settingsOf(subject);
                 const queued = await db.maybe('SELECT * FROM codes_spare_tasks WHERE id = $1 AND subject = $2', [pick.task.id, subject]);
                 if (!current.enabled || !queued || queued.state !== 'queued') continue;
                 const running = Number(await db.value("SELECT count(*) FROM codes_spare_tasks WHERE subject = $1 AND state = 'running'", [subject]));
                 const project = current.project_id || (typeof tasks.latestProject === 'function' ? await tasks.latestProject(subject).catch(() => null) : null);
                 if (!project) { await db.exec("UPDATE codes_spare_tasks SET note = $2, updated_at = now() WHERE id = $1", [pick.task.id, 'waiting: open your spare-usage settings once so Codes knows which project to run in']); continue; }
-                // An earlier start may have taken a while: the agent may have turned busy, its machine gone offline or
-                // signed out, its reading stale or a window reset since the plan. Read the fleet and what is running
-                // again, and ask again at this moment for this one task and agent; what no longer holds does not start.
-                if (moved) { agents = await agentsOf(subject); busy = await busyOf(subject); moved = false; }
                 const a = agents.find((x) => x.agent === pick.agent);
                 const again = a ? plan({ settings: current, tasks: [queued], agents: [a], busy, running, now: now() }) : null;
                 if (!again || !again.picks.length) {

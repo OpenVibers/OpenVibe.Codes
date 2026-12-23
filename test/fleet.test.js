@@ -109,6 +109,29 @@ const answer = (doc) => ({ ok: true, status: 200, json: async () => doc });
             assert.deepEqual(rows.find((r) => r.agent === 'opencode').signed_in_windows.map((w) => [w.read_at, w.resets_at]), [[null, null]], 'the other is stored with no times');
         });
 
+        await check('a percent that is not a number is no number: false, a blank string or [] from a machine is never 0 used', async () => {
+            const OK = new Date(NOW - 60e3).toISOString();
+            for (const v of [false, true, '  ', [], [5], {}]) {
+                assert.equal(windowOf({ name: '5h', used: v, limit: 100, read_at: OK }).pct, null, `used ${JSON.stringify(v)} is unknown`);
+                assert.equal(windowOf({ name: '5h', pct: v, read_at: OK }).pct, null, `pct ${JSON.stringify(v)} is unknown`);
+            }
+            assert.equal(windowOf({ name: '5h', used: 0, limit: 100 }).pct, 0, 'a real 0 stays 0');
+            assert.equal(windowOf({ name: '5h', used: '62', limit: '100' }).pct, 62, 'a number in a string is still a number');
+            // Through Bot's answer to the planner: the 5h window that said `used: false` is no window that has not started.
+            const fleet = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log, now: () => NOW, fetchImpl: async () => machines([
+                { id: 'dev_ada_laptop', node_id: 'lnk_ada', name: 'ada-laptop', online: true, fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: '5h', used: false, limit: 100, read_at: OK }, { name: 'week', used: 20, limit: 100, resets_at: RESET, read_at: OK }] },
+                ] },
+            ]) });
+            await fleet.refresh(SUBJECT, 'tok');
+            const row = (await fleet.agents(SUBJECT, null)).find((r) => r.agent === 'codex');
+            assert.deepEqual(row.signed_in_windows.map((w) => [w.name, w.pct]), [['5h', null], ['week', 20]]);
+            const { plan } = require('../server/domain/spare');
+            const p = plan({ settings: { enabled: true, reset_within_hours: 168 }, tasks: [{ id: 't1', state: 'queued', priority: 3, agent: 'any' }], agents: [{ ...row, windows: row.signed_in_windows }], now: NOW });
+            assert.equal(p.picks.length, 0, 'nothing starts on an unknown 5h window');
+            assert.match(p.agents[0].why, /5h window reports no usable number/);
+        });
+
         await check('merging machines: a stale fuller reading never masks a fresh emptier one; among fresh ones the fullest wins', async () => {
             const { mergeWindows } = require('../server/domain/fleet');
             const at = (minutes) => new Date(NOW - minutes * 60e3).toISOString();

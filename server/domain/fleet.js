@@ -37,9 +37,11 @@ const iso = (value) => {
     // Past what a date can hold (±8.64e15 ms) is no time: toISOString would throw and lose the whole answer with it.
     return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : null;
 };
+// A number, or null: only a number or a string that spells one counts (false, a blank string or [] is no 0).
 const num = (value) => {
+    if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
     const n = Number(value);
-    return value == null || value === '' || !Number.isFinite(n) ? null : n;
+    return Number.isFinite(n) ? n : null;
 };
 const str = (value, max) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null);
 

@@ -72,6 +72,10 @@ const task = (id, extra = {}) => ({ id, state: 'queued', priority: 3, agent: 'an
             empty: [agent('empty', [{ name: '5h', used: null, limit: 100, resets_at: inH(2) }]), /5h window reports no usable number/],
             badtime: [agent('badtime', [{ name: 'week', pct: 10, resets_at: 'soon' }]), /no readable reset time/],
             late: [agent('late', [{ name: '5h', pct: 100, resets_at: new Date(NOW - 10 * 60e3).toISOString() }, ok[1]]), /5h window was due to reset 10 min ago/],
+            // Not numbers, so not a genuine 0 and not a window that has not started: the 5h window is unknown.
+            falseused: [agent('falseused', [{ name: '5h', used: false, limit: 100, resets_at: null }, ok[1]]), /5h window reports no usable number/],
+            blankpct: [agent('blankpct', [{ name: '5h', pct: '  ', resets_at: null }, ok[1]]), /5h window reports no usable number/],
+            arraypct: [agent('arraypct', [{ name: '5h', pct: [], resets_at: null }, ok[1]]), /5h window reports no usable number/],
         };
         const tasks = Object.keys(cases).map((k, i) => task(`t${i}`, { agent: k }));
         const out = plan({ settings, tasks, agents: Object.values(cases).map(([a]) => a), now: NOW });
@@ -295,6 +299,37 @@ const task = (id, extra = {}) => ({ id, state: 'queued', priority: 3, agent: 'an
         const one = await run('usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AN', (s, p) => s.saveSettings(p, { max_running: 1 }));
         assert.deepEqual(one.mine, ['claude-code'], 'the lower limit holds for the rest of the tick');
         assert.match(one.list.find((t) => t.agent === 'codex').note, /not started: .*1 of the list already running/);
+    });
+
+    await check('what the person withdraws while the fleet is being read again for a later start (a slow Bot) does not start either', async () => {
+        const rows = () => [
+            agent('claude-code', [{ name: '5h', pct: 10, resets_at: inH(1) }]),
+            agent('codex', [{ name: '5h', pct: 10, resets_at: inH(2) }]),
+        ];
+        const run = async (PERSON, during) => {
+            const mine = [];
+            let reads = 0;
+            const s10 = createSpare({ store, fleet: {
+                // The fleet is read again before the second start; while Bot is answering, the person acts.
+                async refreshAsService(subject) { if (subject === PERSON && ++reads === 2) await during(s10, PERSON); return { ok: true }; },
+                async agents(subject) { return subject === PERSON ? rows() : []; },
+            }, tasks: { async start(x) { const r = await fakeTasks.start(x); mine.push(x.args.agent); return r; }, async latestProject() { return null; } },
+            log: { warn() {}, info() {} }, now: () => NOW });
+            await s10.saveSettings(PERSON, { enabled: true, max_running: 2 }, { project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2AB' });
+            for (const [prompt, a] of [['First', 'claude-code'], ['Second', 'codex']]) await s10.add(PERSON, { prompt, repo: 'OpenVibers/OpenVibe.Codes', agent: a });
+            await s10.tick();
+            assert.equal(reads, 2, 'the fleet was read again before the second start');
+            return { mine, list: await s10.list(PERSON) };
+        };
+        const paused = await run('usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AP', async (s, p) => s.update(p, (await s.list(p)).find((t) => t.agent === 'codex').id, { state: 'paused' }));
+        assert.deepEqual(paused.mine, ['claude-code'], 'a task paused while the fleet was read does not start');
+        assert.equal(paused.list.find((t) => t.agent === 'codex').state, 'paused', 'and the pause stands');
+        const deleted = await run('usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AQ', async (s, p) => s.remove(p, (await s.list(p)).find((t) => t.agent === 'codex').id));
+        assert.deepEqual(deleted.mine, ['claude-code'], 'a task deleted while the fleet was read does not start');
+        const off = await run('usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AR', (s, p) => s.saveSettings(p, { enabled: false }));
+        assert.deepEqual(off.mine, ['claude-code'], 'spare usage turned off while the fleet was read: nothing more starts');
+        const one = await run('usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2AS', (s, p) => s.saveSettings(p, { max_running: 1 }));
+        assert.deepEqual(one.mine, ['claude-code'], 'the limit lowered while the fleet was read holds');
     });
 
     await check('the meters show every reading the fleet holds, also a signed-out or offline machine\'s; the plan still ignores them', async () => {
