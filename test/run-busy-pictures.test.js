@@ -6,87 +6,16 @@
  * stand-in page, session view, fetch and clock.
  */
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
 const { check, done } = require('./helpers/boot');
+const { loadRunPage } = require('./helpers/run-page');
 
-const SOURCE = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'run.js'), 'utf8');
 const TASK = 'tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2T55';
 const SIGNED = 'https://openvibe.media/o/obj_1?exp=99&sig=abc';
 
 const busyLine = (wait) => ({ t: 'tool_result', id: 'tool-1', ok: true, output: '', attachments: [{ media: 'obj_1', name: 'shot.png', kind: 'image', url: '', busy: true, retry_after: wait }] });
 const signedLine = () => ({ t: 'tool_result', id: 'tool-1', ok: true, output: '', attachments: [{ media: 'obj_1', name: 'shot.png', kind: 'image', url: SIGNED }] });
+const load = (opts) => loadRunPage({ task: TASK, ...opts });
 const page = (bodies, extra = {}) => ({ task_id: TASK, after: 0, lines: bodies.map((body, i) => ({ seq: i + 1, body })), next_after: bodies.length, has_more: false, complete: true, ...extra });
-
-/** Load run.js on a page with one finished task (data-session) or one live task (data-events). */
-function load({ lines = [], live = false, answers = [] } = {}) {
-    const timers = [];
-    const fetched = [];
-    const mounts = [];
-    const sources = [];
-    const attrs = { 'data-run-id': TASK, 'data-title': 'Task', 'data-state': 'succeeded', 'data-owner': '1' };
-    if (live) attrs['data-events'] = `/run/tasks/${TASK}/events`;
-    const into = { isConnected: true };
-    const section = {
-        isConnected: true, dataset: {}, hidden: false,
-        getAttribute: (k) => (k in attrs ? attrs[k] : null),
-        hasAttribute: (k) => k in attrs,
-        querySelector: (sel) => {
-            if (sel === '[data-session-log]') return { textContent: JSON.stringify(lines) };
-            if (sel === '[data-session-view]') return into;
-            if (sel === '[data-log]') return { parentNode: { replaceChild() {} } };
-            return null;
-        },
-    };
-    const document = {
-        querySelector: () => null,
-        createElement: () => ({ isConnected: true }),
-        querySelectorAll: (sel) => {
-            if (sel === '[data-session]' && !live) return [section];
-            if (sel === '[data-events]' && live) return [section];
-            return [];
-        },
-    };
-    const json = (status, body) => Promise.resolve({ ok: status < 400, status, json: () => Promise.resolve(body) });
-    const ctx = {
-        document,
-        console,
-        setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
-        fetch: (url) => {
-            fetched.push(url);
-            if (url.startsWith('/api/v1/runs/')) return json(404, null);
-            const next = answers.shift();
-            return next ? json(200, next) : json(503, null);
-        },
-        addEventListener() {},
-        location: { reload() { throw new Error('the page must not reload'); } },
-        OpenVibeAgentSession: {
-            mount(host, opts) {
-                const v = { host, opts, lines: [], state: null, destroyed: false };
-                mounts.push(v);
-                return { push: (x) => v.lines.push(x), pushAll: (list) => list.forEach((x) => v.lines.push(x)), status: (s) => { v.state = s; }, destroy: () => { v.destroyed = true; } };
-            },
-        },
-    };
-    if (live) {
-        ctx.EventSource = function EventSource(url) {
-            const handlers = {};
-            this.url = url;
-            this.readyState = 1;
-            this.addEventListener = (type, fn) => { handlers[type] = fn; };
-            this.close = () => { this.readyState = 2; };
-            this.emit = (type, data) => handlers[type] && handlers[type]({ data: JSON.stringify(data) });
-            sources.push(this);
-        };
-    }
-    ctx.window = ctx;
-    vm.createContext(ctx);
-    vm.runInContext(SOURCE, ctx, { filename: 'run.js' });
-    const settle = () => new Promise((r) => setImmediate(r));
-    const tick = async () => { const t = timers.shift(); assert.ok(t, 'a wait was set'); t.fn(); for (let i = 0; i < 10; i++) await settle(); return t; };
-    return { timers, fetched, mounts, sources, section, settle, tick };
-}
 
 const pictures = (view) => view.lines.flatMap((l) => (l && l.attachments) || []).filter((a) => a.url).map((a) => a.url);
 const sessionReads = (fetched) => fetched.filter((u) => u.includes('/session.json'));
@@ -164,6 +93,26 @@ const sessionReads = (fetched) => fetched.filter((u) => u.includes('/session.jso
         assert.ok(p.mounts[0].destroyed, 'the live view is replaced');
         assert.deepStrictEqual(pictures(last), [SIGNED], 'by the session with the picture');
         assert.strictEqual(last.state, 'succeeded');
+    });
+
+    await check('a live task whose only busy picture is past the first page still waits for it', async () => {
+        // The end reads 500 lines a page: the busy picture is on page two.
+        const first = page([{ t: 'text', text: 'line 1' }], { has_more: true, next_after: 1 });
+        const second = { ...page([busyLine(6)]), after: 1, lines: [{ seq: 2, body: busyLine(6) }], next_after: 2 };
+        const whole = [page([{ t: 'text', text: 'line 1' }], { has_more: true, next_after: 1 }), { ...second, lines: [{ seq: 2, body: signedLine() }] }];
+        const p = load({ live: true, answers: [first, second, ...whole] });
+        await p.settle();
+        p.sources[0].emit('state', { state: 'succeeded' });
+        p.sources[0].emit('end', {});
+        for (let i = 0; i < 10; i++) await p.settle();
+        assert.deepStrictEqual(sessionReads(p.fetched), [`/run/tasks/${TASK}/session.json?after=0`, `/run/tasks/${TASK}/session.json?after=1`], 'the end reads the rest of the session');
+        assert.strictEqual(p.timers.length, 1, 'and the busy picture on page two sets a wait');
+        assert.strictEqual(p.timers[0].ms, 6000, 'of Media\'s own retry_after');
+        await p.tick();
+        const last = p.mounts[p.mounts.length - 1];
+        assert.ok(p.mounts[0].destroyed, 'the live view is replaced');
+        assert.deepStrictEqual(pictures(last), [SIGNED], 'by the whole session with the picture');
+        assert.strictEqual(last.lines.length, 2, 'both pages');
     });
 
     await check('a session longer than twenty pages is never redrawn from its first twenty', async () => {

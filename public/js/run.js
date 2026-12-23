@@ -131,17 +131,24 @@
             // Switch from live streaming to replay without a full reload: the session lines are read back from
             // /run/tasks/:id/session.json and pushed into the same agent-session view.
             if (view && window.fetch && section.dataset.agentUi !== '1') {
-                var sessionUrl = section.getAttribute('data-events').replace('/events', '/session.json') + '?after=0';
-                fetch(sessionUrl, { credentials: 'same-origin' })
+                var sessionBase = section.getAttribute('data-events').replace('/events', '/session.json');
+                fetch(sessionBase + '?after=0', { credentials: 'same-origin' })
                     .then(function (r) { return r.json(); })
                     .then(function (data) {
                         if (!data || !Array.isArray(data.lines)) return;
                         var lines = data.lines.map(function (l) { return l.body; });
                         view.pushAll(lines);
                         view.status(lastState, LABEL[lastState] || lastState);
-                        whenPicturesFree(section, lines, function (fresh) {
-                            view.destroy();
-                            view = mountLines(host, section, lastState, fresh);
+                        // A busy picture can sit on any page (500 lines each): the rest of the session is read before
+                        // looking for one, so a picture past the first page still comes back.
+                        var rest = data.has_more && data.next_after > 0
+                            ? readSession(sessionBase, data.next_after, [], SESSION_PAGES - 1).catch(function () { return null; })
+                            : Promise.resolve([]);
+                        return rest.then(function (more) {
+                            whenPicturesFree(section, lines.concat(more || []), function (fresh) {
+                                view.destroy();
+                                view = mountLines(host, section, lastState, fresh);
+                            });
                         });
                     })
                     .catch(function () { /* leave the streamed lines as they are */ });
