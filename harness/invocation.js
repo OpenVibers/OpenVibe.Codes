@@ -7,8 +7,9 @@
  * A run once failed because the CLI on the machine no longer took an option the adapter passed, and nothing said so
  * until a real task fell over. This check finds that ahead, with no model call and no spend:
  *
- *   1. each adapter's own start() is run for a few fixed tasks (this computer, a paired machine's Link job, read, full)
- *      against a stand-in binary of the same name, which only writes down the arguments it was given;
+ *   1. each adapter's own start() is run for a few fixed tasks (this computer, a paired machine's Link job, read, full,
+ *      a resumed turn, a conductor's turn with the Codes tools) against a stand-in binary of the same name, which only
+ *      writes down the arguments it was given;
  *   2. the real CLI on PATH is asked for its help (`<bin> [subcommand] --help`);
  *   3. every option in those arguments must be in that help. One that is not is named, with the version asked.
  *
@@ -23,13 +24,17 @@ const { onPath } = require('./index');
 const { versionOf } = require('./adapters/cli');
 
 // The tasks a real start is checked with: on this computer, a paired machine's job (Link: sandboxed), look-only and
-// unattended. Model and effort are set so their options are checked too. No turn limit: Claude Code takes
-// --max-turns without listing it in its help.
+// unattended, a follow-up turn that resumes its session (harness/job.js: RESUME; Codex's `exec resume` has a help of its
+// own), and a conductor's turn with the Codes tools and code mode (job.js adapterOptions: the MCP config, the tools it
+// may call, the tool that asks the owner, the code-mode hint). Model and effort are set so their options are checked
+// too. No turn limit: Claude Code takes --max-turns without listing it in its help.
 const TASKS = [
     { permission: 'edit' },
     { permission: 'edit', sandboxed: true },
     { permission: 'read' },
     { permission: 'full' },
+    { permission: 'edit', sandboxed: true, resume: 'probe-session' },
+    { permission: 'edit', sandboxed: true, options: { mcpConfig: 'probe-mcp.json', allowedTools: ['mcp__codes'], permissionPromptTool: 'mcp__codes__approve', codeMode: { claudeHint: 'probe-hint' } } },
 ].map((t) => ({ prompt: 'Reply with the word ok.', model: 'probe-model', effort: 'high', timeoutMs: 20_000, ...t }));
 const HELP_TIMEOUT_MS = 15_000;
 const SUBCOMMAND = /^[a-z][a-z0-9-]{0,30}$/;

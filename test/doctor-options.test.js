@@ -16,16 +16,21 @@ const { adaptersFor } = require('../harness');
 const BIN = path.join(__dirname, '..', 'bin', 'openvibe-codes.js');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ovc-opt-'));
 
-// Stand-in CLIs. Codex's `exec --help` no longer lists --skip-git-repo-check; Claude Code's help lists all it is given.
+// Stand-in CLIs. Codex's `exec --help` no longer lists --skip-git-repo-check; Claude Code's help lists all it is given
+// (as Claude Code 2.1.355's does, --resume and the conductor's options too).
 // Each one writes down any call that is not --version or a help, so a test can see nothing was really run.
-function fakeClis(dir, { claudeHelp = true } = {}) {
+function fakeClis(dir, { claudeHelp = true, claudeConductor = true, execSkip = false, resumeSkip = true } = {}) {
     const bin = path.join(dir, 'clis');
     fs.mkdirSync(bin);
     const ran = path.join(dir, 'ran.log');
     fs.writeFileSync(path.join(bin, 'codex'), `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "codex-cli 0.99.0"; exit 0; fi
 if [ "$1" = "exec" ] && [ "$2" = "--help" ]; then
-  printf 'Usage: codex exec [OPTIONS] [PROMPT]\\n  --json\\n  -C, --cd <DIR>\\n  -s, --sandbox <MODE>\\n  -m, --model <MODEL>\\n  -c, --config <key=value>\\n'
+  printf 'Usage: codex exec [OPTIONS] [PROMPT]\\n  --json\\n  ${execSkip ? '--skip-git-repo-check\\n  ' : ''}-C, --cd <DIR>\\n  -s, --sandbox <MODE>\\n  -m, --model <MODEL>\\n  -c, --config <key=value>\\n'
+  exit 0
+fi
+if [ "$1" = "exec" ] && [ "$2" = "resume" ] && [ "$3" = "--help" ]; then
+  printf 'Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]\\n  --json\\n  ${resumeSkip ? '--skip-git-repo-check\\n  ' : ''}-m, --model <MODEL>\\n  -c, --config <key=value>\\n'
   exit 0
 fi
 echo "codex $*" >> "${ran}"; exit 2
@@ -33,7 +38,7 @@ echo "codex $*" >> "${ran}"; exit 2
     fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "2.0.0 (Claude Code)"; exit 0; fi
 if [ "$1" = "--help" ]; then
-  ${claudeHelp ? "printf 'Usage: claude [options]\\n  -p, --print\\n  --output-format <f>\\n  --verbose\\n  --include-partial-messages\\n  --permission-mode <m>\\n  --model <m>\\n  --effort <e>\\n  --exclude-dynamic-system-prompt-sections\\n  --disallowedTools, --disallowed-tools <tools...>\\n'; exit 0" : "echo 'something went wrong' >&2; exit 1"}
+  ${claudeHelp ? "printf 'Usage: claude [options]\\n  -p, --print\\n  --output-format <f>\\n  --verbose\\n  --include-partial-messages\\n  --permission-mode <m>\\n  --model <m>\\n  --effort <e>\\n  --exclude-dynamic-system-prompt-sections\\n  --disallowedTools, --disallowed-tools <tools...>\\n" + (claudeConductor ? '  -r, --resume [id]\\n  --mcp-config <configs...>\\n  --allowedTools, --allowed-tools <tools...>\\n  --append-system-prompt <prompt>\\n  --permission-prompt-tool <tool>\\n' : '') + "'; exit 0" : "echo 'something went wrong' >&2; exit 1"}
 fi
 echo "claude $*" >> "${ran}"; exit 2
 `, { mode: 0o755 });
@@ -70,9 +75,29 @@ echo "claude $*" >> "${ran}"; exit 2
         assert.equal(byId['claude-other'].ok, true);
 
         const shown = JSON.stringify(rows);
-        assert.ok(!/Reply with|probe-model|Bash\(/.test(shown), 'no option value is kept');
+        assert.ok(!/Reply with|probe-model|probe-session|probe-mcp|probe-hint|mcp__codes|Bash\(/.test(shown), 'no option value is kept');
         assert.ok(!fs.existsSync(ran), 'the real CLIs were only asked for their version and help');
         assert.deepEqual(fs.readdirSync(scratch), [], 'the stand-ins are gone');
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    await check('a resumed turn and a conductor\'s turn are checked too: an option only they pass is not a pass', async () => {
+        // Every follow-up turn resumes its session (Codex: `exec resume`, a help of its own), and a conductor's turn
+        // passes the Codes tools and code mode (Claude Code: --mcp-config, --allowedTools, --append-system-prompt,
+        // --permission-prompt-tool). A CLI that dropped one of those failed those turns while doctor said "all known".
+        const dir = tmp();
+        const { bin, ran } = fakeClis(dir, { claudeConductor: false, execSkip: true, resumeSkip: false });
+        const env = { PATH: `${bin}${path.delimiter}/usr/bin${path.delimiter}/bin`, HOME: dir, OPENVIBE_CODES_HOME: dir };
+        const rows = await checkOptions(adaptersFor(env), env, { only: ['codex', 'claude-code', 'claude-other'] });
+        const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+        assert.equal(byId.codex.ok, false);
+        assert.deepEqual(byId.codex.missing, ['--skip-git-repo-check'], 'missing from `codex exec resume --help`');
+        assert.equal(byId['claude-code'].ok, false, JSON.stringify(byId['claude-code']));
+        assert.deepEqual(byId['claude-code'].missing.sort(), ['--allowedTools', '--append-system-prompt', '--mcp-config', '--permission-prompt-tool', '--resume']);
+        assert.equal(byId['claude-other'].ok, false);
+        assert.ok(byId['claude-other'].missing.includes('--resume') && byId['claude-other'].missing.includes('--mcp-config'), JSON.stringify(byId['claude-other']));
+        assert.ok(!/probe-session|probe-mcp|probe-hint|mcp__codes/.test(JSON.stringify(rows)), 'no option value is kept');
+        assert.ok(!fs.existsSync(ran), 'the real CLIs were only asked for their version and help');
         fs.rmSync(dir, { recursive: true, force: true });
     });
 
