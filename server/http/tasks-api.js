@@ -14,6 +14,8 @@
  *   GET  /tasks/:id/events   codes.task.read     → the task's event stream (server-sent events)
  *   POST /tasks/:id/continue codes.task.start    → the next attempt now (a switch when an agent is named)
  *   POST /tasks/:id/stop     codes.task.cancel   → the running attempt stops; nothing carries it on
+ *   GET  /benchmarks/sessions/:session         codes.task.read    → one matrix: its tasks, running, ended, waiting
+ *   POST /benchmarks/sessions/:session/cancel  codes.task.cancel  → the whole matrix stops; its waiting tasks never start
  *
  * A Network service token for audience openvibe.codes (CODES_AUDIENCE), from a svc: principal holding the route's
  * capability. A service sees only the tasks it started, for that person; anything else is 404. The owner may read
@@ -761,6 +763,40 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const c = await benchLine.counts(subject, session);
         return { session, created, tasks: tasksOf, task: tasksOf[0] || null, total: c.total, running: c.running, ended: c.ended, waiting: c.waiting, limit: benchLine.limit };
     }
+
+    /** A benchmark session id as Codes makes them (`<benchmark>:<ms>:<random>`): printable, short. */
+    const SESSION = /^[\x21-\x7e]{1,300}$/;
+    /** The matrix the caller may see: a service only the ones it admitted for the person, the person all of theirs. */
+    const benchSession = async (req) => {
+        const session = String(req.params.session || '');
+        if (!SESSION.test(session)) return null;
+        const p = req.principal;
+        return await benchLine.owns({ subject: p.subject, session, via: p.owner ? null : p.via }) ? session : null;
+    };
+    /** benchAnswer without `created`: a read or a cancel makes nothing. */
+    const benchState = async (subject, session) => {
+        const { created, ...answer } = await benchAnswer(subject, session, { created: false });
+        return answer;
+    };
+
+    // A matrix as it stands, with how many of its tasks still wait for one of the person's three slots (plan 276).
+    r.get('/benchmarks/sessions/:session', guardAny('codes.task.read'), actorLimits.reads('codes.read'), async (req, res) => {
+        const session = await benchSession(req);
+        if (!session) return problem(req, res, 404, 'codes.bench_session_unknown', 'no such benchmark session of yours');
+        return res.json(await benchState(req.principal.subject, session));
+    });
+
+    // Cancel a whole matrix (plan 276): its waiting tasks never start, its live ones stop, and their slots go to the
+    // person's other waiting tasks. Its unfinished runs are not published. Cancelling again changes nothing.
+    r.post('/benchmarks/sessions/:session/cancel', guardAny('codes.task.cancel'), actorLimits.budget('codes.task.start'), async (req, res) => {
+        const session = await benchSession(req);
+        if (!session) return problem(req, res, 404, 'codes.bench_session_unknown', 'no such benchmark session of yours');
+        const p = req.principal;
+        const out = await benchLine.cancelSession({ subject: p.subject, session, via: p.owner ? null : p.via });
+        if (!out) return problem(req, res, 404, 'codes.bench_session_unknown', 'no such benchmark session of yours');
+        log.info(`[Codes] benchmark session cancelled by ${p.via || p.subject}: ${out.cancelled} waiting, ${out.stopped} stopped`);
+        return res.json({ ...(await benchState(p.subject, session)), cancelled: out.cancelled, stopped: out.stopped });
+    });
 
     /**
      * The caller's tasks, newest first: the person's own (whoever started them), or the ones this service started for
