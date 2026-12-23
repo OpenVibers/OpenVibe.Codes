@@ -55,6 +55,9 @@ function projectProvider(env) {
     return { x_openvibe: { provider: { base_url: env.OPENVIBE_AI_PROVIDER_URL || 'https://api.openai.com/v1', model: env.OPENVIBE_AI_PROVIDER_MODEL || 'gpt-5-mini', secret: env.OPENVIBE_AI_SECRET } } };
 }
 
+/** How many of the newest kept runs are read to find the agent a session to continue belongs to. */
+const OWNER_RUNS = 500;
+
 /** The Exchange's compatible API. The SDK's Exchange client adds /v1/chat/completions to this origin. */
 const EXCHANGE_URL = 'https://api.openvibe.exchange';
 
@@ -292,9 +295,57 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
         return decision;
     }
 
+    /**
+     * The agents this machine's own records say made a session: each kept run's attempts (agent and session) and an API
+     * agent's saved conversation. A record that cannot be read names no one; it never vouches for an agent.
+     */
+    function sessionOwners(id) {
+        const owners = new Set();
+        try {
+            for (const r of typeof store.listRuns === 'function' ? store.listRuns(OWNER_RUNS) : []) {
+                for (const a of Array.isArray(r && r.attempts) ? r.attempts : []) {
+                    if (a && a.session_id === id && typeof a.agent === 'string') owners.add(a.agent);
+                }
+            }
+        } catch { /* unreadable: no one */ }
+        try {
+            const saved = typeof store.load === 'function' ? store.load(id) : null;
+            if (saved && typeof saved.agent === 'string') owners.add(saved.agent);
+        } catch { /* unreadable: no one */ }
+        return owners;
+    }
+
+    /**
+     * Who continues a session (plan 145): only the agent that made it. A named agent another agent's session belongs to
+     * is refused; with no agent named, the one these records name takes it, and a session they do not tie to exactly one
+     * agent here is not handed to whichever agent routing picks: the run starts a new session and says so.
+     */
+    function resumePlan({ resume, agent, permission, sandboxed }) {
+        if (resume == null || resume === '') return { resume: null, agent };
+        const id = String(resume);
+        const owners = [...sessionOwners(id)];
+        const nameOf = (h) => (adapters[h] && adapters[h].name) || h;
+        if (agent) {
+            if (owners.length && !owners.includes(agent)) return { refused: `${nameOf(agent)} cannot continue that session: ${owners.map(nameOf).join(' or ')} made it` };
+            return { resume: id, agent };
+        }
+        if (owners.length !== 1) {
+            const why = owners.length ? `more than one agent here (${owners.map(nameOf).join(', ')}) has a session by that id` : 'no run kept on this machine made that session';
+            return { resume: null, agent: null, note: `The earlier session was not continued: ${why}. This run starts a new session.` };
+        }
+        const owner = owners[0];
+        const a = availability(adapters[owner], env);
+        const unfit = a.available ? unfitFor(adapters[owner], { permission, sandboxed }) : null;
+        if (!a.available || unfit) {
+            return { resume: null, agent: null, note: `The earlier session was not continued: ${nameOf(owner)} made it and cannot take this run here (${unfit || a.reason}). This run starts a new session.` };
+        }
+        return { resume: id, agent: owner };
+    }
+
     function run({ prompt, task = 'edit', agent = null, model = null, effort = null, advisor = null, cwd = process.cwd(), permission = 'edit', resume = null, handoff = true, maxAttempts = 3, stallMs = 10 * 60_000, timeoutMs, maxTurns, requirements = {}, signal, adapterOptions = null, sandboxed = false } = {}) {
         if (!prompt || !String(prompt).trim()) throw new Error('a run needs a prompt');
         if (!['read', 'edit', 'full'].includes(permission)) throw new Error('permission is read, edit or full');
+        const resuming = resumePlan({ resume, agent, permission, sandboxed });
         const runId = store.newRunId();
         const attempts = [];
         const controller = new AbortController();
@@ -308,13 +359,25 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
 
         const iterator = (async function* events() {
             try {
+                if (resuming.refused) {
+                    final = ev.result({ ok: false, text: resuming.refused });
+                    store.appendEvent(runId, final);
+                    yield final;
+                    return;
+                }
+                if (resuming.note) {
+                    const note = ev.warning(resuming.note);
+                    store.appendEvent(runId, note);
+                    yield note;
+                }
                 const tried = [];
                 let nextPrompt = String(prompt);
                 for (let attempt = 1; attempt <= Math.max(1, maxAttempts); attempt++) {
                     if (controller.signal.aborted) { final = stopResult(); yield final; break; }
                     let harnessId;
                     let modelFor = model;
-                    if (attempt === 1 && agent) {
+                    if (attempt === 1 && resuming.agent) {
+                        const agent = resuming.agent;
                         harnessId = agent;
                         const a = availability(adapters[agent], env);
                         if (!adapters[agent] || !a.available) {
@@ -358,7 +421,7 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
                     try {
                         if (controller.signal.aborted) { final = stopResult(); yield final; break; }
                         current = adapter.start({
-                            prompt: nextPrompt, cwd, model: modelFor, effort, advisor, resume: attempt === 1 ? resume : null, permission,
+                            prompt: nextPrompt, cwd, model: modelFor, effort, advisor, resume: attempt === 1 ? resuming.resume : null, permission,
                             sandboxed: sandboxed === true, maxTurns, timeoutMs, signal: attemptController.signal,
                             ...(adapterOptions && typeof adapterOptions === 'object' ? { options: adapterOptions } : {}),
                         }, { env, fetch: fetchImpl, sessions: store });

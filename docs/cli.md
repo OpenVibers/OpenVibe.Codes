@@ -99,7 +99,10 @@ openvibe-codes resume <run id> --for-agent "now add the test"
 ```
 
 `retry` is true only when repeating the exact command is safe; an agent run is not idempotent, so a failed run is
-continued with `resume`. The closed set of error codes is in the guide the binary ships:
+continued with `resume`. A session is continued only by the agent that made it, as the runs kept on this machine
+(and an API agent's saved conversation) record it: another agent named for it is refused, and a session those
+records do not tie to exactly one agent available here is not handed to whichever agent routing picks; the run
+starts a new session and says so. The closed set of error codes is in the guide the binary ships:
 
 ```bash
 openvibe-codes skills list        # the guides inside this binary
