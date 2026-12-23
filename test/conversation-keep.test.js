@@ -140,6 +140,14 @@ const NODE = 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N2';
             assert.ok(main.includes('href="/tasks?archived=1"') && main.includes('Clear search'), 'Clear search stays in the archive');
             assert.ok(!/href="\/tasks"/.test(main), 'no link of the archive page drops the filter');
             assert.ok(main.includes('<input type="hidden" name="archived" value="1">'), 'a new search stays in the archive');
+            // The search runs in the database: a NUL in the words (no text to PostgreSQL) answers like any other word.
+            for (const q of ['%00', 'Light%00house', '%00%00']) {
+                const odd = await t.get(`/tasks?archived=1&q=${q}`, { as: cy });
+                assert.strictEqual(odd.status, 200, `?q=${q}: ${odd.status}`);
+                const plain = await t.get(`/tasks?q=${q}`, { as: cy });
+                assert.strictEqual(plain.status, 200, `/tasks?q=${q}: ${plain.status}`);
+            }
+            assert.ok((await t.get('/tasks?archived=1&q=Light%00house', { as: cy })).text.includes('Lighthouse audit of the shop'), 'the rest of the words still search');
         });
 
         // both-orders-and-writers: the latest press wins (a stale Pin or Archive from an older tab included), and only a

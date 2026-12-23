@@ -507,7 +507,9 @@ ${signedIn ? '' : `<section class="c4-reasons"><h2>Built for the way you work</h
     r.get('/tasks', async (req, res) => {
         // ?archived=1: only the conversations the person archived out of the rail (server/http/chat.js), to open again.
         const archived = String(req.query.archived || '') === '1';
-        const q = String(req.query.q || '').trim().toLowerCase().slice(0, 200);
+        // The words go to the database now: a NUL (?q=%00) is no text there and failed the page with a 500, so it is
+        // dropped, and the search answers like any other word that matches nothing.
+        const q = String(req.query.q || '').replace(/\u0000/g, '').trim().toLowerCase().slice(0, 200);
         const PAGE = 100;
         const filtered = await ownTasks(req, PAGE, { archived, q });
         // Every link of this page keeps the archived filter: clearing a search stays in the archive.
