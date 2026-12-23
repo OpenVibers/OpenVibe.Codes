@@ -23,7 +23,8 @@
  *     attach(holdId, jobId)        the Run job the hold is for
  *     release(holdId)              the job was never sent: nothing was used
  *     started(jobId, at)           Run started the job
- *     settle({ jobId, state, startedAt, finishedAt, machine })
+ *     attachKey(key, jobId)        a receipt recovered later (a PR wake whose reply was lost) names its job
+ *     settle({ jobId, state, startedAt, finishedAt, machine, timed })
  *                                  the job ended: what it ran is used, the rest released
  *     isShared(node) · wallOf(args) · enforced
  */
@@ -125,6 +126,12 @@ function createFreeMinutes({ store, config }) {
         await db.exec("UPDATE codes_free_minute_holds SET job_id = $2 WHERE id = $1 AND state = 'held'", [holdId, String(jobId)]);
     }
 
+    /** The job an open hold without one is for, found by its Run idempotency key (the task, attempt or turn id). */
+    async function attachKey(key, jobId) {
+        if (!enforced || !key || !jobId) return;
+        await db.exec("UPDATE codes_free_minute_holds SET job_id = $2 WHERE job_key = $1 AND state = 'held' AND job_id IS NULL", [String(key), String(jobId)]);
+    }
+
     async function release(holdId) {
         if (!holdId) return;
         await db.exec("UPDATE codes_free_minute_holds SET state = 'settled', used_ms = 0, settled_at = $2::timestamptz WHERE id = $1 AND state = 'held'",
@@ -140,10 +147,12 @@ function createFreeMinutes({ store, config }) {
 
     /**
      * The job ended. Used: Run's start to its end (to now when the end is not said). A job that ran on a machine that is
-     * not shared, or expired before it was placed, used nothing. A job whose start Run never said is charged its whole
-     * hold: the hold is the bound, and an unknown is not free.
+     * not shared, or expired before it was placed, used nothing. `timed` says Run's own timings came with the end
+     * (run.job-read-result@1 timings, whose started_at is null until the process started): a job they say never
+     * started — stopped or failed while it waited — used nothing. Without them the start is unknown, and the job is
+     * charged its whole hold: the hold is the bound, and an unknown is not free.
      */
-    async function settle({ jobId, state = null, startedAt = null, finishedAt = null, machine = null }) {
+    async function settle({ jobId, state = null, startedAt = null, finishedAt = null, machine = null, timed = false }) {
         if (!jobId) return null;
         const h = await db.maybe("SELECT * FROM codes_free_minute_holds WHERE job_id = $1 AND state = 'held'", [String(jobId)]);
         if (!h) return null;
@@ -151,7 +160,7 @@ function createFreeMinutes({ store, config }) {
         const from = msOf(startedAt) ?? msOf(h.started_at);
         let used;
         if (machine && !isShared(machine)) used = 0;
-        else if (from == null) used = state === 'expired' ? 0 : Number(h.held_ms);
+        else if (from == null) used = timed || state === 'expired' ? 0 : Number(h.held_ms);
         else used = Math.max(0, (msOf(finishedAt) ?? now) - from);
         return await db.maybe(
             `UPDATE codes_free_minute_holds SET state = 'settled', used_ms = $2, settled_at = $3::timestamptz,
@@ -160,7 +169,7 @@ function createFreeMinutes({ store, config }) {
         );
     }
 
-    return { policy, hold, attach, release, started, settle, isShared, wallOf, enforced };
+    return { policy, hold, attach, attachKey, release, started, settle, isShared, wallOf, enforced };
 }
 
 module.exports = { createFreeMinutes, DAY_MS, MIN_HOLD_MS };

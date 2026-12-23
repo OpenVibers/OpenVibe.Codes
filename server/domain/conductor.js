@@ -471,6 +471,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             over = null;
         }
         let job;
+        let submitting = false;
         try {
             // Who leads can be an API harness too (DeepSeek, OpenVibe.AI, a local model): that turn is funded like a
             // coding task, with the person's own key or a run token. A plan CLI needs nothing here.
@@ -488,6 +489,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             if (funding && attempt) await attempts.bind(attempt.id, { run_mode: funding.mode });
             // A turn on a shared node runs no longer than its free-minutes hold.
             const wall = free && free.hold ? Math.min(wallMs, free.hold.held_ms) : wallMs;
+            submitting = true;
             job = await run.submit({
                 subject: task.subject, project: task.project_id, args, key: turn.id,
                 limits: { wall_ms: wall, cpu_ms: wall, mem_bytes: 4 * 1024 ** 3 }, ttlMs: Math.min(86_400_000, wallMs + 10 * 60_000),
@@ -497,7 +499,8 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
                 node: (free && free.node) || task.pin || null,
             });
         } catch (e) {
-            if (tasks.freeRelease) await tasks.freeRelease(free);
+            // Run's answer unknown (a timeout, a 5xx): it may be running the turn, so its hold stays; a refusal gives it back.
+            if (tasks.freeAfterFailedSubmit) await tasks.freeAfterFailedSubmit(free, e, submitting);
             const why = String((e && (e.detail || e.message)) || 'the turn could not start').slice(0, 500);
             await store.tx(async () => {
                 await db.exec("UPDATE codes_conductor_messages SET state = 'failed', error = $2, finished_at = $3::timestamptz WHERE id = $1", [turn.id, why, store.iso()]);
