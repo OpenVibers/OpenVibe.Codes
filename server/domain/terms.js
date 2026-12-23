@@ -130,7 +130,9 @@ async function readBounded(res, maxBytes) {
         }
         chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
     }
-    return Buffer.concat(chunks, total).toString('utf8');
+    // Decoded the way fetch's res.json() decodes: UTF-8 with a leading byte order mark dropped, so a registry that
+    // writes one is read as it was before the reply was bounded.
+    return new TextDecoder('utf-8').decode(Buffer.concat(chunks, total));
 }
 
 /** The text with our terms linked, and the terms it names. */

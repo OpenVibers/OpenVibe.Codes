@@ -226,6 +226,16 @@ const FILLER = 'The linker keeps one link every sixty words, so a longer text ca
             }
         });
 
+        await check('a registry reply that starts with a byte order mark is read as res.json() read it', async () => {
+            const src = 'We use Connect to reach a machine.';
+            const body = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify({ version: 'v1', count: TERMS.length, terms: TERMS }))]);
+            const bom = await rawRegistry((req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(body); });
+            const got = await linkTerms({ text: src }, { url: bom.url });
+            assert.strictEqual(got.ok, true, JSON.stringify(got));
+            assert.deepStrictEqual(got.mentions.map((m) => m.id), ['connect']);
+            await bom.close();
+        });
+
         await check('two callers at once read a cold registry once', async () => {
             const src = 'We use Connect to reach a machine.';
             const slow = await rawRegistry((req, res) => setTimeout(() => {
