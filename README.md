@@ -187,7 +187,7 @@ Reporting a vulnerability: [SECURITY.md](SECURITY.md).
 Part of the [OpenVibe network](https://openvibe.network). Built in the open by [OpenVibers](https://github.com/OpenVibers).
 
 <!-- versions:start -->
-- openvibe-contracts: v0.487.0
+- openvibe-contracts: v0.489.0
 - openvibe-sdk: v0.236.0
 - openvibe-shared: v4.490.0
 <!-- versions:end -->
