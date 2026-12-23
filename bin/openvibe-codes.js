@@ -32,6 +32,9 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
   openvibe-codes doctor [--profile <actor>]   every agent here: installed, signed in, ready, and the one command that
                                        fixes what is missing
   openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root)
+  openvibe-codes upgrade-build opencode|codex [--to <version>] [--check]   the newest release with a linux-x64 build,
+                                       checked against its digest and run once with no keys, then switched in one step
+                                       beside the old one: jobs already running keep the version they started on
   openvibe-codes login <agent> [--profile <actor>]   the agent's own sign-in, kept in that actor's homes
   openvibe-codes agents                       which agents this machine can run, and why not the others
   openvibe-codes logins                      the coding CLIs here: installed, signed in, and their limit windows
@@ -102,6 +105,7 @@ function parse(argv) {
         else if (a === '--no-handoff') opts.handoff = false;
         else if (a === '--no-install') opts.install = false;
         else if (a === '--all') opts.all = true;
+        else if (a === '--check') opts.check = true;
         else if (a === '--help' || a === '-h') opts.help = true;
         else if (a.startsWith('--')) { const k = a.slice(2); opts[k] = argv[++i]; }
         else opts._.push(a);
@@ -278,6 +282,22 @@ async function main() {
         for (const id of ids) {
             const r = provision.install(id, env, { log: (m) => { if (!o.json) out(dim(m)); } });
             if (o.json) out(JSON.stringify({ id, ...r })); else out(`${r.ok ? '✔' : '✗'} ${id}${r.ok ? dim(` ${[r.where, r.version].filter(Boolean).join(' · ')}`) : ` ${r.error}`}`);
+            if (!r.ok) bad++;
+        }
+        return bad ? 1 : 0;
+    }
+    if (cmd === 'upgrade-build') {
+        // OpenCode and Codex's standalone build: their release builds, never their own updater over the live copy.
+        if (!o._.length) { out('which agents? openvibe-codes upgrade-build opencode codex  [--to <version>] [--check]'); return 1; }
+        const unknown = Object.keys(o).filter((key) => !['_', 'json', 'to', 'check', 'profile', 'forAgent'].includes(key));
+        if (unknown.length) { out(`upgrade-build does not know --${unknown[0]}: openvibe-codes upgrade-build <agent…> [--to <version>] [--check]`); return 1; }
+        if ('to' in o && (typeof o.to !== 'string' || !o.to || o.to.startsWith('--'))) { out('--to needs a version (like 1.0.150); nothing was changed'); return 1; }
+        const { upgradeBuild } = require('../harness/release-upgrade');
+        let bad = 0;
+        for (const id of o._) {
+            const r = await upgradeBuild(id, env, { to: o.to || null, check: 'check' in o, log: (m) => { if (!o.json) out(dim(m)); } });
+            if (o.json) out(JSON.stringify({ id, ...r }));
+            else out(`${r.ok ? '✔' : '✗'} ${id}${r.ok ? ` ${r.checked ? `would install ${r.to} (${r.asset})` : `${r.from ? `${r.from} → ` : ''}${r.to}`}` : ` ${r.error}`}`);
             if (!r.ok) bad++;
         }
         return bad ? 1 : 0;
