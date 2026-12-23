@@ -7,7 +7,7 @@
  *
  *   createApprovals({ store, config, log, notify, userSettings })
  *     create({ task, tool, input, summary })        one waiting approval (and one notification, best effort)
- *     get(taskId, id) · pending(taskId) · inbox(subject)
+ *     get(taskId, id) · pending(taskId) · inbox(subject) · waiting(subject)
  *     decide(taskId, id, { decision, message })     allow | deny, once
  *     decideAny(subject, id, { decision, message }) from the phone, without the task in the url
  *     stop(taskId)                                  the conductor stopped: nothing waits any more
@@ -123,6 +123,16 @@ function createApprovals({ store, config = {}, log = console, notify = null, use
         );
     }
 
+    /** How many of the person's approvals wait, all of them: the inbox lists at most 50, a count is never capped. */
+    async function waiting(subject) {
+        const row = await db.one(
+            `SELECT count(*)::int AS n FROM codes_approvals a JOIN run_tasks t ON t.id = a.task_id
+              WHERE t.subject = $1 AND a.decision IS NULL`,
+            [subject],
+        );
+        return Number(row.n);
+    }
+
     /** Record a decision once; the first one wins (a second press answers the row it found). */
     async function settle(id, decision, message) {
         const made = decision === 'allow' || decision === 'always' ? 'allow' : 'deny';
@@ -180,7 +190,7 @@ function createApprovals({ store, config = {}, log = console, notify = null, use
         };
     }
 
-    return { create, get, pending, inbox, decide, decideAny, stop, present, summarize };
+    return { create, get, pending, inbox, waiting, decide, decideAny, stop, present, summarize };
 }
 
 module.exports = { createApprovals, summarize, keptInput };
