@@ -1,6 +1,7 @@
 'use strict';
 
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
+const { usageOf } = require('./run-tasks');
 
 const object = (v) => {
     if (v && typeof v === 'object' && !Array.isArray(v)) return v;
@@ -17,6 +18,42 @@ function grade(expected, output) {
     if (typeof expected.contains === 'string') return String(output || '').includes(expected.contains) ? 100 : 0;
     if (typeof expected.not_contains === 'string') return String(output || '').includes(expected.not_contains) ? 0 : 100;
     return null;
+}
+
+const AUTO = /^(?:openvibe\/)?auto$/i;
+const SNAPSHOT = /^(?:\d{8}|\d{4}-\d{2}-\d{2})$/;
+const tail = (v) => String(v || '').trim().toLowerCase().split('/').pop();
+
+/** True when the model that answered is the one asked for: the same name, maybe with a provider prefix or a dated snapshot. */
+function sameModel(asked, got) {
+    const a = tail(asked); const g = tail(got);
+    if (!a || !g) return false;
+    return g === a || (g.startsWith(`${a}-`) && SNAPSHOT.test(g.slice(a.length + 1)));
+}
+
+/**
+ * The proof of which model answered a run: per task, the model the harness reported for the final answer (after any
+ * hand-off) and the AI receipt, next to the model asked for. model_matched is true only when every task has a receipt
+ * that names the asked model, false when any task names another one, and null when that cannot be told (an "auto"
+ * request, or a task with no model reported).
+ */
+function modelReceipts(requested, rows) {
+    const receipts = rows.map((taskRow) => {
+        const taskMeta = (object(taskRow.actor_ref) || {}).bench || {};
+        const result = object(taskRow.result) || {};
+        const model = usageOf(result).model || null;
+        return { task_id: String(taskMeta.task_id || taskRow.id), model, receipt_id: typeof result.receipt_id === 'string' ? result.receipt_id.slice(0, 200) : null };
+    });
+    const received = [...new Set(receipts.map((r) => r.model).filter(Boolean))];
+    let matched = null;
+    if (!AUTO.test(String(requested || '').trim())) {
+        if (receipts.some((r) => r.model && !sameModel(requested, r.model))) matched = false;
+        else if (receipts.every((r) => r.model)) matched = true;
+    }
+    return {
+        requested_model: String(requested || ''), received_model: received.length === 1 && receipts.every((r) => r.model) ? received[0] : null,
+        received_models: received, model_matched: matched, receipts,
+    };
 }
 
 function createBenchPublisher({ config, store, fetchImpl = globalThis.fetch, log = console }) {
@@ -55,11 +92,15 @@ function createBenchPublisher({ config, store, fetchImpl = globalThis.fetch, log
                     transcript_url: `${String(config.baseUrl).replace(/\/+$/, '')}/run/tasks/${taskRow.id}`,
                 };
             });
+            const proof = modelReceipts(meta.model, siblings);
+            if (proof.model_matched === false) {
+                log.warn(`[Codes] benchmark run ${String(meta.run_id).slice(0, 40)} asked for ${String(meta.model).slice(0, 160)} but was answered by ${proof.received_models.join(', ').slice(0, 300)}`);
+            }
             const scoreRows = details.filter((t) => t.score != null);
             const score = scoreRows.length === details.length ? scoreRows.reduce((n, t) => n + t.score, 0) / scoreRows.length : null;
             const body = {
                 id: meta.run_id, benchmark: meta.benchmark, model: meta.model, provider: meta.provider || 'unknown',
-                route: { provider: meta.provider || 'unknown', model: meta.model },
+                route: { provider: meta.provider || 'unknown', model: meta.model, ...proof },
                 harness: { name: meta.harness, version: meta.harness_version || 'unknown' }, settings: {},
                 executor: { kind: 'codes', id: String(row.id) }, tasks: details, score,
                 cost_usd: details.reduce((n, t) => n + t.cost_usd, 0), ms: details.reduce((n, t) => n + t.ms, 0),
@@ -79,4 +120,4 @@ function createBenchPublisher({ config, store, fetchImpl = globalThis.fetch, log
     return { onTaskTerminal };
 }
 
-module.exports = { createBenchPublisher, grade };
+module.exports = { createBenchPublisher, grade, modelReceipts, sameModel };

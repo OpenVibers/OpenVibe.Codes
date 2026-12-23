@@ -1,0 +1,77 @@
+'use strict';
+// Plan 275: a verified benchmark run carries the model that actually answered next to the one asked for.
+const assert = require('assert');
+const { createBenchPublisher, modelReceipts, sameModel } = require('../server/domain/bench-publisher');
+const { check, done } = require('./helpers/boot');
+
+const config = {
+    oauth: { clientId: 'codes', clientSecret: 'test-secret' },
+    networkInternalUrl: 'http://network.test', baseUrl: 'https://codes.test',
+    bench: { url: 'http://bench.test', renderOrigin: 'https://render.test' },
+};
+const row = (id, taskId, model, result) => ({
+    id, subject: 'usr_1', state: 'succeeded',
+    actor_ref: { bench: { run_id: 'brn_1', task_count: 2, benchmark: 'bmk_1@1', session: 's1', model, provider: 'deepseek', harness: 'api', task_id: taskId, judges: [] } },
+    result,
+});
+
+async function publish(rows) {
+    const posted = []; const warnings = [];
+    const fetchImpl = async (url, init) => {
+        if (url.endsWith('/oauth/token')) return new Response(JSON.stringify({ access_token: 'tok', expires_in: 300 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        posted.push(JSON.parse(init.body));
+        return new Response('{}', { status: 201, headers: { 'Content-Type': 'application/json' } });
+    };
+    const store = { db: { many: async () => rows } };
+    const publisher = createBenchPublisher({ config, store, fetchImpl, log: { warn: (m) => warnings.push(m) } });
+    await publisher.onTaskTerminal(rows[0]);
+    return { posted, warnings };
+}
+
+(async () => {
+    await check('a published run records the model that answered each task, with its receipt', async () => {
+        const { posted, warnings } = await publish([
+            row('t1', 'a', 'deepseek-chat', { ok: true, output: 'x', resolved_model: 'deepseek/deepseek-chat', receipt_id: 'rcp_1' }),
+            row('t2', 'b', 'deepseek-chat', { ok: true, output: 'y', model: 'deepseek-chat' }),
+        ]);
+        assert.strictEqual(posted.length, 1);
+        const { route, model } = posted[0];
+        assert.strictEqual(model, 'deepseek-chat');
+        assert.strictEqual(route.requested_model, 'deepseek-chat');
+        assert.deepStrictEqual(route.received_models, ['deepseek/deepseek-chat', 'deepseek-chat']);
+        assert.strictEqual(route.received_model, null);
+        assert.strictEqual(route.model_matched, true);
+        assert.deepStrictEqual(route.receipts, [
+            { task_id: 'a', model: 'deepseek/deepseek-chat', receipt_id: 'rcp_1' },
+            { task_id: 'b', model: 'deepseek-chat', receipt_id: null },
+        ]);
+        assert.deepStrictEqual(warnings, []);
+    });
+    await check('a run answered by another model says so and warns the operator', async () => {
+        const { posted, warnings } = await publish([
+            row('t1', 'a', 'deepseek-reasoner', { ok: true, output: 'x', resolved_model: 'deepseek-chat', reported_model: 'deepseek-chat' }),
+            row('t2', 'b', 'deepseek-reasoner', { ok: true, output: 'y', resolved_model: 'deepseek-chat' }),
+        ]);
+        const { route } = posted[0];
+        assert.strictEqual(route.model_matched, false);
+        assert.strictEqual(route.received_model, 'deepseek-chat');
+        assert.strictEqual(warnings.length, 1);
+        assert.match(warnings[0], /asked for deepseek-reasoner but was answered by deepseek-chat/);
+    });
+    await check('the final answer\'s harness counts after a hand-off, and a missing report stays unknown', () => {
+        const handedOff = { log: [{ t: 'agent', agent: 'codex', model: 'gpt-5' }, { t: 'handoff' }, { t: 'agent', agent: 'api', model: 'deepseek-chat' }] };
+        const proof = modelReceipts('deepseek-chat', [row('t1', 'a', 'deepseek-chat', handedOff), row('t2', 'b', 'deepseek-chat', { ok: false })]);
+        assert.deepStrictEqual(proof.receipts.map((r) => r.model), ['deepseek-chat', null]);
+        assert.strictEqual(proof.model_matched, null);
+        assert.strictEqual(proof.received_model, null);
+        assert.strictEqual(modelReceipts('openvibe/auto', [row('t1', 'a', 'auto', { model: 'deepseek-chat' })]).model_matched, null);
+    });
+    await check('a dated snapshot or a provider prefix is the same model; a bigger sibling is not', () => {
+        assert.strictEqual(sameModel('claude-sonnet-4-5', 'claude-sonnet-4-5-20250929'), true);
+        assert.strictEqual(sameModel('anthropic/claude-sonnet-4-5', 'claude-sonnet-4-5'), true);
+        assert.strictEqual(sameModel('gpt-4o', 'gpt-4o-mini'), false);
+        assert.strictEqual(sameModel('gpt-4o', 'gpt-4o-2024-08-06'), true);
+        assert.strictEqual(sameModel('m', ''), false);
+    });
+    done();
+})().catch((e) => { process.stderr.write(`${e.stack || e}\n`); process.exit(1); });
