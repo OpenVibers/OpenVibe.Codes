@@ -62,15 +62,18 @@ const MAX_RESULT_BYTES = 320 * 1024;
 const IMAGE_MIME = /^image\/(png|jpeg|gif|webp)$/i;
 const BRANCH = /^[A-Za-z0-9._/-]{1,100}$/;
 
-/** git with no prompt and no credential helper; rejects with the command's stderr (tokens scrubbed). */
-function git(args, { cwd, env = {}, timeout = 120_000 } = {}) {
+/**
+ * git with no prompt and no credential helper; rejects with the command's stderr (tokens scrubbed). Its output is text
+ * (UTF-8), or with `raw` the bytes git wrote, for output that may hold bytes UTF-8 cannot carry.
+ */
+function git(args, { cwd, env = {}, timeout = 120_000, raw = false } = {}) {
     return new Promise((resolve, reject) => {
         execFile('git', args, {
-            cwd, timeout, maxBuffer: 32 * 1024 * 1024,
+            cwd, timeout, maxBuffer: 32 * 1024 * 1024, encoding: raw ? 'buffer' : 'utf8',
             env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo', ...env },
         }, (err, stdout, stderr) => {
             if (err) reject(new Error(scrub(String(stderr || err.message)).trim().split('\n').slice(-3).join(' ')));
-            else resolve(String(stdout));
+            else resolve(raw ? stdout : String(stdout));
         });
     });
 }
@@ -494,8 +497,13 @@ async function changes(dir, since = null) {
         const [added, removed, ...p] = line.split('\t');
         return { path: p.join('\t'), added: added === '-' ? null : Number(added), removed: removed === '-' ? null : Number(removed) };
     });
-    const patch = files.length ? await git(['diff', '--cached', '--no-color', ...from], { cwd: dir }) : '';
-    return { files, patch: patch.length > MAX_PATCH ? patch.slice(0, MAX_PATCH) : patch, patch_truncated: patch.length > MAX_PATCH };
+    const bytes = files.length ? await git(['diff', '--cached', '--no-color', ...from], { cwd: dir, raw: true }) : Buffer.alloc(0);
+    const patch = bytes.toString('utf8');
+    // W1-R01: git diffs a file as text when it holds no NUL, whatever its encoding, but the result is JSON text: a byte
+    // UTF-8 cannot carry (Latin-1 `café`) comes back as U+FFFD. Such a patch is said to be lossy, and it never stands
+    // in for those bytes (reconstructible), nor is it applied for a later turn (server/domain/run-tasks.js).
+    const lossy = !Buffer.from(patch, 'utf8').equals(bytes);
+    return { files, patch: patch.length > MAX_PATCH ? patch.slice(0, MAX_PATCH) : patch, patch_truncated: patch.length > MAX_PATCH, ...(lossy ? { patch_lossy: true } : {}) };
 }
 
 /**
@@ -648,14 +656,14 @@ function dropClaim(root, claimed) {
 }
 
 /**
- * W1-R01: whether a finished attempt's result alone can carry its work on: a patch that is whole and holds no binary
- * file (`git diff` without --binary only says "Binary files … differ"), or no change at all. Anything else exists only
- * in the clone until it is published.
+ * W1-R01: whether a finished attempt's result alone can carry its work on: a patch that is whole, holds no binary
+ * file (`git diff` without --binary only says "Binary files … differ") and no byte its text lost (`patch_lossy`), or no
+ * change at all. Anything else exists only in the clone until it is published.
  */
 function reconstructible(result) {
     if (!Array.isArray(result.files) || typeof result.patch !== 'string') return false;
     if (!result.files.length) return true;
-    if (result.patch_truncated || !result.patch) return false;
+    if (result.patch_truncated || result.patch_lossy || !result.patch) return false;
     if (result.files.some((f) => f.added === null || f.removed === null)) return false;
     return !/^Binary files .* differ$/m.test(result.patch) && !/^GIT binary patch$/m.test(result.patch);
 }
@@ -1060,6 +1068,8 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
     // attempt works in a copy of that clone, or waits. It never starts over in a fresh one while that work is elsewhere.
     const held = job.kind === 'code' && job.recovery && job.recovery.state === 'held' ? job.recovery : null;
     let heldBase = null;
+    // The commit a restored receipt's work sits on (its `base`): the earlier attempts' commits on top of it are the work.
+    let restoredBase = null;
     // The held clone this attempt took over: claimed (moved to the store's `taken/`), and removed only once this
     // attempt's work is accounted for; otherwise put back under its name. The claim's socket says it is still at work.
     let taken = null;
@@ -1168,6 +1178,11 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                     : { state: 'pending', reason: 'recovery is off on this machine' };
                 // Work that cannot be proven recoverable is waited for, never redone over or guessed at.
                 if (result.recovered.state !== 'restored') throw new Error(`The earlier attempt's work is not restored yet (${result.recovered.reason}); this attempt waits`);
+                // The work is measured, saved and held from where the task's work started, even if this attempt fails
+                // before its agent starts: the branch may now be on the earlier attempt's own commits, which are part of
+                // that work, and no fresh clone has them.
+                restoredBase = job.recovery.base;
+                startHead = restoredBase;
                 say({ t: 'step', text: `Picked up the earlier attempt's work (checkpoint ${result.recovered.n})` });
             }
             const brief = systemBrief(job, work, env);
@@ -1276,7 +1291,7 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         // The commit the agent starts from: what it changes is measured from here, committed by it or not. In a held
         // clone taken over, that is where the task's first attempt started: the earlier attempts' commits are part of
         // the work, reported, published and saved with it, never taken for the branch it started from.
-        const startedAt = job.kind === 'code' ? (heldBase || await headOf(work)) : null;
+        const startedAt = job.kind === 'code' ? (heldBase || restoredBase || await headOf(work)) : null;
         startHead = startedAt;
         const run = job.plan ? {
             runId: job.taskId || 'plan',
@@ -1488,9 +1503,15 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                         accounted = true;
                         say({ t: 'note', level: 'warning', text: `No receipt could be written for the ${what}; its clone is held on this machine for the next attempt` });
                     } catch {
-                        result.recovery = taken
-                            ? { state: 'pending', reason: 'this attempt\'s work could not be saved; the earlier attempt\'s is still held', held: taken.name }
+                        // Nothing of this attempt's own is kept, but the earlier attempt's work still is, where this one
+                        // found it: the held clone it took over (put back below), or the receipt it restored, whose
+                        // bundle is still in the store. The next attempt picks that up rather than nothing.
+                        const earlier = taken ? { held: taken.name }
+                            : job.recovery && result.recovered && result.recovered.state === 'restored' ? { receipt: job.recovery } : null;
+                        result.recovery = earlier
+                            ? { state: 'pending', reason: `this attempt's work could not be saved; the earlier attempt's is still ${taken ? 'held' : 'saved'}`, ...earlier }
                             : { state: 'off', reason: `the ${what} could not be saved or held` };
+                        if (earlier) say({ t: 'note', level: 'warning', text: `The ${what} could not be saved or held; the earlier attempt's work goes on to the next attempt` });
                     }
                 }
             }

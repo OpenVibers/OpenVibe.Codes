@@ -1007,5 +1007,144 @@ process.exit(r.status === null ? 1 : r.status);
         }
     });
 
+    /**
+     * A repository and a job runner for the W1-R01 checks below: `job(harness, args, env)` runs one code job of TASK on
+     * a fresh clone with a recovery store, and `agent(work, ok)` is a harness whose agent does `work(cwd)` and ends ok
+     * or not.
+     */
+    const recoveryRig = (prefix) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+        const repo = path.join(dir, 'repo');
+        const tmp = path.join(dir, 'tmp');
+        const gitBin = path.join(dir, 'gitbin');
+        [repo, tmp, gitBin].forEach((p) => fs.mkdirSync(p));
+        fs.writeFileSync(path.join(repo, 'a.txt'), 'cafe\n');
+        git(repo, ['init', '-q']);
+        git(repo, ['add', '-A']);
+        git(repo, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']);
+        const store = path.join(dir, 'store');
+        const env = { ...process.env, OPENVIBE_CODES_ALLOW_FILE_REPO: '1', OPENVIBE_CODES_RECOVERY_DIR: store };
+        delete env.OPENVIBE_JOB_ID;
+        delete env.OPENVIBE_SANDBOX;
+        const pathWas = process.env.PATH;
+        const job = async (harness, args = {}, e = env) => {
+            let doc = null;
+            process.env.PATH = `${gitBin}:${pathWas}`;
+            try {
+                await runJob({ input: JSON.stringify({ kind: 'code', repo: pathToFileURL(repo).href, prompt: 'Work', task_id: TASK, ...args }),
+                    harness, env: e, tmp, emit: () => {}, writeResult: (d) => { doc = d; } });
+            } finally { process.env.PATH = pathWas; }
+            return doc;
+        };
+        const agent = (work, ok = true) => ({ run(opts) {
+            return (async function* () {
+                work(opts.cwd);
+                yield { type: 'system', subtype: 'init', agent: 'claude-code', model: 'test-model' };
+                yield { type: 'result', is_error: !ok, result: ok ? 'done' : 'gave up' };
+            })();
+        } });
+        return { dir, repo, tmp, gitBin, store, env, job, agent, close: () => { process.env.PATH = pathWas; fs.rmSync(dir, { recursive: true, force: true }); } };
+    };
+
+    await check('a finished job whose text file holds bytes UTF-8 cannot carry keeps them, never only a lossy patch (W1-R01)', async () => {
+        const rig = recoveryRig('codes-rcpt-latin1-');
+        // Latin-1 `café`: no NUL, so git diffs it as text, but byte e9 is not UTF-8 and the result is JSON text.
+        const LATIN1 = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
+        let seen = null;
+        try {
+            const first = await rig.job(rig.agent((cwd) => fs.writeFileSync(path.join(cwd, 'a.txt'), LATIN1)));
+            assert.strictEqual(first.ok, true);
+            assert.deepStrictEqual(first.files.map((f) => f.path), ['a.txt']);
+            assert.ok(first.files[0].added !== null, 'git counts it as a text file');
+            assert.strictEqual(first.patch_lossy, true, 'the patch says it lost bytes');
+            assert.ok(first.patch.includes('\ufffd'), 'its text has U+FFFD where e9 was');
+            // Finished but not published, and its patch cannot rebuild it: the bytes are saved, not thrown away.
+            assert.strictEqual(first.recovery && first.recovery.state, 'saved', JSON.stringify(first.recovery));
+            assert.deepStrictEqual(fs.readdirSync(rig.tmp), []);
+            const second = await rig.job(rig.agent((cwd) => { seen = fs.readFileSync(path.join(cwd, 'a.txt')); }), { recovery: first.recovery.receipt });
+            assert.strictEqual(second.recovered.state, 'restored', JSON.stringify(second.recovered));
+            assert.ok(seen && seen.equals(LATIN1), `the original bytes came back: ${seen && seen.toString('hex')}`);
+
+            // A UTF-8 text change is whole in its patch: nothing is kept, as before.
+            const plain = await rig.job(rig.agent((cwd) => fs.writeFileSync(path.join(cwd, 'a.txt'), 'café\n')));
+            assert.strictEqual(plain.ok, true);
+            assert.strictEqual(plain.patch_lossy, undefined);
+            assert.strictEqual(plain.recovery, undefined);
+        } finally {
+            rig.close();
+        }
+    });
+
+    await check('a retry that restored a receipt and can neither save nor hold its own work hands the receipt on (W1-R01)', async () => {
+        const rig = recoveryRig('codes-rcpt-keep-');
+        const refuse = path.join(rig.dir, 'refuse-bundles');
+        bundleRefuser(rig.gitBin, refuse);
+        let seen = null;
+        try {
+            const first = await rig.job(rig.agent((cwd) => fs.writeFileSync(path.join(cwd, 'img.bin'), BINARY), false));
+            assert.strictEqual(first.recovery && first.recovery.state, 'saved', JSON.stringify(first.recovery));
+            const receipt = first.recovery.receipt;
+
+            // The retry restores it and fails again; now no bundle can be written and no clone held (a file stands
+            // where the store's held/ folder would go).
+            fs.writeFileSync(refuse, '');
+            fs.writeFileSync(path.join(rig.store, 'held'), '');
+            const second = await rig.job(rig.agent((cwd) => fs.writeFileSync(path.join(cwd, 'b.txt'), 'more\n'), false), { recovery: receipt });
+            assert.strictEqual(second.recovered.state, 'restored', JSON.stringify(second.recovered));
+            assert.deepStrictEqual(second.recovery, { state: 'pending', reason: 'this attempt\'s work could not be saved; the earlier attempt\'s is still saved', receipt },
+                'the earlier receipt goes on, never `off`');
+            assert.ok(!second.log.some((l) => /not kept for the next attempt/.test(l.text || '')), 'nothing says the work is lost');
+            assert.deepStrictEqual(fs.readdirSync(rig.tmp), []);
+
+            // The next attempt still finds the earlier binary work, byte for byte.
+            fs.rmSync(refuse);
+            fs.rmSync(path.join(rig.store, 'held'));
+            const third = await rig.job(rig.agent((cwd) => { seen = fs.readFileSync(path.join(cwd, 'img.bin')); }), { recovery: second.recovery.receipt });
+            assert.strictEqual(third.recovered.state, 'restored', JSON.stringify(third.recovered));
+            assert.ok(seen && seen.equals(BINARY));
+        } finally {
+            rig.close();
+        }
+    });
+
+    await check('a receipt brings the agent\'s unpublished commits back as commits, not only their files (W1-R01)', async () => {
+        const rig = recoveryRig('codes-rcpt-commits-');
+        const origin = git(rig.repo, ['rev-parse', 'HEAD']);
+        let history = null;
+        let status = null;
+        try {
+            // The agent commits one change and leaves a binary file uncommitted, then fails.
+            const first = await rig.job(rig.agent((cwd) => {
+                fs.writeFileSync(path.join(cwd, 'a.txt'), 'committed\n');
+                git(cwd, ['add', 'a.txt']);
+                git(cwd, ['-c', 'user.name=a', '-c', 'user.email=a@a', 'commit', '-qm', 'the agent\'s own commit']);
+                fs.writeFileSync(path.join(cwd, 'img.bin'), BINARY);
+            }, false));
+            assert.strictEqual(first.recovery && first.recovery.state, 'saved', JSON.stringify(first.recovery));
+            const receipt = first.recovery.receipt;
+            assert.strictEqual(receipt.base, origin, 'the receipt sits on the clone\'s start');
+            assert.ok(receipt.head && receipt.head !== origin, 'and names the agent\'s last commit');
+
+            const second = await rig.job(rig.agent((cwd) => {
+                history = git(cwd, ['log', '--format=%s']).split('\n');
+                status = git(cwd, ['status', '--porcelain']);
+            }, false), { recovery: receipt });
+            assert.strictEqual(second.recovered.state, 'restored', JSON.stringify(second.recovered));
+            assert.deepStrictEqual(history, ['the agent\'s own commit', 'base'], 'the branch is on the agent\'s commit again');
+            assert.strictEqual(status, '?? img.bin', 'what it had not committed is uncommitted again');
+            // The work is still measured from where the task started: the commit is part of it, and kept with it.
+            assert.deepStrictEqual(second.files.map((f) => f.path).sort(), ['a.txt', 'img.bin']);
+            assert.strictEqual(second.recovery.state, 'saved', JSON.stringify(second.recovery));
+            assert.strictEqual(second.recovery.receipt.base, origin);
+            assert.strictEqual(second.recovery.receipt.head, receipt.head, 'the next receipt carries the same commit on');
+
+            // A receipt whose commit is not in its bundle is refused, and nothing is restored.
+            const bent = await rig.job(rig.agent(() => {}), { recovery: { ...second.recovery.receipt, head: 'f'.repeat(40) } });
+            assert.deepStrictEqual(bent.recovered, { state: 'pending', reason: 'the bundle does not match its receipt' });
+        } finally {
+            rig.close();
+        }
+    });
+
     done();
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -60,8 +60,9 @@ The clone and its refs go when a job ends, so an unfinished job's work would oth
 `patch` text, which cuts long diffs and cannot carry binary bytes. With `OPENVIBE_CODES_RECOVERY_DIR` set on the
 machine, a code job that ends without `ok` takes one more checkpoint (`handoff`) and writes it as a git bundle into that
 folder, on top of the commit the run started from. So does a job that ends `ok` whose work is neither published (its
-branch pushed) nor carried whole by its result: a binary file (the patch only says "Binary files … differ") or a patch
-cut to fit. Its bytes are kept, as a receipt or the clone held, until a later turn publishes them or finishes with a
+branch pushed) nor carried whole by its result: a binary file (the patch only says "Binary files … differ"), a patch
+cut to fit, or a text file with bytes UTF-8 cannot carry (Latin-1 `café`: git diffs it as text, but the result is JSON
+text, so the patch would hold U+FFFD; the result says `patch_lossy: true`). Its bytes are kept, as a receipt or the clone held, until a later turn publishes them or finishes with a
 result that can rebuild them; a finished job with a whole text patch, no change, or a pushed branch keeps nothing.
 
 The folder must outlive the job and be its owner's alone, or recovery is off for that job. It is never in the job's
@@ -84,7 +85,9 @@ If no receipt can be written or verified in a store that works, the clone itself
 `held/codes-held-<task>-<run>` (0700): copied there (a Link job's `/tmp` is a file system of its own), checked against
 the clone (the same commit, the same changes), and only then renamed into place, with the commit the task's work started
 from in `refs/codes/held/base`. The result is `{ state: 'pending', reason, held }` (`held` is a name, never a path). If
-it cannot be held either, the result is `off`. Nothing is pushed or sent anywhere; the folder's retention is the machine
+it cannot be held either, the result is `off`, unless the attempt picked up an earlier attempt's work (a receipt it
+restored, a held clone it took over): that work is still where it was found, so the result names it
+(`{ state: 'pending', reason, receipt }` or `held`) and the next attempt picks it up. Nothing is pushed or sent anywhere; the folder's retention is the machine
 owner's.
 
 The next attempt of a task whose work is held is told which clone (`recovery: { state: 'held', clone }`) and works in a
@@ -102,7 +105,9 @@ published with it, and saved with it, even when the attempt adds nothing of its 
 recovery off here, another task or repository) the attempt waits without running an agent and carries the same name on.
 The site sends `held` only for a result that names a held clone; a result that is `off`, or names neither a receipt nor
 a held clone, gives the next attempt, the engine's or the owner's Continue, the bounded diff as before, never a wait for
-work nothing can find. After an attempt that finished with nothing kept, nothing changes either; one that kept its work
+work nothing can find. After an attempt that finished with nothing kept, its whole diff carries the work on: the owner's
+Continue sends it, and so does the engine's own follow-up (a retry after the verifier rejected the goal, a wrap-up, a
+restart or a switch) when nothing else carries that work; a diff cut to fit or `patch_lossy` is never sent. One that kept its work
 (above) gives the owner's next turn the receipt or the held clone, which the job works from rather than the diff that
 lacks it.
 
@@ -117,3 +122,9 @@ receipt needs clean). An attempt that could not restore it carries the same rece
 task writes (a receipt relabelled to another task is refused), the clone is clean, on the receipt's base commit, and
 the bundle matches its receipt and holds exactly that ref; otherwise the job stops with `recovered: { state: 'pending', reason }` and overwrites
 nothing. A failed-turn repair still uses `restore(n)` in the same clone; that is a separate path.
+
+A receipt carries the agent's commits too, not only their files. Every checkpoint takes the agent's `HEAD` as a second
+parent when the chain does not already hold it, so the bundle includes the commits it made on top of the run's start,
+and the receipt names the last one (`head`). The restore checks that commit sits on `base` and is in the bundle, puts the
+files back, then moves the branch to `head`: the agent's commits are commits again, and what it had not committed is
+uncommitted again. What the attempt changed is still measured from `base`, so those commits are part of its work.

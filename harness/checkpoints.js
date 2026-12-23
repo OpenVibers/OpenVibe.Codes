@@ -49,6 +49,16 @@ function git(cwd, args, env = {}) {
     }
 }
 
+/** Whether commit `a` is `b` or one of its ancestors (git merge-base --is-ancestor); false when git cannot say. */
+function isAncestor(cwd, a, b) {
+    try {
+        execFileSync('git', ['merge-base', '--is-ancestor', a, b], {
+            cwd, timeout: 30_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo' }, stdio: ['ignore', 'ignore', 'ignore'],
+        });
+        return true;
+    } catch { return false; }
+}
+
 /** git with its standard output written into an open file (a bundle written to `-`), so the caller owns the file. */
 function gitInto(cwd, args, fd) {
     try {
@@ -157,15 +167,20 @@ function createCheckpoints({ cwd, task = 'task', run = 'run', maxTurns = MAX_TUR
             git(cwd, ['read-tree', 'HEAD'], env);
             git(cwd, ['add', '-A'], env);
             const tree = git(cwd, ['write-tree'], env).trim();
-            if (!entries.length && !base) base = head();
+            const tip = head();
+            if (!entries.length && !base) base = tip;
             const parent = entries.length ? entries[entries.length - 1].sha : base;
+            // W1-R01: the commits the agent made on top of the run's start are part of its work. The checkpoint takes
+            // the agent's HEAD as a second parent (unless the chain already holds it), so a receipt's bundle carries
+            // that history too, and restoring it puts the branch back on the agent's last commit.
+            const own = tip !== base && !isAncestor(cwd, tip, parent);
             const sha = git(cwd, [
                 '-c', 'user.name=OpenVibe.Codes', '-c', 'user.email=codes@openvibe.codes',
-                'commit-tree', tree, '-p', parent, '-m', `codes checkpoint ${n} ${label}`,
+                'commit-tree', tree, '-p', parent, ...(own ? ['-p', tip] : []), '-m', `codes checkpoint ${n} ${label}`,
             ]).trim();
             const ref = `${root}/${n}`;
             git(cwd, ['update-ref', ref, sha]);
-            const entry = { n, ref, sha, tree, label, at: new Date(now()).toISOString(), authored: [...pending] };
+            const entry = { n, ref, sha, tree, head: tip, label, at: new Date(now()).toISOString(), authored: [...pending] };
             pending.clear();
             entries.push(entry);
             return entry;
@@ -290,7 +305,10 @@ function createCheckpoints({ cwd, task = 'task', run = 'run', maxTurns = MAX_TUR
             fs.rmSync(part, { force: true });
         }
         const bytes = fs.readFileSync(full);
-        const receipt = { version: 1, task: String(task), run: String(run), n: entry.n, ref: entry.ref, sha: entry.sha, tree: entry.tree, base, file, bytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
+        // `head`: the agent's own last commit, when it made any on top of `base` (they are in the bundle, as the
+        // checkpoint's second parent); the restore puts the branch back on it.
+        const own = entry.head && entry.head !== base && isAncestor(cwd, base, entry.head) && isAncestor(cwd, entry.head, entry.sha) ? { head: entry.head } : {};
+        const receipt = { version: 1, task: String(task), run: String(run), n: entry.n, ref: entry.ref, sha: entry.sha, tree: entry.tree, base, ...own, file, bytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
         const checked = verifyReceipt(store, receipt);
         if (!checked.ok) throw Object.assign(new Error(`checkpoint: the receipt did not verify: ${checked.reason}`), { code: 'checkpoint.receipt' });
         return receipt;
@@ -316,7 +334,7 @@ function ownedBy(receipt, task) {
 /** Whether a receipt's bundle is still the one it names: the file in the store, its size and its sha256. */
 function verifyReceipt(store, receipt) {
     const r = receipt && typeof receipt === 'object' ? receipt : {};
-    if (r.version !== 1 || !HEX.test(String(r.sha)) || !HEX.test(String(r.tree)) || !HEX.test(String(r.base))
+    if (r.version !== 1 || !HEX.test(String(r.sha)) || !HEX.test(String(r.tree)) || !HEX.test(String(r.base)) || (r.head !== undefined && !HEX.test(String(r.head)))
         || !/^[A-Za-z0-9._-]{1,300}\.bundle$/.test(String(r.file)) || !String(r.ref).startsWith('refs/codes/checkpoints/')) return { ok: false, reason: 'malformed' };
     if (!store) return { ok: false, reason: 'no store' };
     // Only an owner-only store and file are trusted: anything another user could have written is not restored.
@@ -364,7 +382,15 @@ function restoreReceipt({ cwd, store, receipt, task }) {
         if (git(cwd, ['rev-parse', receipt.ref]).trim() !== receipt.sha || git(cwd, ['rev-parse', `${receipt.sha}^{tree}`]).trim() !== receipt.tree) {
             return { state: 'pending', reason: 'the bundle does not match its receipt' };
         }
+        // The agent's own commits come back as commits: its last one must sit on the receipt's base and be in the
+        // bundle (an ancestor of the checkpoint), or nothing is restored.
+        if (receipt.head !== undefined && !(isAncestor(cwd, receipt.base, receipt.head) && isAncestor(cwd, receipt.head, receipt.sha))) {
+            return { state: 'pending', reason: 'the bundle does not match its receipt' };
+        }
         git(cwd, ['read-tree', '--reset', '-u', receipt.sha]);
+        // The branch moves to the agent's last commit (the index and the files stay the checkpoint's), and the index
+        // then matches that commit: what the agent had not committed is uncommitted again.
+        if (receipt.head !== undefined) git(cwd, ['reset', '-q', '--soft', receipt.head]);
         git(cwd, ['reset', '-q']);
         return { state: 'restored', n: receipt.n, sha: receipt.sha };
     } catch {

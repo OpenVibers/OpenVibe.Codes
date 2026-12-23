@@ -107,6 +107,16 @@ function recoveryOf(result) {
     return clone ? { state: 'held', clone } : null;
 }
 
+/**
+ * The last attempt's diff, when it carries that attempt's work whole (against the branch the task started from), or
+ * null: never one cut to fit the result channel (it would not apply), nor one whose bytes its text could not carry
+ * (harness/job.js `patch_lossy`: it would apply, with U+FFFD where the person's bytes were).
+ */
+function wholePatchOf(result) {
+    const r = result && typeof result === 'object' && !Array.isArray(result) ? result : {};
+    return typeof r.patch === 'string' && r.patch && r.patch_truncated !== true && r.patch_lossy !== true ? r.patch : null;
+}
+
 /** The job's result document (harness/job.js) as codes.task@1's `result`, or undefined. */
 function presentResult(d) {
     if (!d || typeof d !== 'object' || Array.isArray(d)) return undefined;
@@ -1361,7 +1371,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         if (live) return { attempt: live, live: true, row };
         const text = note ? String(note).trim().slice(0, 4000) : '';
         const lastResult = asObject(row.result) || {};
-        const basePatch = typeof lastResult.patch === 'string' && lastResult.patch && !lastResult.patch_truncated ? lastResult.patch : null;
+        const basePatch = wholePatchOf(lastResult);
         const soFar = await conversationSoFar(row);
         const plan = agent
             ? {
@@ -1471,6 +1481,11 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
 
     function followUpArgs(row, plan) {
         const recovery = recoveryOf(asObject(row.result));
+        // The engine's own follow-ups (a continue after a rejected goal, a wrap-up, a restart, a switch) plan no diff of
+        // their own. When nothing else carries the last attempt's work on (no receipt, no held clone: a finished turn
+        // whose whole patch can rebuild it, so its job kept nothing, or recovery off on that machine), that diff does,
+        // as it does for the owner's Continue; otherwise the next attempt would start without the work it is told to keep.
+        const basePatch = plan.basePatch !== undefined ? plan.basePatch : (recovery ? null : wholePatchOf(asObject(row.result)));
         const args = parseArgs(JSON.stringify({
             repo: row.repo, ref: row.ref || null, prompt: plan.prompt || row.prompt,
             agent: plan.agent || null, permission: 'edit',
@@ -1484,7 +1499,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             // and a job runner from before W1-R01, which knows no `recovery`, still carries the earlier turns on from it.
             // A diff cut to fit the result channel would not apply, so it is not sent.
             ...(recovery ? { recovery } : {}),
-            ...(plan.basePatch ? { base_patch: plan.basePatch } : {}),
+            ...(basePatch ? { base_patch: basePatch } : {}),
             ...(row.push ? { push: { pull_request: !!row.pull_request } } : {}),
             ...(plan.session ? { resume: plan.session } : {}),
             ...(plan.attachments && plan.attachments.length ? { attachments: plan.attachments } : {}),
