@@ -9,6 +9,9 @@
  *
  *   node test/security-secrets.test.js
  */
+// Isolation first: a test home, NODE_ENV=test and no outside connections, before any Codes module (and so config's
+// .env) loads. helpers/boot installs it too, but only once it is required.
+require('./helpers/hermetic-server');
 const assert = require('assert');
 const appModule = require('../server/app');
 let capturedApp = null;
