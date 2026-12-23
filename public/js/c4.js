@@ -96,17 +96,23 @@
                 if (reason) reason.textContent = outcome.note || task.error || 'The task stopped before it was complete.';
             }
             const chip = detail.querySelector('.c4-task-heading > .c4-status');
+            if (chip && /^[a-z]+$/.test(String(task.state || ''))) chip.className = `c4-status c4-${task.state}`;
             // The words the page uses, not Run's own state id.
             if (chip) chip.textContent = ({ running: 'Running', queued: 'Queued', placed: 'On its way', done: 'Done', succeeded: 'Done', failed: "Didn't finish", cancelled: 'Stopped by you', expired: 'Expired' })[task.state] || task.state || 'Unknown';
-            if (label) label.textContent = ['succeeded', 'failed', 'cancelled', 'expired'].includes(task.state) ? 'This task has finished.' : 'Connecting to the live task…';
+            const ended = ['succeeded', 'failed', 'cancelled', 'expired'].includes(task.state);
+            if (label) label.textContent = ended ? 'This task has finished.' : 'Connecting to the live task…';
+            // Stop goes with the run: a finished task has nothing left to stop.
+            if (ended) detail.querySelectorAll('form[action$="/cancel"]').forEach((f) => { f.hidden = true; });
         };
-        if (detail) fetch(detail.dataset.taskApi, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+        // The task as the server has it; read on load and again when the stream ends, so the chip says how it ended.
+        const readTask = () => detail && fetch(detail.dataset.taskApi, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
             .then((response) => response.ok ? response.json() : null)
             .then((task) => {
                 if (!task) return;
                 (task.attempts || []).forEach(showAttempt);
                 updateOutcome(task);
             }).catch(() => {});
+        readTask();
         if (!window.EventSource) return;
         const outText = (line) => {
             const body = line && line.body;
@@ -142,7 +148,7 @@
         stream.addEventListener('attempt', (event) => {
             try { showAttempt(JSON.parse(event.data)); } catch { /* ignore malformed event */ }
         });
-        stream.addEventListener('end', () => { stream.close(); window.clearInterval(timer); if (title) title.textContent = 'Task finished'; });
+        stream.addEventListener('end', () => { stream.close(); window.clearInterval(timer); if (title) title.textContent = 'Task finished'; readTask(); });
         stream.addEventListener('error', () => {
             if (stream.readyState === EventSource.CLOSED) { stream.close(); window.clearInterval(timer); }
         });
