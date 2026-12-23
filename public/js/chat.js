@@ -434,6 +434,9 @@
                             if (wait > 8000) location.reload(); else setTimeout(() => swap(wait * 2), wait);
                             return;
                         }
+                        // A newer turn runs now (a hand-over): this page has neither it nor its stream, so it would say
+                        // Working with nothing live on it. The page is drawn again, which joins that turn's stream.
+                        if (doc.querySelector('[data-ovt-thread] > .ovt-turn[data-open]')) { location.reload(); return; }
                         OV.replace(id, fresh.outerHTML);
                         settle(doc);
                     })

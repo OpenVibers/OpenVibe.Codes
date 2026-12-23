@@ -5,11 +5,12 @@
 // finished; a page that moved on is left alone. Run against the real public/js/chat.js and public/js/c4.js.
 const assert = require('assert');
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const { parseHTML, DOMParser } = require('linkedom');
 const thread = require('openvibe-shared/thread');
 const kit = require('openvibe-shared/kit');
-const { check, done } = require('./helpers/boot');
+const { boot, check, done } = require('./helpers/boot');
 
 const CHAT = fs.readFileSync(path.join(__dirname, '../public/js/chat.js'), 'utf8');
 const C4 = fs.readFileSync(path.join(__dirname, '../public/js/c4.js'), 'utf8');
@@ -43,12 +44,14 @@ function browser(html, answers) {
         fire(type, data) { (this.on[type] || []).forEach((fn) => fn({ data: data == null ? '' : JSON.stringify(data) })); }
     }
     FakeEventSource.CLOSED = 2;
+    FakeEventSource.prototype.serverCloses = function () { this.readyState = 0; this.fire('error'); };   // the browser reconnects
     const fetched = [];
     const fetchStub = (url) => {
         fetched.push(String(url));
         const a = answers.shift();
         if (!a) return Promise.reject(new Error('no answer left'));
-        return Promise.resolve({ ok: true, text: async () => a, json: async () => JSON.parse(a) });
+        // An answer may be held back (a promise the test resolves later): a slow server.
+        return Promise.resolve(a).then((body) => ({ ok: true, text: async () => body, json: async () => JSON.parse(body) }));
     };
     const timers = [];
     const clock = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
@@ -71,6 +74,48 @@ function browser(html, answers) {
 const text = (doc, sel) => (doc.querySelector(sel) ? doc.querySelector(sel).textContent.trim() : null);
 
 (async () => {
+    // First, before any page below swaps the clock (linkedom's window writes its timers through to the global one).
+    await check('the real stream the pages read: a task that ends closes it, with no "end" event', async () => {
+        let n = 0;
+        const run = {
+            enabled: true,
+            async submit() { n++; return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J${String(n).padStart(2, '0')}`, state: 'queued' }; },
+            async read(jobId) { return { id: jobId, state: 'queued' }; },
+            async cancel(jobId) { return { id: jobId, state: 'cancelled' }; },
+            async streamUrl() { throw new Error('not used'); },
+        };
+        const t = await boot({ run });
+        try {
+            const db = t.ctx.store.db;
+            const ada = t.network.addUser('ada');
+            const actor = t.network.mintService('svc:actor', 'openvibe.codes', ['codes.task.start', 'codes.task.read']);
+            // Ada ran a task before, so Codes knows her project.
+            await db.exec(`INSERT INTO run_tasks (id, subject, project_id, job_id, repo, prompt, state, created_at, updated_at)
+                VALUES ('tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2T1', $1, 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', 'job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J00', 'https://github.com/a/b', 'by hand', 'succeeded', 1, 2)`, [ada.subject]);
+            const h = { Authorization: `Bearer ${actor}`, 'X-OV-Subject': ada.subject };
+            // Node's http, not fetch: the pages below swap the global clock, which a kept-alive fetch socket would use.
+            const ask = (method, p, body) => new Promise((resolve, reject) => {
+                const req = http.request(`${t.base}${p}`, { method, agent: false, headers: { ...h, Accept: body ? 'application/json' : 'text/event-stream', ...(body ? { 'Content-Type': 'application/json' } : {}) } }, (res) => {
+                    let text = '';
+                    res.setEncoding('utf8');
+                    res.on('data', (c) => { text += c; });
+                    res.on('end', () => resolve({ status: res.statusCode, text }));
+                });
+                req.setTimeout(15000, () => req.destroy(new Error('the stream did not end')));
+                req.on('error', reject);
+                req.end(body ? JSON.stringify(body) : undefined);
+            });
+            const started = await ask('POST', '/api/v1/tasks', { repo: 'https://github.com/octocat/Hello-World', prompt: 'Fix the footer.', idempotency_key: 'act_end1' });
+            const id = JSON.parse(started.text).task.id;
+            const row = await db.one('SELECT * FROM run_tasks WHERE id = $1', [id]);
+            await t.ctx.tasks.applyEvent(row, { state: 'succeeded', job: { id: row.job_id, state: 'succeeded', result: { ok: true, summary: 'done', files: [], log: [{ t: 'done', ok: true, text: 'done' }] }, error: null } });
+            await t.ctx.tasks.afterEnd(id);
+            const res = await ask('GET', `/api/v1/tasks/${id}/events`);   // it returns: the server closed the stream
+            assert.strictEqual(res.status, 200);
+            assert.ok(/event: attempt/.test(res.text), res.text.slice(0, 300));
+            assert.ok(!/^event: end$/m.test(res.text), 'no "end" event: the close is the only end a page sees');
+        } finally { await t.close(); }
+    });
     await check('a turn the server has finished: the head, the rail, the panel and the composer all stop saying Working', async () => {
         const b = browser(TASK_PAGE('t1', { live: true }), [TASK_PAGE('t1', { live: true }), TASK_PAGE('t1', { live: false })]);
         b.run(KIT); b.run(CHAT);
@@ -144,24 +189,75 @@ const text = (doc, sel) => (doc.querySelector(sel) ? doc.querySelector(sel).text
         assert.strictEqual(b.reloads.length, 0);
     });
 
-    await check('the run page: the stream\u2019s end reads the task again, so the chip says Done and Stop goes', async () => {
-        const detail = '<section class="c4-card c4-task-detail" data-task-api="/api/v1/tasks/t1" data-retry-url="/run" data-switch-url="/run">'
-            + '<div class="c4-task-heading"><h1 class="c4-brief">Fix the footer</h1><span class="c4-status c4-running">Running</span></div>'
-            + '<section id="live" class="c4-panel"><div id="live-content" data-c4-stream="/api/v1/tasks/t1/events" data-live="true"><p data-live-label>Connecting to the live task…</p><ol data-c4-attempts></ol><pre data-task-log hidden></pre></div></section>'
-            + '<div class="c4-actions"><form method="post" action="/run/tasks/t1/cancel"><button class="c4-button">Stop task</button></form></div></section>';
-        const b = browser(detail, [JSON.stringify({ id: 't1', state: 'running', attempts: [] }), JSON.stringify({ id: 't1', state: 'succeeded', attempts: [{ n: 1, agent: 'claude-code', state: 'done' }] })]);
+    await check('a hand-over: the turn ended but a newer one runs, so the page is drawn again (it joins that stream), never Working with nothing live', async () => {
+        const handed = TASK_PAGE('t1', { live: true }).replace(/<li class="ovt-turn[^>]*data-turn="a1"[\s\S]*?<\/li>\s*(?=<\/ol>|<li class="ovt-turn|<\/ul>)/, () => {
+            const two = thread.turn({ id: 'a2', open: true, state: 'running', you: {}, reply: '', attrs: { 'data-attempt': 2 } });
+            return thread.turn({ id: 'a1', open: false, you: { text: 'Fix the footer' }, reply: '<div class="ovt-answer" data-ovt-answer><p>Handed over.</p></div>', attrs: { 'data-attempt': 1 } }) + two;
+        });
+        assert.ok(/data-turn="a2"[^>]*data-open|data-open[^>]*data-turn="a2"/.test(handed) && !/data-turn="a1"[^>]*data-open|data-open[^>]*data-turn="a1"/.test(handed), 'the server draws a1 finished and a2 open');
+        const b = browser(TASK_PAGE('t1', { live: true }), [handed]);
+        b.run(KIT); b.run(CHAT);
+        b.timers.splice(0);
+        b.streams[0].fire('attempt', { type: 'attempt_ended', attempt_n: 1, state: 'failed' });
+        await b.tick();
+        assert.strictEqual(b.reloads.length, 1, 'the page is drawn again, with the newer turn and its stream');
+    });
+
+    const C4_DETAIL = '<section class="c4-card c4-task-detail" data-task-api="/api/v1/tasks/t1" data-retry-url="/run" data-switch-url="/run">'
+        + '<div class="c4-task-heading"><h1 class="c4-brief">Fix the footer</h1><span class="c4-status c4-running">Running</span></div>'
+        + '<button class="c4-progress-toggle" type="button"><span data-progress-title>Working on your task</span></button>'
+        + '<section id="live" class="c4-panel"><div id="live-content" data-c4-stream="/api/v1/tasks/t1/events" data-live="true"><p data-live-label>Connecting to the live task…</p><ol data-c4-attempts></ol><pre data-task-log hidden></pre></div></section>'
+        + '<div class="c4-actions"><form method="post" action="/run/tasks/t1/cancel"><button class="c4-button">Stop task</button></form></div></section>';
+    const task = (state, attempts = []) => JSON.stringify({ id: 't1', state, attempts });
+
+    await check('the run page: the server closing the stream (its only end) reads the task again, so the chip says Done and Stop goes', async () => {
+        const b = browser(C4_DETAIL, [task('running'), task('succeeded', [{ n: 1, agent: 'claude-code', state: 'done' }])]);
         b.run(C4);
         await b.settle(); await b.settle();
         const chip = b.document.querySelector('.c4-status');
         assert.strictEqual(chip.textContent, 'Running', 'on load: the task as the server has it');
         assert.ok(!b.document.querySelector('form[action$="/cancel"]').hidden);
-        b.streams[0].fire('end');
+        b.streams[0].serverCloses();
         await b.settle(); await b.settle();
-        assert.strictEqual(b.fetched.length, 2, 'the end reads the task again');
+        assert.strictEqual(b.fetched.length, 2, 'the close reads the task again');
         assert.strictEqual(chip.textContent, 'Done');
         assert.ok(chip.classList.contains('c4-succeeded') && !chip.classList.contains('c4-running'), 'with the finished tone');
         assert.ok(b.document.querySelector('form[action$="/cancel"]').hidden, 'a finished task has nothing to stop');
         assert.strictEqual(text(b.document, '[data-live-label]'), 'This task has finished.');
+        assert.strictEqual(text(b.document, '[data-progress-title]'), 'Task finished');
+        assert.ok(b.streams[0].closed, 'and it stops reconnecting to a task that has ended');
     });
+
+    await check('the run page: an answer that comes late never lands over a newer one', async () => {
+        let slow;
+        const held = new Promise((resolve) => { slow = resolve; });
+        const b = browser(C4_DETAIL, [held, task('succeeded'), task('succeeded')]);
+        b.run(C4);
+        // The read on load is slow; the stream ends meanwhile.
+        b.streams[0].fire('end');
+        b.streams[0].serverCloses();
+        await b.settle(); await b.settle();
+        assert.strictEqual(b.fetched.length, 1, 'one read at a time');
+        slow(task('running'));
+        await b.settle(); await b.settle(); await b.settle(); await b.settle();
+        assert.strictEqual(b.fetched.length, 2, 'then the one the end asked for');
+        assert.strictEqual(b.document.querySelector('.c4-status').textContent, 'Done', 'the newest answer stands');
+        assert.ok(b.document.querySelector('form[action$="/cancel"]').hidden);
+    });
+
+    await check('the run page: a hand-over that runs again brings Stop back, and the open stream is kept for it', async () => {
+        const b = browser(C4_DETAIL, [task('running'), task('failed'), task('running')]);
+        b.run(C4);
+        await b.settle(); await b.settle();
+        b.streams[0].fire('attempt', { type: 'attempt_ended', attempt_n: 1, state: 'failed' });
+        await b.settle(); await b.settle();
+        assert.ok(b.document.querySelector('form[action$="/cancel"]').hidden, 'between attempts: nothing runs');
+        assert.ok(!b.streams[0].closed, 'the server is still deciding: the stream stays open');
+        b.streams[0].fire('attempt', { type: 'attempt_started', attempt_n: 2 });
+        await b.settle(); await b.settle();
+        assert.strictEqual(b.document.querySelector('.c4-status').textContent, 'Running');
+        assert.ok(!b.document.querySelector('form[action$="/cancel"]').hidden, 'Stop is back');
+    });
+
     done();
 })().catch((e) => { console.error(e); process.exit(1); });

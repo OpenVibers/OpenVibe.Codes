@@ -101,17 +101,28 @@
             if (chip) chip.textContent = ({ running: 'Running', queued: 'Queued', placed: 'On its way', done: 'Done', succeeded: 'Done', failed: "Didn't finish", cancelled: 'Stopped by you', expired: 'Expired' })[task.state] || task.state || 'Unknown';
             const ended = ['succeeded', 'failed', 'cancelled', 'expired'].includes(task.state);
             if (label) label.textContent = ended ? 'This task has finished.' : 'Connecting to the live task…';
-            // Stop goes with the run: a finished task has nothing left to stop.
-            if (ended) detail.querySelectorAll('form[action$="/cancel"]').forEach((f) => { f.hidden = true; });
+            // Stop goes with the run: a finished task has nothing left to stop (and a hand-over that runs again has).
+            detail.querySelectorAll('form[action$="/cancel"]').forEach((f) => { f.hidden = ended; });
+            return ended;
         };
-        // The task as the server has it; read on load and again when the stream ends, so the chip says how it ended.
-        const readTask = () => detail && fetch(detail.dataset.taskApi, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
-            .then((response) => response.ok ? response.json() : null)
-            .then((task) => {
-                if (!task) return;
-                (task.attempts || []).forEach(showAttempt);
-                updateOutcome(task);
-            }).catch(() => {});
+        // The task as the server has it: read on load and again at each cue that it may have ended (an attempt that
+        // starts or ends, the stream closing), so the chip says how it ended. One read at a time: a cue that comes while
+        // one is on its way asks for one more after it, so an older answer never lands after a newer one.
+        let reading = false, again = false;
+        let onEnded = () => {};
+        const readTask = () => {
+            if (!detail) return;
+            if (reading) { again = true; return; }
+            reading = true;
+            fetch(detail.dataset.taskApi, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+                .then((response) => response.ok ? response.json() : null)
+                .then((task) => {
+                    if (!task) return;
+                    (task.attempts || []).forEach(showAttempt);
+                    if (updateOutcome(task)) onEnded();
+                }).catch(() => {})
+                .then(() => { reading = false; if (again) { again = false; readTask(); } });
+        };
         readTask();
         if (!window.EventSource) return;
         const outText = (line) => {
@@ -145,12 +156,28 @@
             if (stepsNode) stepsNode.textContent = String(steps) + (steps === 1 ? ' step' : ' steps');
             if (title) title.textContent = text.split(/\s+/).slice(0, 12).join(' ');
         });
+        // The server ends this stream by closing it (it sends no "end" event) once the task has ended and its outcome is
+        // known; the browser then reconnects. So a close is the cue: read the task, and once the task API says it has
+        // ended, stop listening. An attempt that starts or ends is read too (a hand-over runs again, Stop comes back);
+        // while the stream is still open the server is still deciding, so it stays open.
+        let closedByServer = false;
+        const finished = () => {
+            if (!closedByServer) return;
+            stream.close();
+            window.clearInterval(timer);
+            if (title) title.textContent = 'Task finished';
+        };
+        onEnded = finished;
+        stream.addEventListener('open', () => { closedByServer = false; });
         stream.addEventListener('attempt', (event) => {
             try { showAttempt(JSON.parse(event.data)); } catch { /* ignore malformed event */ }
+            readTask();
         });
-        stream.addEventListener('end', () => { stream.close(); window.clearInterval(timer); if (title) title.textContent = 'Task finished'; readTask(); });
+        stream.addEventListener('end', () => { closedByServer = true; readTask(); });
         stream.addEventListener('error', () => {
+            closedByServer = true;
             if (stream.readyState === EventSource.CLOSED) { stream.close(); window.clearInterval(timer); }
+            readTask();
         });
     });
     // The conductor's start form: the folders this machine has worked in, and a model picked from the ones the plan
