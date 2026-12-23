@@ -15,8 +15,8 @@ const { measure, check, format } = require('openvibe-shared/perf-budget');
 // 2026-11-08: openvibe-shared v4.150.0; CI measured JS 371.1 KB raw / 88.8 KB brotli.
 // 2026-11-08: openvibe-shared v4.149.0; CI measured JS 370.2 KB raw / 88.6 KB brotli.
 const BUDGETS = {
-    htmlRawKB: 55, // 55 openvibe-shared v4.422.0 (2026-12-13: measured 54.6, raised by pin-bump from 51.5); 51.5 openvibe-shared v4.405.0 (2026-12-11: measured 51.5, raised by pin-bump from 51); 51 with the twenty-three ACP agents of runner 0.18.0 (2026-11-29: CI measured 50.2; the home lists every harness); 49.5 openvibe-shared v4.345.0 (2026-11-28: measured 49.3, raised by pin-bump from 49); 49 openvibe-shared v4.336.0 (2026-11-21: measured 48.8, raised by pin-bump from 48); 48 with the sixteen ACP agents the catalogue holds (2026-11-15: CI measured 47.5; the home lists every harness); 45.5 openvibe-shared v4.249.0 (2026-11-14: measured 45.5, raised by pin-bump from 45); 45 openvibe-shared v4.248.0 (2026-11-14: measured 44.9, raised by pin-bump from 42); 40.4 with the ten harnesses the catalogue holds (2026-10-30: MiniMax Code and Claude Code on another provider joined it, and the home lists every one); 35.7 with the Part of OpenVibe section (Shared 4.13, 2026-10-26); 31.5 with the home's quick start, OpenVibe Git and six FAQs with their FAQPage JSON-LD (2026-10-22; in production the forge's eight repositories add about 2.5); measured 27.0 (fresh database; the showcase home, 2026-09-29: sections + six inline ring icons)
-    htmlBrotliKB: 11.5, // 11.5 openvibe-shared v4.422.0 (2026-12-13: measured 11.3, raised by pin-bump from 11); 9.2 openvibe-shared 4.15 footer: the compact footer opens into the whole one, and the pulse line; 7.7 with those sections (2026-10-22); 6.7
+    htmlRawKB: 59, // 59 openvibe-shared v4.492.0 (2026-12-23: measured 58.8, raised by pin-bump from 58); 58 openvibe-shared v4.479.0 (2026-12-21: measured 57.6, raised by pin-bump from 55); 55 openvibe-shared v4.422.0 (2026-12-13: measured 54.6, raised by pin-bump from 51.5); 51.5 openvibe-shared v4.405.0 (2026-12-11: measured 51.5, raised by pin-bump from 51); 51 with the twenty-three ACP agents of runner 0.18.0 (2026-11-29: CI measured 50.2; the home lists every harness); 49.5 openvibe-shared v4.345.0 (2026-11-28: measured 49.3, raised by pin-bump from 49); 49 openvibe-shared v4.336.0 (2026-11-21: measured 48.8, raised by pin-bump from 48); 48 with the sixteen ACP agents the catalogue holds (2026-11-15: CI measured 47.5; the home lists every harness); 45.5 openvibe-shared v4.249.0 (2026-11-14: measured 45.5, raised by pin-bump from 45); 45 openvibe-shared v4.248.0 (2026-11-14: measured 44.9, raised by pin-bump from 42); 40.4 with the ten harnesses the catalogue holds (2026-10-30: MiniMax Code and Claude Code on another provider joined it, and the home lists every one); 35.7 with the Part of OpenVibe section (Shared 4.13, 2026-10-26); 31.5 with the home's quick start, OpenVibe Git and six FAQs with their FAQPage JSON-LD (2026-10-22; in production the forge's eight repositories add about 2.5); measured 27.0 (fresh database; the showcase home, 2026-09-29: sections + six inline ring icons)
+    htmlBrotliKB: 12.5, // 12.5 openvibe-shared v4.492.0 (2026-12-23: measured 12.1, raised by pin-bump from 12); 12 openvibe-shared v4.479.0 (2026-12-21: measured 11.8, raised by pin-bump from 11.5); 11.5 openvibe-shared v4.422.0 (2026-12-13: measured 11.3, raised by pin-bump from 11); 9.2 openvibe-shared 4.15 footer: the compact footer opens into the whole one, and the pulse line; 7.7 with those sections (2026-10-22); 6.7
     jsFiles: 6,   // C4 adds the live task stream client to the shared theme, navbar, footer and boost scripts.
     jsRawKB: 411.5, // 2026-11-10: openvibe-shared 4.197.0 (the menu's row of places, the You tab's row, the Sign in mark, the tooltip)
     jsBrotliKB: 98.5, // 2026-11-11: openvibe-shared 4.190.0 (the site name's dropdown, the footer's online strip, the balances pill); 94.2: measured 94.1 KB brotli with openvibe-shared 4.186.0 (2026-11-10: the mark's Working and Thinking states, the Dock and the menu as one sheet, bare controls styled by the loader); 94: measured 92 with openvibe-shared 4.163.0, plus room for 4.162.0–4.163.0, 2026-11-09
@@ -34,16 +34,22 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-budget-'));
     const pgliteDir = path.join(dir, 'pglite');
     const port = await freePort();
-    const child = spawn(process.execPath, [path.join(__dirname, '..', 'server', 'index.js')], {
+    const child = spawn(process.execPath, ['--require', require.resolve('./helpers/hermetic-server'), path.join(__dirname, '..', 'server', 'index.js')], {
         cwd: path.join(__dirname, '..'),
+        // Do not inherit developer URL, key, database, or IndexNow settings.
         env: {
-            ...process.env, PORT: String(port), HOST: '127.0.0.1', NODE_ENV: 'test',
-            DATABASE_URL: '', DATABASE_DIRECT_URL: '', VALKEY_URL: '', CODES_PGLITE_DIR: pgliteDir,
+            PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+            TMPDIR: dir, TEMP: dir, TMP: dir,
+            PORT: String(port), HOST: '127.0.0.1', NODE_ENV: 'test', CODES_PGLITE_DIR: pgliteDir,
         },
         stdio: ['ignore', 'ignore', 'pipe'],
     });
-    let stderr = '';
-    child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-2000); });
+    let stderr = '', outside = false;
+    const closed = new Promise((resolve) => child.once('close', resolve));
+    child.stderr.on('data', (d) => {
+        stderr = (stderr + d).slice(-2000);
+        outside ||= stderr.includes('Non-loopback Codes test connection refused before dial:');
+    });
     const base = `http://127.0.0.1:${port}`;
     try {
         let up = false;
@@ -60,6 +66,13 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         console.log('perf budget: all checks passed');
     } finally {
         child.kill();
-        fs.rmSync(dir, { recursive: true, force: true });
+        const kill = setTimeout(() => child.kill('SIGKILL'), 6000);
+        try {
+            await closed;
+            assert.ok(!outside, 'the budget server attempted an outside connection:\n' + stderr);
+        } finally {
+            clearTimeout(kill);
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
     }
 })().catch((err) => { console.error(err); process.exitCode = 1; });

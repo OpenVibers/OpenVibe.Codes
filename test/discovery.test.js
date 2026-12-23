@@ -165,13 +165,20 @@ const PRIVATE = ['/projects', '/staff', '/auth/', '/oauth/test-callback'];
             }
         });
         await check('Markdown negotiation uses complete public text, including run and skills', async () => {
-            for (const [path, expected] of [['/start', 'Permission levels'], ['/run', 'Run coding agents locally, started from any browser'], ['/skills', 'The gallery']]) {
+            for (const [path, expected] of [['/start', 'Permission levels'], ['/run', 'Run AI Coding Tasks on Your Own Machine'], ['/skills', 'The gallery']]) {
                 const r = await t.get(path, { headers: { Accept: 'text/markdown' } });
                 assert.equal(r.status, 200);
                 assert.match(r.headers.get('content-type'), /^text\/markdown/);
                 assert.ok(r.text.includes(expected), path);
                 assert.ok(!r.text.includes('<html'), path);
             }
+            // The guest /run twin carries the actual guest body, not just the metadata header: the H1-derived
+            // heading (bare, without the site suffix the frontmatter header carries) and the lead paragraph.
+            // Removing the guest H1 or lead must fail here even though the title phrase still repeats above.
+            const runMd = await t.get('/run', { headers: { Accept: 'text/markdown' } });
+            assert.ok(runMd.text.includes('\n# Run AI Coding Tasks on Your Own Machine\n'), 'run twin carries the guest H1 heading');
+            assert.ok(runMd.text.includes('Start a task from any browser, your phone included'), 'run twin carries the guest lead paragraph');
+            assert.ok(runMd.text.includes('Sign in to start'), 'run twin carries the guest sign-in call');
             const full = await t.get('/llms-full.txt');
             assert.ok(full.text.includes('Permission levels') && full.text.includes('Where runs are kept'));
         });
