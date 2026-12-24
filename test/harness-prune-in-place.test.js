@@ -131,6 +131,52 @@ function fakeProc(root, { exe = '/usr/bin/node', cwd = '/srv', cmdline = [] }) {
         fs.rmSync(other.root, { recursive: true, force: true });
     });
 
+    await check('a job that renamed itself "claude" (as Claude Code does) keeps the copy and the older versions; the person\'s own does not', async () => {
+        const s = setup();
+        // Claude Code (npm, Node) sets process.title = "claude": /proc then shows only that name, node and the job's folder.
+        fs.writeFileSync(path.join(s.copy, 'agent.js'), `#!/usr/bin/env node
+process.title = 'claude';
+process.stdout.write('ready\\n');
+process.stdin.resume();
+process.stdin.on('end', () => process.exit(0));
+`, { mode: 0o755 });
+        fs.rmSync(s.link);
+        fs.symlinkSync('../lib/node_modules/@anthropic-ai/claude-code/agent.js', s.link);
+        const work = fs.mkdtempSync(path.join(s.root, 'work-'));
+        const start = (env) => new Promise((resolve, reject) => {
+            const c = spawn('claude', [], { cwd: work, env, stdio: ['pipe', 'pipe', 'inherit'] });
+            c.once('error', reject);
+            c.stdout.once('data', () => resolve(c));
+        });
+        const stop = (c) => new Promise((resolve) => { c.once('exit', resolve); c.stdin.end(); });
+        const nodeDir = path.dirname(process.execPath);
+        // A job the runner started through tools/bin/claude while the link still ran the copy.
+        const job = await start({ ...s.env, PATH: `${s.env.PATH}:${nodeDir}` });
+        try {
+            const argv = fs.readFileSync(`/proc/${job.pid}/cmdline`, 'utf8').split('\0');
+            assert.equal(argv[0], 'claude', 'the title hides the path it was started by');
+            assert.ok(!argv.some((a) => a.startsWith(s.tools)), JSON.stringify(argv));
+            assert.equal(provision.upgrade('claude-code', s.env, { to: '1.5.0' }).ok, true);
+            upgraded(s);
+            const r = row(provision.prune(s.env));
+            assert.equal(r.in_place.removed, false, JSON.stringify(r));
+            assert.equal(r.in_place.why, `a job started through claude is still running (pid ${job.pid}): try again when it ends`);
+            assert.deepEqual(r.removed, [], 'the older side-by-side version stays too');
+            assert.ok(fs.existsSync(path.join(s.copy, 'agent.js')) && fs.existsSync(path.join(s.store, '1.5.0')));
+        } finally { await stop(job); }
+
+        // The person's own claude, named the same but with no tools/bin on its PATH, does not hold anything.
+        const mine = spawn(process.execPath, [path.join(s.copy, 'agent.js')], { cwd: work, env: { PATH: `${nodeDir}:/usr/bin:/bin`, HOME: s.root }, stdio: ['pipe', 'pipe', 'inherit'] });
+        await new Promise((resolve) => mine.stdout.once('data', resolve));
+        try {
+            assert.equal(fs.readFileSync(`/proc/${mine.pid}/cmdline`, 'utf8').split('\0')[0], 'claude');
+            const r = row(provision.prune(s.env));
+            assert.deepEqual([r.removed, r.in_place.removed], [['1.5.0'], true], JSON.stringify(r));
+        } finally { await stop(mine); }
+        assert.equal(runs(s.link), '2.0.0 (Claude Code)');
+        fs.rmSync(s.root, { recursive: true, force: true });
+    });
+
     await check('the link moved while it was being removed: the copy is put back; two prunes at once remove it once', async () => {
         const s = setup();
         upgraded(s);

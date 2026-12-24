@@ -378,7 +378,8 @@ function versions(id, env = process.env, { latest = false, spawn = spawnSync, ca
  * Which versions of a store running processes use, read from /proc: a process whose program, working folder, command
  * line or mapped files lie in tools/versions/<package>/<version> uses that version. One started through the link
  * (tools/bin/<bin>, as a job's agent is) runs whichever version the link named when it began, which cannot be told
- * afterwards, so it counts as using them all. `placed` lists the processes with a path inside `inPlace` (an older
+ * afterwards, so it counts as using them all, as does one named just <bin> whose PATH lists tools/bin (a Node CLI that
+ * set its process title, which hides which copy it runs). `placed` lists the processes with a path inside `inPlace` (an older
  * runner's in-place copy). Null where there is no /proc to read.
  */
 function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
@@ -389,6 +390,7 @@ function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
     const binDir = path.join(absTools(env), 'bin');
     const links = new Set([path.join(binDir, r.bin)]);
     try { links.add(path.join(fs.realpathSync(binDir), r.bin)); } catch { /* not there yet */ }
+    const binDirs = new Set([...links].map((l) => path.dirname(l)));
     const placedDirs = [];
     if (inPlace) {
         placedDirs.push(inPlace);
@@ -401,7 +403,18 @@ function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
     for (const pid of pids) {
         const dir = path.join(procRoot, pid);
         const paths = [read(() => fs.readlinkSync(path.join(dir, 'exe'))), read(() => fs.readlinkSync(path.join(dir, 'cwd')))];
-        for (const arg of String(read(() => fs.readFileSync(path.join(dir, 'cmdline'), 'utf8')) || '').split('\0')) paths.push(arg);
+        const argv = String(read(() => fs.readFileSync(path.join(dir, 'cmdline'), 'utf8')) || '').split('\0');
+        for (const arg of argv) paths.push(arg);
+        // A Node CLI that sets process.title (Claude Code names itself "claude") leaves neither its path in cmdline nor
+        // its files in exe or maps: only the bare command name. One whose PATH lists this runner's tools/bin (or whose
+        // env cannot be read) may run any copy, so it counts as started through the link.
+        if (argv[0] === r.bin && !viaLink.includes(pid)) {
+            const envOf = read(() => fs.readFileSync(path.join(dir, 'environ'), 'utf8'));
+            const at = read(() => fs.readlinkSync(path.join(dir, 'cwd'))) || '/';
+            const onPath = envOf === null || envOf.split('\0').some((kv) => kv.startsWith('PATH=')
+                && kv.slice(5).split(path.delimiter).some((p) => p && binDirs.has(path.resolve(at, p))));
+            if (onPath) viaLink.push(pid);
+        }
         for (const line of String(read(() => fs.readFileSync(path.join(dir, 'maps'), 'utf8')) || '').split('\n')) {
             const at = line.indexOf('/');
             if (at >= 0) paths.push(line.slice(at).replace(/ \(deleted\)$/, ''));
