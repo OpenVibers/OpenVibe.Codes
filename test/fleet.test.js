@@ -212,24 +212,22 @@ const answer = (doc) => ({ ok: true, status: 200, json: async () => doc });
 
         await check('a last job that cannot be written is a log line: the attempt still ends, and so does the caller\'s transaction', async () => {
             const warned = [];
-            const attempts = createAttempts({ store, log: { warn: (m) => warned.push(String(m)) }, harnesses: { get: () => null } });
+            // The write fails the way a real one does: PostgreSQL refuses the statement inside the caller's transaction
+            // (the table it names is not there). The test role does not own the tables (test:pg), so the statement is
+            // sent to a missing table rather than the real one renamed away.
+            const failing = { ...store, db: { ...store.db, exec: (q, v) => store.db.exec(typeof q === 'string' && /INSERT INTO codes_machine_last_jobs\b/.test(q) ? q.replace(/INSERT INTO codes_machine_last_jobs\b/, 'INSERT INTO codes_machine_last_jobs_missing') : q, v) } };
+            const attempts = createAttempts({ store: failing, log: { warn: (m) => warned.push(String(m)) }, harnesses: { get: () => null } });
             const task = 'tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2D4';
             await store.db.exec(`INSERT INTO run_tasks (id, subject, project_id, repo, prompt, agent, state, machine, created_at, updated_at)
                 VALUES ($1, $2, 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', 'https://github.com/a/b', 'fix it', 'codex', 'running', 'dev_ada_laptop', 1, 2)`, [task, SUBJECT]);
             await store.db.exec(`INSERT INTO codes_attempts (id, task_id, n, agent, machine, job_id, state)
                 VALUES ('att_D4', $1, 1, 'codex', 'dev_ada_laptop', 'job_D', 'running')`, [task]);
-            // The write fails the way a real one does: the table is not there.
-            await store.db.exec('ALTER TABLE codes_machine_last_jobs RENAME TO codes_machine_last_jobs_away');
-            try {
-                // As recordState calls it: inside a transaction that writes the task after the attempt.
-                await store.tx(async () => {
-                    const row = await attempts.end('att_D4', { state: 'done', finished_at: '2026-10-30T11:50:00Z' });
-                    assert.equal(row.state, 'done');
-                    await store.db.exec("UPDATE run_tasks SET state = 'succeeded' WHERE id = $1", [task]);
-                });
-            } finally {
-                await store.db.exec('ALTER TABLE codes_machine_last_jobs_away RENAME TO codes_machine_last_jobs');
-            }
+            // As recordState calls it: inside a transaction that writes the task after the attempt.
+            await store.tx(async () => {
+                const row = await attempts.end('att_D4', { state: 'done', finished_at: '2026-10-30T11:50:00Z' });
+                assert.equal(row.state, 'done');
+                await store.db.exec("UPDATE run_tasks SET state = 'succeeded' WHERE id = $1", [task]);
+            });
             assert.equal((await store.db.one("SELECT state FROM codes_attempts WHERE id = 'att_D4'")).state, 'done', 'the attempt ended');
             assert.equal((await store.db.one('SELECT state FROM run_tasks WHERE id = $1', [task])).state, 'succeeded', 'the transaction was not aborted');
             assert.equal(warned.length, 1, warned.join('\n'));
