@@ -444,9 +444,12 @@ function heldVersions(store, procRoot) {
     let names;
     try { names = fs.readdirSync(dir); } catch (e) { out.unreadable = e.code !== 'ENOENT'; return out; }
     for (const n of names.filter((x) => HOLD_NAME.test(x))) {
+        // A hold that cannot be read (one left empty by a crash) still names its job's pid: once that job has ended it
+        // held nothing and is cleared, as a readable one is; while that pid runs it keeps every version.
+        const unusable = () => { if (procStart(procRoot, n.split('-')[0]) === '') out.stale.push(path.join(dir, n)); else out.unreadable = true; };
         let h;
-        try { h = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') out.unreadable = true; continue; }
-        if (!h || !VERSION_RE.test(String(h.version)) || !Number.isInteger(h.pid) || h.pid <= 0) { out.unreadable = true; continue; }
+        try { h = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') unusable(); continue; }
+        if (!h || !VERSION_RE.test(String(h.version)) || !Number.isInteger(h.pid) || h.pid <= 0) { unusable(); continue; }
         const now = procStart(procRoot, h.pid);
         if (now === '' || (now && h.start && now !== h.start)) { out.stale.push(path.join(dir, n)); continue; }
         out.held.set(h.version, [...(out.held.get(h.version) || []), String(h.pid)]);
@@ -527,7 +530,8 @@ function prune(env = process.env, { ids = null, procRoot = '/proc', log = () => 
         if (!old.length && !left) continue;
         const inUse = versionsInUse(r, env, { procRoot, inPlace: left && left.dir });
         if (!inUse) return { ok: false, error: 'the running jobs cannot be seen here (no /proc): nothing was removed' };
-        for (const f of inUse.stale) fs.rmSync(f, { force: true });
+        // A hold of an ended job counts for nothing whether or not it can be cleared (a .held this user cannot write).
+        for (const f of inUse.stale) { try { fs.rmSync(f, { force: true }); } catch { /* cleared by a later prune */ } }
         const row = { id, removed: [], kept: [] };
         for (const v of old) {
             if (inUse.viaLink.length) { row.kept.push({ version: v, why: `a job started through ${r.bin} is still running (pid ${inUse.viaLink.join(', ')}): try again when it ends` }); continue; }

@@ -126,6 +126,34 @@ chmod +x "$prefix/bin/claude"
         fs.rmSync(root, { recursive: true, force: true });
     });
 
+    await check('an unreadable hold of an ended job is cleared, and one that cannot be cleared does not stop prune', async () => {
+        const { root, up, store, row, holds } = setup();
+        up('2.0.0');
+        const held = path.join(store, '.held');
+        fs.mkdirSync(held);
+        const ended = await new Promise((resolve) => { const c = require('node:child_process').spawn('true'); c.once('exit', () => resolve(c.pid)); });
+        // A crash after the rename can leave a hold empty: its name still says whose it was.
+        fs.writeFileSync(path.join(held, `${ended}-dddddddddddd.json`), '');
+        const r = row();
+        assert.deepEqual(r.removed, ['1.10.0', '1.9.0', '1.0.0'], JSON.stringify(r));
+        assert.deepEqual(holds(), [], 'the ended job\'s empty hold is cleared');
+        // A stale hold in a .held this user cannot write: it still counts for nothing, and prune goes on.
+        up('2.1.0');
+        fs.writeFileSync(path.join(held, `${ended}-eeeeeeeeeeee.json`), JSON.stringify({ version: '2.0.0', pid: ended, start: '1' }));
+        fs.chmodSync(held, 0o555);
+        let locked;
+        try {
+            let writable = true;
+            try { fs.writeFileSync(path.join(held, '.probe'), ''); fs.rmSync(path.join(held, '.probe')); } catch { writable = false; }
+            locked = writable ? null : provision.prune(provision.withTools({ OPENVIBE_CODES_HOME: root, HOME: root, PATH: '/usr/bin:/bin' }));
+        } finally { fs.chmodSync(held, 0o755); }
+        if (locked) {
+            assert.equal(locked.ok, true, JSON.stringify(locked));
+            assert.deepEqual(locked.agents.find((a) => a.id === 'claude-code').removed, ['2.0.0']);
+        }
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
     await check('an ACP agent run from its link starts the same way: from its version, held while it runs', async () => {
         const { acpAgent } = require('../harness/adapters/acp');
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ovc-jobver-'));
