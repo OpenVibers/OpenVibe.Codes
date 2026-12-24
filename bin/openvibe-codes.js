@@ -30,13 +30,17 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
                                        get this machine ready for an actor in one step: installs the agents, makes the
                                        actor's own home, its Locker key, and says what is ready and what is left
   openvibe-codes doctor [--profile <actor>] [--offline] [--prune]   every agent here: installed, signed in, ready,
-                                       the one command that fixes what is missing, its version, npm's newest build
-                                       (not with --offline) and the older versions kept on disk; --prune removes the
-                                       older ones (and a copy an older runner installed in place) no running job uses
+                                       the one command that fixes what is missing, its version, npm's newest build and,
+                                       for OpenCode and Codex, the newest linux-x64 release (--offline: neither npm nor
+                                       GitHub is asked), and the older versions kept on disk; --prune removes the older
+                                       ones (and a copy an older runner installed in place) no running job uses
   openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root),
                                        beside any copy a running job uses
   openvibe-codes upgrade <agent…> [--to <version>]   a new version beside the old one, checked with no keys, then
                                        switched in one step: jobs already running keep the version they started on
+  openvibe-codes upgrade-build opencode|codex [--to <version>] [--check]   the newest release with a linux-x64 build,
+                                       checked against its digest and run once with no keys, then switched in one step
+                                       beside the old one: jobs already running keep the version they started on
   openvibe-codes login <agent> [--profile <actor>]   the agent's own sign-in, kept in that actor's homes
   openvibe-codes agents                       which agents this machine can run, and why not the others
   openvibe-codes logins                      the coding CLIs here: installed, signed in, and their limit windows
@@ -108,6 +112,7 @@ function parse(argv) {
         else if (a === '--no-install') opts.install = false;
         else if (a === '--all') opts.all = true;
         else if (a === '--prune') opts.prune = true;
+        else if (a === '--check') opts.check = true;
         else if (a === '--offline') opts.offline = true;
         else if (a === '--help' || a === '-h') opts.help = true;
         else if (a.startsWith('--')) { const k = a.slice(2); opts[k] = argv[++i]; }
@@ -304,6 +309,22 @@ async function main() {
         }
         return bad ? 1 : 0;
     }
+    if (cmd === 'upgrade-build') {
+        // OpenCode and Codex's standalone build: their release builds, never their own updater over the live copy.
+        if (!o._.length) { out('which agents? openvibe-codes upgrade-build opencode codex  [--to <version>] [--check]'); return 1; }
+        const unknown = Object.keys(o).filter((key) => !['_', 'json', 'to', 'check', 'profile', 'forAgent'].includes(key));
+        if (unknown.length) { out(`upgrade-build does not know --${unknown[0]}: openvibe-codes upgrade-build <agent…> [--to <version>] [--check]`); return 1; }
+        if ('to' in o && (typeof o.to !== 'string' || !o.to || o.to.startsWith('--'))) { out('--to needs a version (like 1.0.150); nothing was changed'); return 1; }
+        const { upgradeBuild } = require('../harness/release-upgrade');
+        let bad = 0;
+        for (const id of o._) {
+            const r = await upgradeBuild(id, env, { to: o.to || null, check: 'check' in o, log: (m) => { if (!o.json) out(dim(m)); } });
+            if (o.json) out(JSON.stringify({ id, ...r }));
+            else out(`${r.ok ? '✔' : '✗'} ${id}${r.ok ? ` ${r.checked ? `would install ${r.to} (${r.asset})` : `${r.from ? `${r.from} → ` : ''}${r.to}`}` : ` ${r.error}`}`);
+            if (!r.ok) bad++;
+        }
+        return bad ? 1 : 0;
+    }
     if (cmd === 'login') {
         // The agent's own sign-in, in the actor's homes: the login lands in that actor's profile and nowhere else.
         const id = o._[0];
@@ -355,18 +376,37 @@ async function main() {
         const cache = new Map();
         const rows = provision.doctor(adaptersFor(env), env, { logins: probeLogins({ home: env.HOME, env }) })
             .map((r) => ({ ...r, versions: provision.versions(r.id, env, { latest: cmd === 'doctor' && !o.offline, cache }) }));
+        // OpenCode and Codex: the version in use beside the newest linux-x64 release (`doctor` only; `setup` and
+        // `--offline` never ask GitHub). Read-only: the upgrade is the command it names, run by a person.
+        const releases = require('../harness/release-upgrade');
+        if (cmd === 'doctor' && !o.offline) {
+            await Promise.all(rows.filter((r) => r.installed).map(async (r) => {
+                const s = await releases.releaseStatus(r.id, env, { where: r.where });
+                if (s) r.release = s;
+            }));
+        }
         const failed = !!(pruned && !pruned.ok);
         if (o.json) { out(JSON.stringify({ profile: env.OPENVIBE_CODES_PROFILE || null, agents: rows, ...(pruned ? { pruned } : {}) }, null, 2)); return failed ? 1 : 0; }
         if (env.OPENVIBE_CODES_PROFILE) out(dim(`actor ${env.OPENVIBE_CODES_PROFILE} · ${env.OPENVIBE_CODES_PROFILE_DIR}`));
         for (const r of rows) {
             out(`${r.ready ? '✔' : r.installed ? '◐' : '·'} ${r.id.padEnd(16)} ${r.ready ? dim(`ready · ${r.login} login`) : dim(r.fix || '')}`);
             const v = r.versions;
-            if (!v || (!v.current && !v.older.length && !v.left_in_place)) continue;
-            const parts = [v.current ? `version ${v.current}${v.in_place ? ' (installed in place)' : ''}` : 'no version linked'];
-            if (v.newest) parts.push(v.upgrade ? `newest ${v.newest}: ${v.upgrade}` : 'up to date');
-            const older = [...v.older, ...(v.left_in_place ? [`${v.left_in_place} (installed in place)`] : [])];
-            if (older.length) parts.push(`older on disk: ${older.join(', ')}${pruned ? '' : ' (openvibe-codes doctor --prune)'}`);
-            out(dim(`  ${' '.repeat(16)} ${parts.join(' · ')}`));
+            if (v && (v.current || v.older.length || v.left_in_place)) {
+                // A link that upgrade-build moved to a release build runs that build, not "no version".
+                const build = v.current ? null : releases.activeRelease(r.id, env);
+                const parts = [v.current ? `version ${v.current}${v.in_place ? ' (installed in place)' : ''}` : build ? `version ${build} (release build)` : 'no version linked'];
+                if (v.newest) parts.push(v.upgrade ? `newest ${v.newest}: ${v.upgrade}` : 'up to date');
+                const older = [...v.older, ...(v.left_in_place ? [`${v.left_in_place} (installed in place)`] : [])];
+                if (older.length) parts.push(`older on disk: ${older.join(', ')}${pruned ? '' : ' (openvibe-codes doctor --prune)'}`);
+                out(dim(`  ${' '.repeat(16)} ${parts.join(' · ')}`));
+            }
+            const s = r.release;
+            if (!s) continue;
+            const used = s.in_use ? `version ${s.in_use}` : 'version unknown';
+            const newest = !s.newest ? `newest linux-x64 build unknown (${s.error})`
+                : s.upgrade ? `newest linux-x64 build ${s.newest}: ${s.upgrade}`
+                    : s.in_use === s.newest ? 'the newest linux-x64 build' : `newer than the newest linux-x64 build (${s.newest})`;
+            out(`  ${''.padEnd(16)} ${s.upgrade ? `${dim(used + ' · ')}${newest}` : dim(`${used} · ${newest}`)}`);
         }
         if (pruned && !pruned.ok) out(`✗ ${pruned.error}`);
         for (const a of (pruned && pruned.agents) || []) {

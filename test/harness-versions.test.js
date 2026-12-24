@@ -143,5 +143,21 @@ function fakeProc(root, { exe, cwd, cmdline }) {
         assert.match(again.stdout, /no older versions to remove/);
         fs.rmSync(root, { recursive: true, force: true });
     });
+
+    await check('the CLI: a link upgrade-build moved to a release build shows that build, not "no version linked"', () => {
+        const root = tmp();
+        const env = provision.withTools({ OPENVIBE_CODES_HOME: root, HOME: root, PATH: '/usr/bin:/bin', ...SECRETS });
+        const tools = path.join(root, 'tools');
+        fs.mkdirSync(path.join(tools, 'versions', 'opencode-ai', '1.0.3'), { recursive: true });
+        const build = path.join(tools, 'releases', 'opencode', '1.0.6', 'bin', 'opencode');
+        fs.mkdirSync(path.dirname(build), { recursive: true });
+        fs.writeFileSync(build, '#!/bin/sh\necho 1.0.6\n', { mode: 0o755 });
+        fs.mkdirSync(path.join(tools, 'bin'), { recursive: true });
+        fs.symlinkSync(build, path.join(tools, 'bin', 'opencode'));
+        const text = spawnSync(process.execPath, [CLI, 'doctor', '--offline'], { env, encoding: 'utf8', timeout: 60_000 });
+        assert.match(text.stdout, /version 1\.0\.6 \(release build\) · older on disk: 1\.0\.3 \(openvibe-codes doctor --prune\)/);
+        assert.doesNotMatch(text.stdout, /no version linked/);
+        fs.rmSync(root, { recursive: true, force: true });
+    });
     done();
 })();
