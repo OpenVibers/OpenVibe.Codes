@@ -221,7 +221,8 @@ function createTaskBridge({ store, now = () => Date.now(), secret = '' }) {
         });
     }
 
-    return { add, list, notices, claim, body, progress, submit, MAX_LEASES, LEASE_MS, MAX_OPEN };
+    // once and lock are shared with the harness list (bridge-harnesses.js): one ledger and one lock per owner.
+    return { add, list, notices, claim, body, progress, submit, once, lock, MAX_LEASES, LEASE_MS, MAX_OPEN };
 }
 
 module.exports = { createTaskBridge, MAX_LEASES, LEASE_MS, MAX_OPEN, PAGE };

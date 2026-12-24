@@ -58,17 +58,17 @@ const EVIDENCE = { model: 'deepseek-chat', effort: 'high', run_ref: 'run_7' };
             assert.equal((await t.get('/mcp/tasks', { bearer: t.network.userToken(ada) })).status, 405, 'no stream to GET');
         });
 
-        await check('both MCP eras: the handshake and 2026-07-28 list the four tools', async () => {
+        await check('both MCP eras: the handshake and 2026-07-28 list the five tools', async () => {
             const init = (await send(ada, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hermes', version: '1' } })).json().result;
             assert.equal(init.protocolVersion, '2025-06-18');
             assert.equal(init.serverInfo.name, 'openvibe-codes-tasks');
             const names = (await send(ada, 'tools/list')).json().result.tools.map((x) => x.name);
-            assert.deepEqual(names, ['claim_tasks', 'get_task', 'report_progress', 'submit_result']);
+            assert.deepEqual(names, ['claim_tasks', 'get_task', 'report_progress', 'submit_result', 'announce_harness']);
             const { headers: { 'Content-Type': _type, ...headers }, body } = mcp.modernRequest({ id: 9, method: 'tools/list', clientInfo: { name: 'openclaw', version: '1' } });
             const modern = await t.get('/mcp/tasks', { method: 'POST', bearer: t.network.userToken(ada), headers, json: body });
             assert.equal(modern.status, 200, modern.text);
             assert.equal(modern.json().result.resultType, 'complete');
-            assert.equal(modern.json().result.tools.length, 4);
+            assert.equal(modern.json().result.tools.length, 5);
             const mismatch = await t.get('/mcp/tasks', { method: 'POST', bearer: t.network.userToken(ada), headers: { ...headers, 'Mcp-Method': 'tools/call' }, json: body });
             assert.equal(mismatch.status, 400);
             assert.equal((await send(ada, 'resources/list')).json().error.code, -32601);

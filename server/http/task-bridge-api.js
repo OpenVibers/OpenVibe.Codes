@@ -15,6 +15,9 @@
  *   POST /bridge/tasks/:id/body        { claim } → { id, kind, revision, role, instruction, allowed_paths }
  *   POST /bridge/tasks/:id/progress    { claim, revision (integer), note?, request_id } → { id, revision, lease_expires_at }
  *   POST /bridge/tasks/:id/result      { claim, revision (integer), status, summary?, evidence: { model, effort?, run_ref }, request_id }
+ *   GET  /bridge/harnesses             → { harnesses, schedule: { owner, instance }, max }   what each connected harness
+ *                                        announced (bridge-harnesses.js): features, resume, transport, the schedule's owner
+ *   DELETE /bridge/harnesses/:instance → { instance, removed, schedule_released }   the owner takes one off the list
  *
  * A claim travels only in a request body, never in a URL, and is never logged.
  */
@@ -40,7 +43,7 @@ async function bearerSubject({ config, keys }, header) {
     } catch { return null; }
 }
 
-function createTaskBridgeApi({ config, keys, bridge, actorLimits, log = console }) {
+function createTaskBridgeApi({ config, keys, bridge, harnesses, actorLimits, log = console }) {
     const r = asyncRouter();
     const json = express.json({ limit: '32kb' });
     const problem = (req, res, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
@@ -106,6 +109,10 @@ function createTaskBridgeApi({ config, keys, bridge, actorLimits, log = console 
         log.info && log.info(`[Codes] bridge: ${req.params.id} ${out.state} at revision ${out.revision}`);
         return res.json(out);
     }));
+    if (harnesses) {
+        r.get('/bridge/harnesses', owner, reads, as(async (subject, req, res) => res.json(await harnesses.list(subject))));
+        r.delete('/bridge/harnesses/:instance', owner, writes, as(async (subject, req, res) => res.json(await harnesses.forget(subject, req.params.instance))));
+    }
     return r;
 }
 

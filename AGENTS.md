@@ -110,6 +110,9 @@ never UPDATE a version body.
 - The task bridge's MCP endpoint (`POST /mcp/tasks`, off unless `CODES_TASK_BRIDGE_ENABLED=1`) takes only the
   person's own Network token as a Bearer; a 401 names `/.well-known/oauth-protected-resource/mcp/tasks` (RFC 9728),
   which names Network as the authorization server.
+- A harness says what it supports with `announce_harness` there (`server/domain/bridge-harnesses.js`): anything it
+  leaves out is unsupported (resume included), and one harness per person holds the schedule until it or the owner
+  lets go, never by time. What it announces is a record, not a grant.
 
 ## Frontend loading model
 
