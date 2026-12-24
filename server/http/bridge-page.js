@@ -11,7 +11,8 @@
  * Blocked and unverified tasks each have a list of their own, so a page of history never hides one. The page shows the
  * owner's role label for a task, never its instruction or paths (a worker reads those only with a live claim), and
  * never a claim. It is the session's only (a Bearer token is not read here) and off with the bridge: unless
- * CODES_TASK_BRIDGE_ENABLED=1, /bridge is not found.
+ * CODES_TASK_BRIDGE_ENABLED=1, /bridge is not found, and the rail has no link to it (bridgePageOn below: the one
+ * check both the route and the rail's link use, so neither shows without the other).
  */
 const { asyncRouter } = require('./router');
 const { esc } = require('../render/html');
@@ -20,6 +21,9 @@ const utc = (iso) => {
     const ms = Date.parse(String(iso || ''));
     return Number.isFinite(ms) ? `${new Date(ms).toISOString().slice(11, 16)} UTC` : '';
 };
+
+/** Whether /bridge is served: the bridge's switch is on and the app built the bridge. */
+const bridgePageOn = (ctx) => Boolean(ctx && ctx.config && ctx.config.taskBridge && ctx.config.taskBridge.enabled && ctx.taskBridge);
 
 function createBridgePage(ctx, { page, wrap, header, pill, viewer, signIn, age }) {
     const r = asyncRouter();
@@ -59,4 +63,4 @@ ${card('br-done-h', 'Done', '', b.completed.map((t) => task(t, 'Done', 'ok', evi
     return r;
 }
 
-module.exports = { createBridgePage };
+module.exports = { createBridgePage, bridgePageOn };
