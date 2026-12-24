@@ -143,5 +143,43 @@ function fakeProc(root, { exe, cwd, cmdline }) {
         assert.match(again.stdout, /no older versions to remove/);
         fs.rmSync(root, { recursive: true, force: true });
     });
+    await check('OpenCode and Codex: doctor names their newest linux-x64 release, not npm\'s, and still lists their older npm versions', () => {
+        const { root, dumps, env } = setup();
+        // Codex installed side by side by an older install/upgrade: 0.46.0 linked, 0.45.0 kept beside it.
+        const codexStore = path.join(root, 'tools', 'versions', '@openai+codex');
+        for (const v of ['0.45.0', '0.46.0']) {
+            fs.mkdirSync(path.join(codexStore, v, 'bin'), { recursive: true });
+            fs.writeFileSync(path.join(codexStore, v, 'bin', 'codex'), `#!/bin/sh\necho "codex-cli ${v}"\n`, { mode: 0o755 });
+        }
+        fs.symlinkSync(path.join(codexStore, '0.46.0', 'bin', 'codex'), path.join(root, 'tools', 'bin', 'codex'));
+        // A stand-in GitHub for the CLI's own process (doctor asks it for OpenCode and Codex's releases).
+        const preload = path.join(root, 'fake-github.js');
+        const asset = (tag) => ({ name: 'codex-x86_64-unknown-linux-musl.tar.gz', browser_download_url: `https://github.com/openai/codex/releases/download/${tag}/codex-x86_64-unknown-linux-musl.tar.gz`, digest: `sha256:${'b'.repeat(64)}`, size: 10 });
+        const listing = [{ tag_name: 'rust-v0.47.0', draft: false, prerelease: false, assets: [asset('rust-v0.47.0')] }];
+        fs.writeFileSync(preload, `globalThis.fetch = async (url) => {
+    if (!String(url).includes('/repos/openai/codex/')) throw new Error('not here: ' + url);
+    return { ok: true, status: 200, json: async () => ${JSON.stringify(listing)} };
+};\n`);
+        const cli = (...args) => spawnSync(process.execPath, ['--require', preload, CLI, 'doctor', ...args], { env: { ...env, NO_COLOR: '1' }, encoding: 'utf8', timeout: 60_000 });
+        const text = cli();
+        const codexViews = () => views(dumps).filter((t) => /^ARGS: view @openai\/codex@/.test(t));
+        assert.deepEqual(codexViews(), [], 'npm is not asked for Codex: its newest is the linux-x64 release');
+        assert.doesNotMatch(text.stdout, /openvibe-codes upgrade codex/, 'no npm upgrade named for Codex');
+        assert.equal((text.stdout.match(/version 0\.46\.0/g) || []).length, 1, `one version line for Codex\n${text.stdout}`);
+        if (process.platform === 'linux' && process.arch === 'x64') {
+            assert.match(text.stdout, /version 0\.46\.0 · newest linux-x64 build 0\.47\.0: openvibe-codes upgrade-build codex\n/, text.stdout);
+        }
+        assert.match(text.stdout, /\n\s+older on disk: 0\.45\.0 \(openvibe-codes doctor --prune\)\n/, text.stdout);
+        assert.match(text.stdout, /version 1\.9\.0 · newest 2\.0\.0: openvibe-codes upgrade claude-code/, 'claude-code keeps npm\'s newest');
+        const doc = JSON.parse(cli('--json').stdout);
+        const row = doc.agents.find((a) => a.id === 'codex');
+        assert.deepEqual([row.versions.current, row.versions.newest, row.versions.upgrade, row.versions.older], ['0.46.0', null, null, ['0.45.0']]);
+        assert.equal(row.release.in_use, '0.46.0');
+        const offline = cli('--offline');
+        assert.match(offline.stdout, /version 0\.46\.0 · older on disk: 0\.45\.0/, 'offline, the npm folders still say which version runs');
+        assert.doesNotMatch(offline.stdout, /linux-x64/);
+        assert.deepEqual(codexViews(), [], 'npm never asked for Codex');
+        fs.rmSync(root, { recursive: true, force: true });
+    });
     done();
 })();
