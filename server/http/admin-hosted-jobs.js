@@ -44,7 +44,7 @@ function createAdminHostedJobs({ config, hostedJobs }) {
     api.get('/admin/hosted-jobs', async (req, res) => {
         if (!gate(req, res)) return;
         const h = config.hosted || {};
-        const jobs = (await hostedJobs.list(50)).filter((r) => r.subject === req.viewer.subject).map(view);
+        const jobs = (await hostedJobs.list(req.viewer.subject, 50)).map(view);
         return res.json({ enabled: !!h.enabled, max_usd: Number(h.maxUsd), max_minutes: Number(h.maxMinutes), jobs });
     });
 

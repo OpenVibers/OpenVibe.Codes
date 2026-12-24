@@ -53,13 +53,16 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
     const cancels = [];
     const byKey = new Map();
     const views = new Map();
-    const runMode = { lose: 0, loseCancel: false, readOther: false };
+    // `refuseAfterLost`: the send after a lost reply is refused (Run is busy, or Codes' token for Run fails) without Run
+    // looking at it: the job the lost reply was about is still there.
+    const runMode = { lose: 0, loseCancel: false, readOther: false, refuseAfterLost: null, lostOnce: false };
     let seq = 0;
     const lost = () => Object.assign(new Error('OpenVibe.Run did not answer: The operation was aborted due to timeout'), { status: 503, code: 'run.unavailable' });
     const run = {
         enabled: true,
         async submit(req) {
             submitted.push(req);
+            if (runMode.refuseAfterLost && runMode.lostOnce) { const e = runMode.refuseAfterLost; runMode.refuseAfterLost = null; throw e; }
             let first = byKey.get(req.key);
             if (first && canon(first.args) !== canon(req.args)) {
                 throw Object.assign(new Error(`idempotency_key ${req.key} was first used by ${first.job.id} with a different body`), { status: 409, code: 'run.idempotency.conflict' });
@@ -69,7 +72,7 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
                 first = { args: req.args, job: { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z${String(seq).padStart(3, '0')}`, state: 'queued', args: { task_id: req.args.task_id } } };
                 byKey.set(req.key, first);
             }
-            if (runMode.lose > 0) { runMode.lose -= 1; throw lost(); }
+            if (runMode.lose > 0) { runMode.lose -= 1; runMode.lostOnce = true; throw lost(); }
             return first.job;
         },
         async read(jobId) {
@@ -241,6 +244,65 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
             assert.strictEqual(byKey.get(r.json().id).job.id, r.json().job_id);
         });
 
+        await check('recover-start-and-results: a refusal of the resend after a lost reply leaves the job unknown, never failed', async () => {
+            const refusals = [
+                Object.assign(new Error('too many requests'), { status: 429, code: 'run.rate_limited' }),
+                Object.assign(new Error('OpenVibe.Run did not answer: no token'), { status: 503, code: 'run.unavailable', unsent: true }),
+            ];
+            for (const refusal of refusals) {
+                const b = body();
+                runMode.lose = 1; runMode.lostOnce = false; runMode.refuseAfterLost = refusal;
+                let r = await start(b);
+                runMode.lostOnce = false;
+                assert.strictEqual(r.status, 202, `${refusal.code}: ${r.text}`);
+                const id = r.json().id;
+                assert.strictEqual(r.json().state, 'submit_unknown', 'Run took the first body: the job may be running');
+                assert.ok(byKey.has(id), 'Run holds the job');
+                // The stop is kept for it, and the retry finds the job and sends the stop.
+                r = await t.get(`/api/v1/admin/hosted-jobs/${id}/stop`, { as: owner, method: 'POST' });
+                assert.ok(r.json().stop_requested_at, r.text);
+                r = await start(b);
+                assert.strictEqual(r.status, 200, r.text);
+                assert.strictEqual(r.json().job_id, byKey.get(id).job.id);
+                assert.strictEqual(r.json().state, 'cancelled');
+            }
+        });
+
+        await check('recover-start-and-results: a start that died after Run took the job is found again, and its token is billed', async () => {
+            // The write of Run's answer fails (Codes restarted, the database went away): the row stays `starting`.
+            const deadStart = async (b) => {
+                const one = db.one;
+                db.one = async (sql, ...rest) => { if (/SET job_id = \$2/.test(sql)) { db.one = one; throw new Error('connection terminated'); } return one.call(db, sql, ...rest); };
+                const r = await start(b);
+                db.one = one;
+                assert.strictEqual(r.status, 503, r.text);
+                return db.one('SELECT * FROM codes_hosted_jobs WHERE subject = $1 AND intent_key = $2', [owner.subject, b.idempotency_key]);
+            };
+            const age = (id) => db.exec(`UPDATE codes_hosted_jobs SET created_at = created_at - interval '11 minutes' WHERE id = $1`, [id]);
+            const b = body();
+            const row = await deadStart(b);
+            assert.strictEqual(row.state, 'starting');
+            assert.ok(byKey.has(row.id), 'Run holds the job');
+            // Still within the time a start can take: it may be in flight, and is answered as it is.
+            let r = await start(b);
+            assert.deepStrictEqual([r.status, r.json().state], [200, 'starting']);
+            // Past it: the start died, the retry finds the job (still one) and both tokens are part of the bill.
+            await age(row.id);
+            const jobs = byKey.size;
+            r = await start(b);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.strictEqual(r.json().job_id, byKey.get(row.id).job.id);
+            assert.strictEqual(byKey.size, jobs, 'no second job');
+            assert.strictEqual((await tokensOf(row.id)).length, 2);
+
+            // Settled without a retry: the token that may be the job's is read, never left unbilled.
+            const other = await deadStart(body());
+            await age(other.id);
+            spent.set(tokenOf(other.id).jti, 0.3);
+            const out = await settle(other.id);
+            assert.deepStrictEqual([out.state, out.verdict, out.spent_usd], ['submit_unknown', 'pending', 0.3]);
+        });
+
         await check('recover-start-and-results: off stops new jobs, never the stop, the list or the settlement of running ones', async () => {
             const r0 = await start(body());
             const id = r0.json().id;
@@ -375,6 +437,20 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
             assert.ok(out.jobs.every((j) => !('jti' in j) && !('tokens' in j) && !('intent_hash' in j)));
             const text = JSON.stringify(out);
             for (const jti of budgets.keys()) assert.ok(!text.includes(jti));
+        });
+
+        await check('another owner\'s newer jobs never push this owner\'s out of the list', async () => {
+            const mine = (await start(body())).json().id;
+            const oda = t.network.addUser('oda', { role: 'owner' });
+            for (let i = 0; i < 60; i += 1) {
+                await db.exec(`INSERT INTO codes_hosted_jobs (id, subject, project_id, intent_key, intent_hash, agent, budget_usd, budget_minutes, state, created_at)
+                    VALUES ($1, $2, $3, $4, 'x', 'openvibe-ai', 1, 10, 'refused', now() + interval '1 hour')`, [`hjb_oda${String(i).padStart(4, '0')}`, oda.subject, PROJECT, `oda-key-${String(i).padStart(4, '0')}`]);
+            }
+            const out = (await t.get('/api/v1/admin/hosted-jobs', { as: owner })).json();
+            assert.ok(out.jobs.some((j) => j.id === mine), 'the owner\'s newest job is listed');
+            assert.ok(out.jobs.length > 1 && out.jobs.every((j) => j.subject === owner.subject));
+            const theirs = (await t.get('/api/v1/admin/hosted-jobs', { as: oda })).json();
+            assert.ok(theirs.jobs.length === 50 && theirs.jobs.every((j) => j.subject === oda.subject));
         });
 
         await check('the Run client asks for first-party workers only, and never pins a hosted job', async () => {

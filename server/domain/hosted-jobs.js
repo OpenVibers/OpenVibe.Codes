@@ -8,7 +8,7 @@
  *     start({ subject, key, project, repo, prompt, agent, budget: { usd, minutes } }) → { row, created }
  *     stop(id, subject) → the row, with the stop recorded (and sent to Run when the job is known)
  *     settle(id, subject) → the row, with the hosted evidence and the versioned receipt
- *     list(limit) → the newest rows
+ *     list(subject, limit) → the person's newest rows
  *
  * Admission: the money is enforced where it is spent, and only where that is proven.
  *   - Only a harness whose every model request goes to OpenVibe.AI with the run token is admitted (HOSTED_AGENTS):
@@ -59,6 +59,12 @@ const GRACE_SECONDS = 60;
 const FINAL_GRACE_SECONDS = 15 * 60;
 /** How long Run keeps a job waiting for a worker, past its wall time. */
 const QUEUE_MS = 15 * 60_000;
+/**
+ * A start takes at most about 95 s (the token, its budget, two sends to Run and a read, each with its timeout). A row
+ * still `starting` this long after it was made was left by a start that died (a restart, a failed write) after Run may
+ * have taken the job: it is `submit_unknown`, so a retry finds the job again and its tokens are read.
+ */
+const STALE_START_MS = 10 * 60_000;
 
 const problem = (status, code, message) => Object.assign(new Error(message), { status, code });
 
@@ -157,6 +163,8 @@ function createHostedJobs({ config, store, run, runTokens, now = null, log = con
             args: { repo: String(repo), prompt, agent: row.agent, permission: 'edit', task_id: row.id, limits: { usd: Number(row.budget_usd) }, env: minted.env },
         };
         let last;
+        // Once an answer was lost, Run may hold the job: a refusal of the same body again proves nothing about it.
+        let maybeTaken = false;
         for (let attempt = 0; attempt < 2; attempt += 1) {
             try {
                 return { job: await run.submit(req) };
@@ -169,10 +177,10 @@ function createHostedJobs({ config, store, run, runTokens, now = null, log = con
                     const job = m ? await adopt(row, m[0]) : null;
                     return job ? { job } : { unknown: e };
                 }
-                // Run refused it before taking it (or it never left Codes): nothing was created.
-                if (e && e.unsent) return { refused: e };
-                if (status >= 400 && status < 500 && status !== 408) return { refused: e };
+                // Run refused it before taking it (or it never left Codes): nothing was created by this send.
+                if ((e && e.unsent) || (status >= 400 && status < 500 && status !== 408)) return maybeTaken ? { unknown: e } : { refused: e };
                 // A timeout or a 5xx: Run may have the job. The same body again is answered the same job if it does.
+                maybeTaken = true;
             }
         }
         return { unknown: last };
@@ -227,9 +235,16 @@ function createHostedJobs({ config, store, run, runTokens, now = null, log = con
         return { row: await record(row, await submit(row, minted, { repo, prompt: text })), created: true };
     }
 
+    /** A row a dead start left `starting` is `submit_unknown`: Run may hold its job, and a token may be its. */
+    async function unstale(row) {
+        if (!row || row.state !== 'starting' || row.job_id || !(clock() - ms(row.created_at) > STALE_START_MS)) return row;
+        return (await db.maybe(`UPDATE codes_hosted_jobs SET state = 'submit_unknown' WHERE id = $1 AND state = 'starting' AND job_id IS NULL RETURNING *`, [row.id])) || get(row.id);
+    }
+
     /** A retry of a start: the same row; a job whose submission is unknown is found again (only while the switch is on). */
-    async function again(row, hash, intent) {
-        if (row.intent_hash !== hash) throw problem(409, 'codes.hosted_intent_conflict', 'This idempotency_key was used for another hosted job');
+    async function again(found, hash, intent) {
+        if (found.intent_hash !== hash) throw problem(409, 'codes.hosted_intent_conflict', 'This idempotency_key was used for another hosted job');
+        const row = await unstale(found);
         if (row.state !== 'submit_unknown' || row.job_id || !intent || !cfg().enabled || !run || !run.enabled || !runTokens) return { row, created: false };
         let minted;
         try { minted = await admit(row); } catch (e) {
@@ -273,7 +288,7 @@ function createHostedJobs({ config, store, run, runTokens, now = null, log = con
     }
 
     async function settle(id, subject) {
-        let row = await own(id, subject);
+        let row = await unstale(await own(id, subject));
         if (row.final) return row;
         // Refused or failed before Run took it: no token was ever handed out, nothing was billed.
         if (!row.job_id && (row.state === 'refused' || row.state === 'failed' || row.state === 'starting')) return row;
@@ -335,7 +350,9 @@ function createHostedJobs({ config, store, run, runTokens, now = null, log = con
         return written || get(row.id);
     }
 
-    const list = (limit = 50) => db.many('SELECT * FROM codes_hosted_jobs ORDER BY created_at DESC LIMIT $1', [Math.max(1, Math.min(200, Number(limit) || 50))]);
+    /** The person's own newest rows: another person's jobs never push theirs out of the list. */
+    const list = (subject, limit = 50) => db.many('SELECT * FROM codes_hosted_jobs WHERE subject = $1 ORDER BY created_at DESC LIMIT $2',
+        [String(subject || ''), Math.max(1, Math.min(200, Number(limit) || 50))]);
 
     return { start, stop, settle, list, budgetOf };
 }
