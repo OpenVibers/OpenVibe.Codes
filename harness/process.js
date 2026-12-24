@@ -5,6 +5,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const readline = require('readline');
 const ev = require('./events');
+const { startOn } = require('./provision');
 
 const HAS_GROUPS = process.platform !== 'win32';
 const STOP_GRACE_MS = 5000;
@@ -82,6 +83,7 @@ function startProcess({ cmd, args = [], cwd, env, stdin = null, signal, timeoutM
     let child, timer, escalation, forceDeadline;
     let closed = false, finished = false, cancelled = false, timedOut = false, elected = false;
     let exitInfo = null;
+    let on = null;
     let closePipes;
     const pipes = new Promise((resolve) => { closePipes = resolve; });
 
@@ -92,6 +94,8 @@ function startProcess({ cmd, args = [], cwd, env, stdin = null, signal, timeoutM
         clearTimeout(escalation);
         clearTimeout(forceDeadline);
         signal?.removeEventListener('abort', abort);
+        // The version this job started on is let go once its tree is gone; while that is unconfirmed it stays held.
+        if (on && treeStopped !== false) on.release();
         if (child && !closed) {
             child.stdin?.destroy();
             child.stdout?.destroy();
@@ -125,8 +129,11 @@ function startProcess({ cmd, args = [], cwd, env, stdin = null, signal, timeoutM
         return { child: null, cancel: abort, done };
     }
     try {
-        child = spawn(cmd, args, { cwd, env: { ...process.env, ...env }, detached: HAS_GROUPS, stdio: [stdin == null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+        const childEnv = { ...process.env, ...env };
+        on = startOn(cmd, childEnv);
+        child = spawn(on.cmd, args, { cwd, env: childEnv, detached: HAS_GROUPS, stdio: [stdin == null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     } catch (err) {
+        on?.release();
         finish(true, err.message);
         return { child: null, cancel: abort, done };
     }

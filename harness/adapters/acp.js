@@ -22,6 +22,7 @@ const readline = require('readline');
 const { spawn } = require('child_process');
 const ev = require('../events');
 const { inside } = require('./api');
+const { startOn } = require('../provision');
 
 const LEVELS = { read: 1, edit: 2, full: 3 };
 // What each ACP tool kind needs (protocol v1 ToolKind): a kind the protocol adds later needs full.
@@ -212,11 +213,13 @@ function acpAgent(spec) {
             // Code mode (runner 0.14.0): the ov_code server at session start, as ACP passes MCP servers to any agent.
             const acpCm = t.options && t.options.codeMode && t.options.codeMode.server ? t.options.codeMode : null;
             const acpServers = acpCm ? [{ name: acpCm.server.name, command: acpCm.server.command, args: acpCm.server.args, env: [] }] : [];
+            let startedOn = null;
             async function run() {
                 if (cancelled) return;
                 try {
-                    child = spawn(spec.cmd, spec.args || [], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
-                } catch (err) { failure = `${spec.name} could not start: ${err.message}`; return; }
+                    startedOn = startOn(spec.cmd, env);
+                    child = spawn(startedOn.cmd, spec.args || [], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+                } catch (err) { startedOn?.release(); failure = `${spec.name} could not start: ${err.message}`; return; }
                 const closed = new Promise((resolve) => {
                     child.on('error', (err) => { stderr += `\n${err.message}`; resolve(); });
                     child.on('close', () => resolve());
@@ -271,6 +274,7 @@ function acpAgent(spec) {
                     if (grace.unref) grace.unref();
                     await closed;
                     clearTimeout(grace);
+                    startedOn.release();
                 }
             }
 
