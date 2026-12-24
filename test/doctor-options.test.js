@@ -116,18 +116,45 @@ echo "claude $*" >> "${ran}"; exit 2
         const dir = tmp();
         const { bin } = fakeClis(dir);
         const env = { ...process.env, PATH: `${bin}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}/usr/bin${path.delimiter}/bin`, HOME: dir, OPENVIBE_CODES_HOME: dir };
-        const on = spawnSync(process.execPath, [BIN, 'doctor', '--options'], { env, encoding: 'utf8', timeout: 60_000 });
+        const on = spawnSync(process.execPath, [BIN, 'doctor', '--options', '--offline'], { env, encoding: 'utf8', timeout: 60_000 });
         assert.equal(on.status, 1, on.stdout + on.stderr);
         assert.match(on.stdout, /✗ codex\s+not in codex codex-cli 0\.99\.0's help: --skip-git-repo-check/);
         assert.match(on.stdout, /✔ claude-code\s+all \d+ options known to claude 2\.0\.0/);
         assert.ok(!/gemini-cli|npx/.test(on.stdout.split('options Codes starts')[1]), 'ACP agents are not checked against npx');
 
-        const json = spawnSync(process.execPath, [BIN, 'doctor', '--options', '--json'], { env, encoding: 'utf8', timeout: 60_000 });
+        const json = spawnSync(process.execPath, [BIN, 'doctor', '--options', '--offline', '--json'], { env, encoding: 'utf8', timeout: 60_000 });
         assert.equal(json.status, 1);
         assert.deepEqual(JSON.parse(json.stdout).options.find((r) => r.id === 'codex').missing, ['--skip-git-repo-check']);
 
-        const off = spawnSync(process.execPath, [BIN, 'doctor', '--json'], { env, encoding: 'utf8', timeout: 60_000 });
+        const off = spawnSync(process.execPath, [BIN, 'doctor', '--offline', '--json'], { env, encoding: 'utf8', timeout: 60_000 });
         assert.equal(JSON.parse(off.stdout).options, undefined, 'off unless asked');
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    await check('doctor --options sits beside the release line: GitHub down or --offline, the options are still checked', async () => {
+        const dir = tmp();
+        const { bin } = fakeClis(dir);
+        const env = { ...process.env, PATH: `${bin}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}/usr/bin${path.delimiter}/bin`, HOME: dir, OPENVIBE_CODES_HOME: dir, NO_COLOR: '1' };
+        // A GitHub that never answers, writing down every call, so the release check runs in this process and no test
+        // reaches the network.
+        const log = path.join(dir, 'fetches.log');
+        const preload = path.join(dir, 'no-github.js');
+        fs.writeFileSync(preload, `globalThis.fetch = async (url) => { require('fs').appendFileSync(${JSON.stringify(log)}, String(url) + '\\n'); throw new Error('no network in this test'); };\n`);
+        const cli = (...args) => spawnSync(process.execPath, ['--require', preload, BIN, 'doctor', ...args], { env, encoding: 'utf8', timeout: 60_000 });
+        const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []);
+
+        const json = cli('--options', '--json');
+        assert.equal(json.status, 1, json.stdout + json.stderr);
+        const parsed = JSON.parse(json.stdout);
+        assert.ok(parsed.agents.find((a) => a.id === 'codex').release, 'the release status is still there');
+        assert.deepEqual(parsed.options.find((r) => r.id === 'codex').missing, ['--skip-git-repo-check']);
+
+        fs.rmSync(log, { force: true });
+        const offline = cli('--options', '--offline');
+        assert.equal(offline.status, 1, offline.stdout + offline.stderr);
+        assert.match(offline.stdout, /✗ codex\s+not in codex codex-cli 0\.99\.0's help: --skip-git-repo-check/);
+        assert.doesNotMatch(offline.stdout, /linux-x64/);
+        assert.deepEqual(calls(), [], '--offline asks GitHub nothing, --options included');
         fs.rmSync(dir, { recursive: true, force: true });
     });
 
