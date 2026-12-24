@@ -17,6 +17,7 @@
  * Nothing runs by itself: only `openvibe-codes upgrade-build <agent>` does this.
  *
  *   SOURCES / pickRelease(id, releases, { to }) / activeRelease(id, env) / upgradeBuild(id, env, opts)
+ *   releaseStatus(id, env, { where }): the version in use beside the newest linux-x64 release, for `openvibe-codes doctor`
  */
 const fs = require('fs');
 const os = require('os');
@@ -213,4 +214,43 @@ async function upgradeBuild(id, env = process.env, { to = null, check = false, f
     }
 }
 
-module.exports = { SOURCES, PLATFORM, pickRelease, activeRelease, upgradeBuild };
+/** The version a program here says it is, asked with a bare env (no key, no login, an empty home), or null. */
+function versionIn(file, env, spawn) {
+    if (!file) return null;
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'ovc-ver-'));
+    try {
+        const v = spawn(file, ['--version'], { env: bareEnv(env, empty), cwd: empty, encoding: 'utf8', timeout: 5_000 });
+        const m = v && !v.error && v.status === 0 ? String(v.stdout || '').trim().split('\n')[0].match(VERSION_IN) : null;
+        return m ? m[1] : null;
+    } finally { fs.rmSync(empty, { recursive: true, force: true }); }
+}
+
+/**
+ * For `openvibe-codes doctor`: the version in use (the release the link points at, else what `where --version` says)
+ * beside the newest stable release with a checkable linux-x64 build, the same pick `upgrade-build` makes. `upgrade` is
+ * the command to run only when the version in use is older or unknown, never for a newer one (that would go back).
+ * A GitHub call that fails, is refused or takes longer than `timeoutMs` gives `newest: null` and the reason in `error`:
+ * it is never read as "up to date". Read-only: nothing is downloaded, written or switched.
+ */
+async function releaseStatus(id, env = process.env, { where = null, fetch: fetchImpl = globalThis.fetch, spawn = spawnSync, platform = process.platform, arch = process.arch, timeoutMs = 10_000 } = {}) {
+    const src = SOURCES[id];
+    if (!src) return null;
+    const inUse = activeRelease(id, env) || versionIn(where, env, spawn);
+    const status = { id, in_use: inUse, newest: null, tag: null, upgrade: null, error: null };
+    if (`${platform}-${arch}` !== PLATFORM) return { ...status, error: `release builds are picked for ${PLATFORM} only, and this is ${platform}-${arch}` };
+    let timer;
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('GitHub did not answer in time')), timeoutMs); });
+    let releases;
+    try {
+        const signal = AbortSignal.timeout(timeoutMs);
+        releases = await Promise.race([listReleases(src, null, (url, init) => fetchImpl(url, { ...init, signal })), late]);
+    } catch (e) {
+        return { ...status, error: e && e.name === 'TimeoutError' ? 'GitHub did not answer in time' : String((e && e.message) || e) };
+    } finally { clearTimeout(timer); }
+    const pick = pickRelease(id, releases);
+    if (!pick.ok) return { ...status, error: pick.error };
+    const behind = !inUse || compareVersions(inUse, pick.version) < 0;
+    return { ...status, newest: pick.version, tag: pick.tag, upgrade: behind ? `openvibe-codes upgrade-build ${id}` : null };
+}
+
+module.exports = { SOURCES, PLATFORM, pickRelease, activeRelease, upgradeBuild, releaseStatus };
