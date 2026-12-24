@@ -143,6 +143,29 @@ function fakeProc(root, { exe, cwd, cmdline }) {
         assert.match(again.stdout, /no older versions to remove/);
         fs.rmSync(root, { recursive: true, force: true });
     });
+    await check('an upgrade back to a kept version while prune removes it never leaves the link on a missing folder', () => {
+        const { root, env, store, link } = setup();
+        // `upgrade claude-code --to 1.0.0` (going back) and `doctor --prune` at once: prune saw 1.9.0 linked, so 1.0.0
+        // is old to it, and it takes 1.0.0 away while the upgrade is proving that copy, before the link moves.
+        const emptyProc = path.join(root, 'empty-proc');
+        fs.mkdirSync(emptyProc);
+        let pruned = null;
+        const spawnDuringProof = (cmd, args, opts) => {
+            const res = spawnSync(cmd, args, opts);
+            if (!pruned && args[0] === '--version' && String(cmd).startsWith(path.join(store, '1.0.0') + path.sep)) pruned = provision.prune(env, { procRoot: emptyProc });
+            return res;
+        };
+        const up = provision.upgrade('claude-code', env, { to: '1.0.0', spawn: spawnDuringProof });
+        assert.ok(pruned && pruned.agents[0].removed.includes('1.0.0'), 'prune removed 1.0.0 in the middle of the upgrade');
+        const runs = spawnSync(link, ['--version'], { encoding: 'utf8' });
+        assert.equal(runs.status, 0, `tools/bin/claude points at ${fs.readlinkSync(link)}, which is not there (upgrade said ${JSON.stringify(up)})`);
+        if (up.ok) assert.equal(runs.stdout.trim(), '1.0.0 (Claude Code)');
+        else {
+            assert.equal(runs.stdout.trim(), '1.9.0 (Claude Code)', 'a refused upgrade leaves the link where it was');
+            assert.match(up.error, /1\.9\.0 stays/);
+        }
+        fs.rmSync(root, { recursive: true, force: true });
+    });
     await check('OpenCode and Codex: doctor names their newest linux-x64 release, not npm\'s, and still lists their older npm versions', () => {
         const { root, dumps, env } = setup();
         // Codex installed side by side by an older install/upgrade: 0.46.0 linked, 0.45.0 kept beside it.

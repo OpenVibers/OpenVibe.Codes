@@ -275,11 +275,23 @@ function upgrade(id, env = process.env, { to = null, spawn = spawnSync, log = ()
         // The switch: one rename, so a job starting now gets the old or the new one whole, and one running keeps its files.
         const link = path.join(tools, 'bin', r.bin);
         fs.mkdirSync(path.dirname(link), { recursive: true });
-        const tmpLink = `${link}.next-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-        try {
-            fs.symlinkSync(bin, tmpLink);
-            fs.renameSync(tmpLink, link);
-        } finally { fs.rmSync(tmpLink, { force: true }); }
+        const point = (target) => {
+            const tmpLink = `${link}.next-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+            try {
+                fs.symlinkSync(target, tmpLink);
+                fs.renameSync(tmpLink, link);
+            } finally { fs.rmSync(tmpLink, { force: true }); }
+        };
+        let before = null;
+        try { before = fs.readlinkSync(link); } catch { /* no link yet */ }
+        point(bin);
+        // prune() renames an old version out of the store and then looks at the link; this side moves the link and then
+        // looks at the version. Whichever goes second sees the other, so a version prune took away while it was being
+        // proven here is never left linked: the link goes back to what it named, and nothing else changes.
+        if (!fs.existsSync(bin)) {
+            if (before !== null) point(before); else fs.rmSync(link, { force: true });
+            return { ok: false, error: `${r.pkg}@${version} was removed (doctor --prune) while it was being switched to; ${stays}: run the upgrade again` };
+        }
         log(`${id} now runs ${version}${from && from !== version ? ` (was ${from}, kept for the jobs still on it)` : ''}`);
         return { ok: true, id, from, to: version, where: link, said: proof.said };
     } finally {
