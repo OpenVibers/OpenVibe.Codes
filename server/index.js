@@ -28,6 +28,7 @@ function createLifecycle({ server, ctx, exit, signals }) {
             () => ctx.keys.client.stop(),
             async () => { if (ctx.telemetryRetention) await ctx.telemetryRetention.stop(); await telemetry.stop(); },
             () => ctx.store.close(),
+            () => ctx.analytics?.stop(),
         ],
     });
 }
