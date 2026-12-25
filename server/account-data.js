@@ -14,6 +14,8 @@
  * - the placement counts learned about their tasks (placement_outcomes, A1): option keys and weights, never text;
  * - their conductor's turns (codes_conductor_messages, C9b) and the approvals it asked them (codes_approvals);
  * - the events Codes sent about them (codes_outbox);
+ * - the free minutes they used on OpenVibe's shared nodes (codes_free_minute_holds, plan new 269): per UTC day, what
+ *   each job held and used, and the one lock row per person that keeps two starts from taking the last minute;
  * - the tasks they queued for their own worker and what it reported (codes_bridge_tasks, plan new 268), with the
  *   answers kept for the worker's retries (codes_bridge_requests): never a claim; and the harnesses that connected to it,
  *   with what each said it supports (codes_bridge_harnesses);
@@ -90,6 +92,13 @@ const TABLES = [
         erase: { keep: 'deleted in extraErase with its versions, assignments and share rows' },
     },
     { table: 'codes_skill_assignments', subject: 'subject', file: 'skill-assignments.json', order: 'created_at', columns: ['skill_id', 'project', 'created_at'] },
+    // Free minutes on shared nodes (plan new 269, domain/free-minutes.js): per UTC day, what each of the person's jobs
+    // held and used. Theirs to take and to erase; the Run idempotency key, the job id and the shared node's device id
+    // are internal handles and stay out of the export. A hold still open when the account is erased goes with it.
+    { table: 'codes_free_minute_holds', subject: 'subject', file: 'free-minutes.json', order: 'created_at', columns: ['id', 'day', 'task_id', 'held_ms', 'used_ms', 'state', 'created_at', 'started_at', 'settled_at'] },
+    // The one row per person a hold locks so two starts never both take the last minute: nothing but the id, so it is
+    // not exported, and it is erased with them.
+    { table: 'codes_free_minute_people', subject: 'subject', file: null },
     // The task bridge (plan new 268): the tasks a person queued for their own worker, with what the worker reported,
     // and the answers kept for the worker's retries (never a claim: only its hash is on the task, and it stays out).
     // Both leave with the person and are erased with them.
