@@ -5,7 +5,7 @@
  * first-party service acting for a person (OpenVibe.Actor's spare_usage tool): its service token with codes.task.read
  * (reads) or codes.task.start (changes: what the list holds starts tasks), the person named in X-OV-Subject.
  *
- *   GET    /me/usage              → { agents: [{ agent, name, state, windows: [{ name, used_pct, resets_at }], take, why }] }
+ *   GET    /me/usage              → { agents: [{ agent, name, state, windows: [{ name, used_pct, resets_at, read_at }], take, why }] }
  *                                   what each of the person's coding agents has left, and whether the list would use it now
  *   GET    /me/spare              → { settings, tasks, agents }
  *   PUT    /me/spare              { enabled, reset_within_hours, min_left_pct, keep_pct, max_running, agents } → { settings }

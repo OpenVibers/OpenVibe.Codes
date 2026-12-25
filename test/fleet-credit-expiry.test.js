@@ -1,7 +1,7 @@
 'use strict';
 /**
  * Promotional credit that expires, stored and shown apart from the plan windows (plan card 59, W3-USAGE-04). A machine
- * reports each agent's `credit_expiry` beside its windows; fleet.refresh keeps it in its own column (migration 0057), the
+ * reports each agent's `credit_expiry` beside its windows; fleet.refresh keeps it in its own column (migration 0058), the
  * spare view and page show it as "expires", never as a meter, and the planner still reads windows only.
  */
 const assert = require('node:assert/strict');
@@ -16,19 +16,21 @@ const inH = (h) => new Date(Date.now() + h * 3600e3).toISOString();
     const bo = t.network.addUser('bo');
     const PROMO_AT = inH(72);
     const TRIAL_AT = inH(-2);
+    // Each window says when it was read: the planner counts only a known, fresh plan reading (#787).
+    const READ_AT = new Date().toISOString();
     const laptop = t.bot.addMachine({
         id: 'dev_ada_laptop', node_id: 'lnk_ada', name: 'ada-laptop', online: true, fleet_at: new Date().toISOString(),
         fleet: [
             {
                 agent: 'codex', installed: true, signed_in: true,
-                windows: [{ name: 'week', pct: 30, resets_at: inH(120) }],
+                windows: [{ name: 'week', pct: 30, resets_at: inH(120), read_at: READ_AT }],
                 credit_expiry: [
                     { kind: 'credit_expiry', name: 'promo', balance: 4.5, currency: 'usd', expires_at: PROMO_AT, key: 'sk-not-kept', account: 'ada@example.com' },
                     { kind: 'credit_expiry', name: 'trial', balance: 1, currency: 'USD', expires_at: TRIAL_AT },
                     { kind: 'credit_expiry', name: 'no date', balance: 3 },
                 ],
             },
-            { agent: 'minimax-code', installed: true, signed_in: true, windows: [{ name: 'week', pct: 10, resets_at: inH(100) }] },
+            { agent: 'minimax-code', installed: true, signed_in: true, windows: [{ name: 'week', pct: 10, resets_at: inH(100), read_at: READ_AT }] },
         ],
     });
     t.bot.addMachine({
