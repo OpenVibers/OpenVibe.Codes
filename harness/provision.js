@@ -284,7 +284,9 @@ function upgrade(id, env = process.env, { to = null, spawn = spawnSync, log = ()
         };
         let before = null;
         try { before = fs.readlinkSync(link); } catch { /* no link yet */ }
-        point(bin);
+        // Relative, as npm's own links are: the same folder seen at another path (a Link job sees the person's
+        // sandbox at /sandbox, the host at its own path; a moved home) still leads to the version.
+        point(path.relative(path.dirname(link), bin));
         // prune() renames an old version out of the store and then looks at the link; this side moves the link and then
         // looks at the version. Whichever goes second sees the other, so a version prune took away while it was being
         // proven here is never left linked: the link goes back to what it named, and nothing else changes.
