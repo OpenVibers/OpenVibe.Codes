@@ -224,8 +224,14 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     async function accept(taskId, jobId) {
         return store.tx(async () => {
             const b = await db.maybe("SELECT * FROM pr_bindings WHERE wake_claim->>'id' = $1 FOR UPDATE", [taskId]);
+            if (!b) {
+                // An earlier receipt may already have settled this claim; a refusal that released it in the meantime
+                // has told the person the fix could not start, so a job is never attached to it here.
+                const row = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND job_id = $2', [taskId, jobId]);
+                return row || null;
+            }
             const attached = await tasks.attachWakeJob(taskId, jobId);
-            if (!attached || !b) return attached; // an earlier receipt may already have settled this claim
+            if (!attached) return attached;
             const w = b.wake_claim;
             if (attached.outcome === 'stopped') await endStoppedWake(b, attached.subject);
             await db.exec('UPDATE pr_wake_deliveries SET settled = true WHERE wake_id = $1', [taskId]);
@@ -274,11 +280,12 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         return null;
     }
 
-    /** A wake settled as refused with no job, recently enough that a job Run accepted for it may still run. */
+    /** A wake settled with no job (refused, or ended with its binding while Run refused it), recently enough that a
+     *  job Run accepted for it may still run. */
     const SETTLED_WINDOW_MS = 6 * 3600_000; // Run's queued TTL (45 min) plus its longest wall time (90 min), with room
     function settledWake(subject, project, taskId) {
         return db.maybe(`SELECT t.id FROM run_tasks t WHERE t.subject = $1 AND t.project_id = $2 AND t.job_id IS NULL
-                AND t.state = 'failed' AND t.updated_at > $3 AND ($4::text IS NULL OR t.id = $4)
+                AND t.state IN ('failed', 'cancelled') AND t.updated_at > $3 AND ($4::text IS NULL OR t.id = $4)
                 AND EXISTS (SELECT 1 FROM pr_wake_deliveries d WHERE d.wake_id = t.id AND d.settled) LIMIT 1`,
         [subject, project, store.now() - SETTLED_WINDOW_MS, taskId]);
     }

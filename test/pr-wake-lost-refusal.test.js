@@ -156,6 +156,53 @@ const runEvent = (j, state = j.state) => ev(`run.job.${state === 'running' ? 'st
             assert.equal(cancelled.length, 1, 'an ended job is not cancelled again');
         });
 
+        await check('a job Run stored is cancelled too when the pull request closed while Run refused the retry', async () => {
+            const n = 4104;
+            const { key } = await loseFirstAnswer(n, true);
+            const job = byKey.get(key);
+            const before = cancelled.length;
+            next = async () => {
+                await outcome(gh(n, 'github.pr.updated', { action: 'closed', merged: false }), 'ended:closed');
+                throw new RunError(422, 'run.limits.exceeded', 'the fixture limits changed');
+            };
+            const r = await deliver(red(n));
+            assert.equal(r.status, 200, r.text);
+            const settled = await task(key);
+            assert.equal(settled.state, 'cancelled', 'the wake ended with its binding');
+            assert.equal(needsFor(key).length, 0, 'nobody is told a fix for a closed pull request could not start');
+
+            await outcome(runEvent(job), 'ignored:not_a_codes_task');
+            assert.deepEqual(cancelled.slice(before), [job.id], 'the job that would push to the closed pull request is stopped');
+            assert.equal((await task(key)).job_id, null);
+        });
+
+        await check('a refusal that settles the wake while its job event is being matched cancels that job, never attaches it', async () => {
+            const n = 4105;
+            const { key } = await loseFirstAnswer(n, true);
+            const job = byKey.get(key);
+            const before = cancelled.length;
+            const maybe = db.maybe;
+            let raced = false;
+            db.maybe = async function (sql, params) {
+                const out = await maybe.call(this, sql, params);
+                if (!raced && out && /wake_claim->>'phase' <> 'reserved'/.test(sql)) {
+                    raced = true;
+                    // Between matching the claim and accepting the job, the retry is refused and settles the wake.
+                    next = () => { throw new RunError(422, 'run.limits.exceeded', 'the fixture limits changed'); };
+                    await outcome(red(n), 'ignored:fix_refused');
+                }
+                return out;
+            };
+            try { await outcome(runEvent(job), 'ignored:not_a_codes_task'); }
+            finally { db.maybe = maybe; }
+            assert.equal(raced, true);
+            const row = await task(key);
+            assert.equal(row.job_id, null, 'the job is not attached to the fix that could not start');
+            assert.equal(row.state, 'failed');
+            assert.deepEqual(cancelled.slice(before), [job.id], 'the job is stopped');
+            assert.equal((await binding(n)).fix_count, 0);
+        });
+
         await check('a job event that wins before the retry is still adopted and counted, as before', async () => {
             const n = 4103;
             const { key } = await loseFirstAnswer(n, true);
