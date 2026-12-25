@@ -18,9 +18,11 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const net = require('net');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { collectProof } = require('../engine/proof');
-const { createCheckpoints, toolPaths } = require('./checkpoints');
+const { createCheckpoints, toolPaths, restoreReceipt, privateStore, safeName } = require('./checkpoints');
 const { runCheck } = require('./goal-check');
 const { boundedEvidence } = require('../engine/goal');
 const { validatePlan } = require('../engine/model-plan');
@@ -60,15 +62,18 @@ const MAX_RESULT_BYTES = 320 * 1024;
 const IMAGE_MIME = /^image\/(png|jpeg|gif|webp)$/i;
 const BRANCH = /^[A-Za-z0-9._/-]{1,100}$/;
 
-/** git with no prompt and no credential helper; rejects with the command's stderr (tokens scrubbed). */
-function git(args, { cwd, env = {}, timeout = 120_000 } = {}) {
+/**
+ * git with no prompt and no credential helper; rejects with the command's stderr (tokens scrubbed). Its output is text
+ * (UTF-8), or with `raw` the bytes git wrote, for output that may hold bytes UTF-8 cannot carry.
+ */
+function git(args, { cwd, env = {}, timeout = 120_000, raw = false } = {}) {
     return new Promise((resolve, reject) => {
         execFile('git', args, {
-            cwd, timeout, maxBuffer: 32 * 1024 * 1024,
+            cwd, timeout, maxBuffer: 32 * 1024 * 1024, encoding: raw ? 'buffer' : 'utf8',
             env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo', ...env },
         }, (err, stdout, stderr) => {
             if (err) reject(new Error(scrub(String(stderr || err.message)).trim().split('\n').slice(-3).join(' ')));
-            else resolve(String(stdout));
+            else resolve(raw ? stdout : String(stdout));
         });
     });
 }
@@ -326,6 +331,8 @@ function parseArgs(raw, env = process.env) {
         ...(a.skills === false ? { skills: false } : (a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {})),
         // The conversation's work so far (Codes L31 CH4): applied to the clone before the agent starts.
         ...(typeof a.base_patch === 'string' && a.base_patch.trim() && a.base_patch.length <= MAX_PATCH ? { base_patch: a.base_patch } : {}),
+        // W1-R01: the receipt an earlier, unfinished attempt of the same task left (restored only if it verifies).
+        ...(a.recovery && typeof a.recovery === 'object' && !Array.isArray(a.recovery) ? { recovery: a.recovery } : {}),
         ...(goal ? { goal } : {}),
         ...(plan ? { plan, planSource, preset: typeof a.preset === 'string' ? a.preset : null,
             modelFallbacks: Array.isArray(a.model_fallbacks) ? a.model_fallbacks.slice(0, 8).filter((item) => item && typeof item.role === 'string' && typeof item.requested === 'string' && typeof item.model === 'string') : [] } : {}),
@@ -494,8 +501,175 @@ async function changes(dir, since = null) {
         const [added, removed, ...p] = line.split('\t');
         return { path: p.join('\t'), added: added === '-' ? null : Number(added), removed: removed === '-' ? null : Number(removed) };
     });
-    const patch = files.length ? await git(['diff', '--cached', '--no-color', ...from], { cwd: dir }) : '';
-    return { files, patch: patch.length > MAX_PATCH ? patch.slice(0, MAX_PATCH) : patch, patch_truncated: patch.length > MAX_PATCH };
+    const bytes = files.length ? await git(['diff', '--cached', '--no-color', ...from], { cwd: dir, raw: true }) : Buffer.alloc(0);
+    const patch = bytes.toString('utf8');
+    // W1-R01: git diffs a file as text when it holds no NUL, whatever its encoding, but the result is JSON text: a byte
+    // UTF-8 cannot carry (Latin-1 `café`) comes back as U+FFFD. Such a patch is said to be lossy, and it never stands
+    // in for those bytes (reconstructible), nor is it applied for a later turn (server/domain/run-tasks.js).
+    const lossy = !Buffer.from(patch, 'utf8').equals(bytes);
+    return { files, patch: patch.length > MAX_PATCH ? patch.slice(0, MAX_PATCH) : patch, patch_truncated: patch.length > MAX_PATCH, ...(lossy ? { patch_lossy: true } : {}) };
+}
+
+/**
+ * W1-R01: the name an unfinished attempt's clone is held under when no receipt could be saved for it, in the recovery
+ * store's `held/` folder: `codes-held-<task>-<run>`. The name says which task it belongs to; it is never a path.
+ */
+const heldPrefix = (taskId) => `codes-held-${safeName(taskId)}-`;
+const heldNameOf = (taskId, value) => (taskId && typeof value === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(value)
+    && value.startsWith(heldPrefix(taskId)) && value.length > heldPrefix(taskId).length ? value : null);
+/** The ref a held clone keeps the commit its first attempt started from in, so a later receipt still sits on it. */
+const HELD_BASE = 'refs/codes/held/base';
+
+/** A path as the file system resolves it (symlinks followed), for a folder that may not exist yet. */
+function realPath(p) {
+    const rest = [];
+    let head = path.resolve(p);
+    for (;;) {
+        try { return path.join(fs.realpathSync(head), ...rest); } catch {
+            const up = path.dirname(head);
+            if (up === head) return path.resolve(p);
+            rest.unshift(path.basename(head));
+            head = up;
+        }
+    }
+}
+const within = (root, p) => {
+    const rel = path.relative(root, p);
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
+
+/**
+ * W1-R01: the recovery store (OPENVIBE_CODES_RECOVERY_DIR), only where unfinished work outlives the job and stays its
+ * owner's alone. Anything else turns recovery off for the job (`{ store: null, reason }`), so no result ever says work
+ * is kept where it is not:
+ * - never in the job's temporary folder, which goes with the job;
+ * - in a Link job (OPENVIBE_JOB_ID), only inside the person's persistent sandbox (OPENVIBE_SANDBOX): the Link removes
+ *   the job's /tmp, home and working folder when it ends and its root is read-only, so the sandbox is the one place
+ *   that outlives it, and it is that person's alone (made 0700 for them by the Link);
+ * - a plain folder of this user's, owner-only before anything goes into it (privateStore); a symlink is refused.
+ * Unset, recovery is off as it always was, and nothing is said (`{ store: null, reason: null }`).
+ */
+function recoveryStore(env, tmp) {
+    const set = env.OPENVIBE_CODES_RECOVERY_DIR;
+    if (!set) return { store: null, reason: null };
+    const off = (reason) => ({ store: null, reason });
+    if (!path.isAbsolute(set)) return off('the recovery folder is not an absolute path');
+    const store = path.resolve(set);
+    const real = realPath(store);
+    if (within(realPath(tmp), real)) return off('the recovery folder is in the job\'s temporary folder, which goes when the job ends');
+    if (env.OPENVIBE_JOB_ID) {
+        if (!env.OPENVIBE_SANDBOX || !path.isAbsolute(env.OPENVIBE_SANDBOX)) return off('this job has no persistent sandbox that outlives it');
+        const box = realPath(env.OPENVIBE_SANDBOX);
+        if (real === box || !within(box, real)) return off('the recovery folder is not in the person\'s persistent sandbox');
+    }
+    try {
+        privateStore(store);
+    } catch (e) {
+        return off(e && e.code === 'checkpoint.receipt' ? String(e.message).replace(/^checkpoint: /, '') : 'the recovery folder could not be made');
+    }
+    return { store, reason: null };
+}
+
+/**
+ * A copy of a clone (its .git, tracked, untracked and ignored files), checked before it counts: the same commit and the
+ * same changes as the original. A Link job's /tmp is a file system of its own, so a clone moves to the store by copy.
+ */
+async function copyClone(from, to) {
+    fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false, preserveTimestamps: true });
+    const state = async (cwd) => `${await headOf(cwd)}\n${await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd })}`;
+    if (await state(from) !== await state(to)) throw new Error('the copy of the clone does not match it');
+}
+
+/**
+ * W1-R01: hold a clone no receipt could be written for in the recovery store (`held/<name>/repo`), so the next attempt
+ * of its task works in it. It is written under a hidden name and renamed into place only once the copy checks out.
+ */
+async function holdClone(work, store, name) {
+    const root = privateStore(path.join(store, 'held'));
+    const target = path.join(root, name);
+    if (fs.existsSync(target)) throw new Error('already held');
+    const part = path.join(root, `.${name}.part`);
+    fs.rmSync(part, { recursive: true, force: true });
+    fs.mkdirSync(part, { mode: 0o700 });
+    try {
+        await copyClone(work, path.join(part, 'repo'));
+        fs.renameSync(part, target);
+    } finally {
+        fs.rmSync(part, { recursive: true, force: true });
+    }
+}
+
+/**
+ * W1-R01: a held clone an attempt takes over is claimed as `taken/<name>.<id>`, and the attempt listens on a Unix
+ * socket `taken/<id>.sock` for as long as it runs. The kernel closes that socket when the process ends, however it ends
+ * (a Link job killed at its ttl never reaches its `finally`), so a claim whose socket answers is an attempt still at
+ * work, and one whose socket refuses or is gone was abandoned: its clone is still whole (attempts work in a copy) and
+ * the next attempt takes it over. Liveness is the kernel's, not a clock's: a slow attempt is never taken for a dead one,
+ * and it works across the Link's per-job PID and network namespaces, where a process id says nothing.
+ */
+const CLAIM_ID = /^[0-9a-f]{12}$/;
+const claimsOf = (root, name) => {
+    let entries = [];
+    try { entries = fs.readdirSync(root); } catch { return []; }
+    return entries.filter((e) => e.startsWith(`${name}.`) && CLAIM_ID.test(e.slice(name.length + 1)))
+        .map((e) => ({ id: e.slice(name.length + 1), path: path.join(root, e) }));
+};
+/**
+ * The socket's path, reached through a link in the job's own temporary folder: a socket path is limited to about 100
+ * bytes, and the recovery store may sit deeper than that.
+ */
+function claimSocket(dir, root, id) {
+    const link = path.join(dir, 'claims');
+    if (!fs.existsSync(link)) fs.symlinkSync(root, link, 'dir');
+    return path.join(link, `${id}.sock`);
+}
+async function listenClaim(dir, root, id) {
+    if (process.platform === 'win32') throw new Error('no claim socket on Windows');
+    const where = claimSocket(dir, root, id);
+    fs.rmSync(path.join(root, `${id}.sock`), { force: true });
+    const server = net.createServer((socket) => socket.destroy());
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(where, () => { server.off('error', reject); resolve(); });
+    });
+    server.unref();
+    return {
+        close() {
+            try { server.close(); } catch { /* already closed */ }
+            fs.rmSync(path.join(root, `${id}.sock`), { force: true });
+        },
+    };
+}
+/** Whether the attempt that made a claim still runs: only a refused or missing socket says it ended. */
+function claimAlive(dir, root, id) {
+    let where;
+    try { where = claimSocket(dir, root, id); } catch { return Promise.resolve(true); }
+    return new Promise((resolve) => {
+        const socket = net.connect(where);
+        const timer = setTimeout(() => { socket.destroy(); resolve(true); }, 5000);
+        timer.unref();
+        socket.once('connect', () => { clearTimeout(timer); socket.destroy(); resolve(true); });
+        socket.once('error', (e) => { clearTimeout(timer); resolve(!(e && (e.code === 'ECONNREFUSED' || e.code === 'ENOENT'))); });
+    });
+}
+/** A claim's clone goes in one rename first, so what is left under a claim's name is always whole. */
+function dropClaim(root, claimed) {
+    const gone = path.join(root, `.gone-${path.basename(claimed)}`);
+    try { fs.renameSync(claimed, gone); } catch { return; }
+    fs.rmSync(gone, { recursive: true, force: true });
+}
+
+/**
+ * W1-R01: whether a finished attempt's result alone can carry its work on: a patch that is whole, holds no binary
+ * file (`git diff` without --binary only says "Binary files … differ") and no byte its text lost (`patch_lossy`), or no
+ * change at all. Anything else exists only in the clone until it is published.
+ */
+function reconstructible(result) {
+    if (!Array.isArray(result.files) || typeof result.patch !== 'string') return false;
+    if (!result.files.length) return true;
+    if (result.patch_truncated || result.patch_lossy || !result.patch) return false;
+    if (result.files.some((f) => f.added === null || f.removed === null)) return false;
+    return !/^Binary files .* differ$/m.test(result.patch) && !/^GIT binary patch$/m.test(result.patch);
 }
 
 /** The commit a folder is at, or null (not a repository, or no commit yet). */
@@ -895,26 +1069,113 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
     let codeModeRun = null;
     const conductorRestores = [];
     const putBack = () => { if (codeModeRun) codeModeRun.cleanup(); while (conductorRestores.length) { try { conductorRestores.pop()(); } catch { /* best effort */ } } };
+    // W1-R01: unfinished work outlives the scratch clone only through a verified receipt, or the clone held, in a
+    // recovery store that outlives the job and is its owner's alone (recoveryStore). Off unless
+    // OPENVIBE_CODES_RECOVERY_DIR is set, and off for a job where that folder would not outlive it; nothing is pushed or
+    // sent anywhere.
+    const recovery = job.kind === 'code' ? recoveryStore(env, tmp) : { store: null, reason: null };
+    const store = recovery.store;
+    let checkpoints = null;
+    // The commit the agent started from and the checkpoints' run name, for a receipt taken after the checkpoints failed.
+    let startHead = null;
+    let checkpointRun = null;
+    // An earlier attempt of this task whose work is held in the recovery store (no receipt could be saved): this
+    // attempt works in a copy of that clone, or waits. It never starts over in a fresh one while that work is elsewhere.
+    const held = job.kind === 'code' && job.recovery && job.recovery.state === 'held' ? job.recovery : null;
+    let heldBase = null;
+    // The commit a restored receipt's work sits on (its `base`): the earlier attempts' commits on top of it are the work.
+    let restoredBase = null;
+    // The held clone this attempt took over: claimed (moved to the store's `taken/`), and removed only once this
+    // attempt's work is accounted for; otherwise put back under its name. The claim's socket says it is still at work.
+    let taken = null;
+    let claimLive = null;
+    const recoveredWork = () => !!(result.recovered && (result.recovered.state === 'restored' || result.recovered.state === 'reused'));
     try {
         let adapterOptions = null;
-        if (job.kind === 'code') {
-            say({ t: 'step', text: `Cloning ${scrub(job.repo)}${job.ref ? ` (${job.ref})` : ''}` });
-            const auth = gitAuthFor(job.repo, env);
-            const local = localGitSource(job.repo, env);
+        if (job.kind === 'code' && held) {
+            const name = heldNameOf(job.taskId, held.clone);
+            const wait = (reason) => {
+                result.recovered = { state: 'pending', reason };
+                throw new Error(`The earlier attempt's work is not on this machine (${reason}); this attempt waits`);
+            };
+            if (!job.taskId) wait('no task');
+            if (!name) wait('nothing names the clone the work is held in');
+            if (!store) wait('recovery is off on this machine');
+            let heldRoot = null;
+            let takenRoot = null;
             try {
-                await git(['clone', '--depth', '50', ...(job.ref ? ['--branch', job.ref] : []), '--', local || job.repo, work], { timeout: 300_000, ...(auth.env ? { env: auth.env } : {}) });
-                if (local) {
-                    await git(['remote', 'set-url', 'origin', job.repo], { cwd: work });
-                    say({ t: 'step', text: 'Cloned from the disk on this host; the branch is pushed over HTTPS' });
+                heldRoot = privateStore(path.join(store, 'held'));
+                takenRoot = privateStore(path.join(store, 'taken'));
+            } catch { wait('the held clone is not on this machine'); }
+            const from = path.join(heldRoot, name);
+            // This attempt's claim is live before it exists: its socket listens first, so no other attempt ever finds
+            // the claim without an answer while this one runs.
+            const id = crypto.randomBytes(6).toString('hex');
+            try { claimLive = await listenClaim(dir, takenRoot, id); } catch { wait('this machine cannot mark the held clone as taken'); }
+            // The held clone, or else one an earlier attempt took over and abandoned (it ended without putting it back
+            // or finishing: killed, say). One still at work is never taken from it: this attempt waits.
+            let src = fs.existsSync(path.join(from, 'repo', '.git')) ? from : null;
+            let abandoned = null;
+            if (!src) {
+                let busy = false;
+                for (const c of claimsOf(takenRoot, name)) {
+                    if (c.id === id) continue;
+                    if (await claimAlive(dir, takenRoot, c.id)) { busy = true; continue; }
+                    if (fs.existsSync(path.join(c.path, 'repo', '.git'))) { src = c.path; abandoned = c; break; }
                 }
-            } catch (e) { throw new Error(cloneProblem(e.message, job.repo)); }
-            if (auth.env) say({ t: 'step', text: 'Cloned with this machine\'s token for a private repository' });
+                if (!src) wait(busy ? 'another attempt of this task is working in the held clone' : 'the held clone is not on this machine');
+            }
+            // The task's own repository, as the clone was made for it: another one's clone is never worked in.
+            const origin = (await git(['remote', 'get-url', 'origin'], { cwd: path.join(src, 'repo') }).catch(() => '')).trim();
+            if (origin !== job.repo) wait('the held clone is of another repository');
+            // Where the task's work started: everything since it (the earlier attempts' commits too) is the work.
+            heldBase = (await git(['rev-parse', '--verify', '-q', HELD_BASE], { cwd: path.join(src, 'repo') }).catch(() => '')).trim() || null;
+            if (!heldBase) wait('the held clone does not say where its work started');
+            // Claimed in one rename, so two attempts can never both take it; then worked in as a copy, so the held
+            // clone stays whole until this attempt's work is saved, held or finished.
+            const claimed = path.join(takenRoot, `${name}.${id}`);
+            try { fs.renameSync(src, claimed); } catch { wait('the held clone could not be taken over'); }
+            if (abandoned) {
+                fs.rmSync(path.join(takenRoot, `${abandoned.id}.sock`), { force: true });
+                say({ t: 'note', level: 'info', text: 'An earlier attempt took the held clone over and ended without putting it back; its work is picked up from it' });
+            }
+            try {
+                await copyClone(path.join(claimed, 'repo'), work);
+            } catch {
+                fs.rmSync(work, { recursive: true, force: true });
+                try { fs.renameSync(claimed, from); } catch { /* it stays claimed, still whole, and abandoned once this attempt ends */ }
+                wait('the held clone could not be taken over');
+            }
+            taken = { name, from, claimed, root: takenRoot };
+            // From here the work is measured, saved and held from where the task's work started, even if this attempt
+            // fails before its agent starts: a receipt on the earlier attempt's commit would need a commit no fresh
+            // clone has, and the held clone goes once that receipt is saved.
+            startHead = heldBase;
+            result.recovered = { state: 'reused' };
+            say({ t: 'step', text: 'Picked up the earlier attempt\'s clone, held on this machine' });
+        }
+        if (job.kind === 'code') {
+            if (!held) {
+                say({ t: 'step', text: `Cloning ${scrub(job.repo)}${job.ref ? ` (${job.ref})` : ''}` });
+                const auth = gitAuthFor(job.repo, env);
+                const local = localGitSource(job.repo, env);
+                try {
+                    await git(['clone', '--depth', '50', ...(job.ref ? ['--branch', job.ref] : []), '--', local || job.repo, work], { timeout: 300_000, ...(auth.env ? { env: auth.env } : {}) });
+                    if (local) {
+                        await git(['remote', 'set-url', 'origin', job.repo], { cwd: work });
+                        say({ t: 'step', text: 'Cloned from the disk on this host; the branch is pushed over HTTPS' });
+                    }
+                } catch (e) { throw new Error(cloneProblem(e.message, job.repo)); }
+                if (auth.env) say({ t: 'step', text: 'Cloned with this machine\'s token for a private repository' });
+            }
             base = (await git(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: work })).trim();
             result.base = base;
             say({ t: 'step', text: `Working on ${base}` });
             // A turn of a conversation starts from the work of the turns before it. A diff that no longer applies
-            // (the branch moved under it) is said, and the turn starts from the branch as it is.
-            if (job.base_patch) {
+            // (the branch moved under it) is said, and the turn starts from the branch as it is. Beside a recovery (a
+            // receipt or a held clone, which already hold those turns), the diff is only for job runners that know no
+            // recovery: it is never applied here, where it would dirty the clone the receipt is restored into.
+            if (job.base_patch && !job.recovery) {
                 const file = path.join(dir, 'conversation.patch');
                 fs.writeFileSync(file, job.base_patch.endsWith('\n') ? job.base_patch : `${job.base_patch}\n`);
                 try {
@@ -925,6 +1186,19 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                     result.base_patch = 'failed';
                     say({ t: 'note', level: 'warning', text: 'The earlier turns\' changes no longer apply to the branch; this turn starts from the branch as it is.' });
                 }
+            }
+            if (job.recovery && !held) {
+                result.recovered = store && job.taskId
+                    ? restoreReceipt({ cwd: work, store, receipt: job.recovery, task: job.taskId })
+                    : { state: 'pending', reason: 'recovery is off on this machine' };
+                // Work that cannot be proven recoverable is waited for, never redone over or guessed at.
+                if (result.recovered.state !== 'restored') throw new Error(`The earlier attempt's work is not restored yet (${result.recovered.reason}); this attempt waits`);
+                // The work is measured, saved and held from where the task's work started, even if this attempt fails
+                // before its agent starts: the branch may now be on the earlier attempt's own commits, which are part of
+                // that work, and no fresh clone has them.
+                restoredBase = job.recovery.base;
+                startHead = restoredBase;
+                say({ t: 'step', text: `Picked up the earlier attempt's work (checkpoint ${result.recovered.n})` });
             }
             const brief = systemBrief(job, work, env);
             if (brief) {
@@ -1029,8 +1303,11 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                 say({ t: 'step', text: `Code mode: the agent works in scripts${strict ? '' : ' beside its own tools'} (${permission})` });
             }
         }
-        // The commit the agent starts from: what it changes is measured from here, committed by it or not.
-        const startedAt = job.kind === 'code' ? await headOf(work) : null;
+        // The commit the agent starts from: what it changes is measured from here, committed by it or not. In a held
+        // clone taken over, that is where the task's first attempt started: the earlier attempts' commits are part of
+        // the work, reported, published and saved with it, never taken for the branch it started from.
+        const startedAt = job.kind === 'code' ? (heldBase || restoredBase || await headOf(work)) : null;
+        startHead = startedAt;
         const run = job.plan ? {
             runId: job.taskId || 'plan',
             async *[Symbol.asyncIterator]() {
@@ -1065,10 +1342,10 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         // Per-turn checkpoints (Release 1, feat 11): the clone as the agent found it, then one ref per tool batch. They
         // live in this clone only and are never pushed; the result carries the refs and the turn diffs so a review can
         // see the agent's own work apart from what came from elsewhere. A checkpoint failure never fails the run.
-        let checkpoints = null;
         if (job.kind === 'code') {
             try {
-                checkpoints = createCheckpoints({ cwd: work, task: job.taskId || 'task', run: env.OPENVIBE_JOB_ID || run.runId });
+                checkpointRun = env.OPENVIBE_JOB_ID || run.runId;
+                checkpoints = createCheckpoints({ cwd: work, task: job.taskId || 'task', run: checkpointRun, ...(startHead ? { base: startHead } : {}) });
                 checkpoints.capture('start');
             } catch (e) {
                 say({ t: 'note', level: 'warning', text: `Checkpoints are off for this run: ${scrub(e.message)}` });
@@ -1207,6 +1484,76 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         say({ t: 'note', text: result.error });
     } finally {
         putBack();
+        // Work is kept (a receipt, or the clone held) until it is somewhere else for good: an unfinished attempt's
+        // always; a finished one's until it is published (the branch pushed) or its result can rebuild it (a whole
+        // patch, no binary file). A finished attempt whose push failed or was not asked for, with a binary file or a
+        // patch cut to fit, would otherwise leave its bytes nowhere once the clone goes.
+        const finished = !!(result.ok && !result.error);
+        const keep = job.kind === 'code' && (!finished || !((result.push && result.push.pushed === true) || reconstructible(result)));
+        const what = finished ? 'finished work (not published, and more than its diff can carry)' : 'unfinished work';
+        // Whether this attempt's work is accounted for (published or rebuilt from its result, saved or held anew): only
+        // then does a held clone it took over go; otherwise that clone is put back under its name, the earlier work whole.
+        let accounted = finished && !keep;
+        if (job.recovery && !recoveredWork()) {
+            // The earlier attempt's work was not picked up, so it still lives only in its receipt or its held clone:
+            // that goes on to the next attempt as it came, and this attempt's empty clone never stands in for it.
+            const reason = (result.recovered && result.recovered.reason) || 'not restored';
+            const name = held ? heldNameOf(job.taskId, held.clone) : null;
+            result.recovery = held ? { state: 'pending', reason, ...(name ? { held: name } : {}) } : { state: 'pending', reason, receipt: job.recovery };
+            // So does the diff that came beside it (the earlier turns, whole, against the task's start): this attempt
+            // changed nothing of its own, and the site's next turn takes the diff from this result, for a job runner
+            // that knows no recovery. Without it, one waiting attempt would leave the next one only the bare branch.
+            if (job.base_patch && typeof result.patch !== 'string') result.patch = job.base_patch;
+        } else if (store && keep && fs.existsSync(path.join(work, '.git'))) {
+            if (!job.taskId) {
+                // Only a task's own work can be resumed: a job without a task id has nothing to save it for.
+                result.recovery = { state: 'off', reason: 'the job names no task, so its work could not be resumed' };
+            } else {
+                try {
+                    // Checkpoints that failed (or never started) are tried once more now, on the commit the agent
+                    // started from: the clone is about to go, and this is the last chance to save what is in it.
+                    if (!checkpoints) checkpoints = createCheckpoints({ cwd: work, task: job.taskId, run: env.OPENVIBE_JOB_ID || checkpointRun || `run_${started.toString(36)}`, ...(startHead ? { base: startHead } : {}) });
+                    // The latest tree, or no receipt: an older checkpoint must never stand in for the work.
+                    if (!checkpoints.capture('handoff')) throw new Error('no room for a last checkpoint');
+                    result.recovery = { state: 'saved', receipt: checkpoints.saveReceipt(store) };
+                    accounted = true;
+                    say({ t: 'note', level: 'info', text: `The ${what} is saved for the next attempt (checkpoint ${result.recovery.receipt.n})` });
+                } catch {
+                    // No receipt: the clone itself is held in the same store, under its task's name, so the next
+                    // attempt of the task works in it rather than starting over; the result names it, the site passes
+                    // the name on.
+                    const name = `${heldPrefix(job.taskId)}${safeName(checkpointRun || env.OPENVIBE_JOB_ID || `run_${started.toString(36)}`)}`;
+                    try {
+                        if (!startHead) throw new Error('no start commit');
+                        await git(['update-ref', HELD_BASE, startHead], { cwd: work });
+                        await holdClone(work, store, name);
+                        result.recovery = { state: 'pending', reason: 'no durable receipt could be written', held: name };
+                        accounted = true;
+                        say({ t: 'note', level: 'warning', text: `No receipt could be written for the ${what}; its clone is held on this machine for the next attempt` });
+                    } catch {
+                        // Nothing of this attempt's own is kept, but the earlier attempt's work still is, where this one
+                        // found it: the held clone it took over (put back below), or the receipt it restored, whose
+                        // bundle is still in the store. The next attempt picks that up rather than nothing.
+                        const earlier = taken ? { held: taken.name }
+                            : job.recovery && result.recovered && result.recovered.state === 'restored' ? { receipt: job.recovery } : null;
+                        result.recovery = earlier
+                            ? { state: 'pending', reason: `this attempt's work could not be saved; the earlier attempt's is still ${taken ? 'held' : 'saved'}`, ...earlier }
+                            : { state: 'off', reason: `the ${what} could not be saved or held` };
+                        if (earlier) say({ t: 'note', level: 'warning', text: `The ${what} could not be saved or held; the earlier attempt's work goes on to the next attempt` });
+                    }
+                }
+            }
+        } else if (recovery.reason && keep) {
+            result.recovery = { state: 'off', reason: recovery.reason };
+        }
+        // Said, never pretended: with recovery off only the bounded patch carries the work on, as without it.
+        if (result.recovery && result.recovery.state === 'off') say({ t: 'note', level: 'warning', text: `The ${what} is not kept for the next attempt: ${result.recovery.reason}` });
+        if (taken) {
+            if (accounted) dropClaim(taken.root, taken.claimed);
+            else { try { fs.renameSync(taken.claimed, taken.from); } catch { /* it stays claimed, still whole, and abandoned once this attempt ends */ } }
+        }
+        // Only now, with the claim gone or put back, does this attempt stop answering for it.
+        if (claimLive) claimLive.close();
         result.duration_ms = Date.now() - started;
         fs.rmSync(dir, { recursive: true, force: true });
     }

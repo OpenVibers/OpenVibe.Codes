@@ -268,7 +268,8 @@ function unfitFor(adapter, { permission, sandboxed }) {
     return `${adapter.name || adapter.id} has no edits-only mode: outside a sandbox it would run any command. Use --permission full, or run it on a paired machine`;
 }
 
-function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch, store = createStore({ env }), catalog = createHarnesses() } = {}) {
+function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch, store = createStore({ env }), catalog = createHarnesses(),
+    stallTimers = { setTimeout, clearTimeout } } = {}) {
     const adapters = adaptersFor(env);
 
     function agents() {
@@ -384,9 +385,9 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
                             if (stopAt == null) {
                                 let timer;
                                 try {
-                                    const quiet = new Promise((resolve) => { timer = setTimeout(() => resolve(null), stallMs); });
+                                    const quiet = new Promise((resolve) => { timer = stallTimers.setTimeout(() => resolve(null), stallMs); });
                                     next = await Promise.race([pending, quiet, stopped]);
-                                } finally { clearTimeout(timer); }
+                                } finally { stallTimers.clearTimeout(timer); }
                                 if (next == null) { stalled = !controller.signal.aborted; stop(); }
                             }
                             if (next == null) next = await within(pending, Math.max(1, stopAt - performance.now()));

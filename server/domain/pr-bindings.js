@@ -228,8 +228,14 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     async function accept(taskId, jobId) {
         return store.tx(async () => {
             const b = await db.maybe("SELECT * FROM pr_bindings WHERE wake_claim->>'id' = $1 FOR UPDATE", [taskId]);
+            if (!b) {
+                // An earlier receipt may already have settled this claim; a refusal that released it in the meantime
+                // has told the person the fix could not start, so a job is never attached to it here.
+                const row = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND job_id = $2', [taskId, jobId]);
+                return row || null;
+            }
             const attached = await tasks.attachWakeJob(taskId, jobId);
-            if (!attached || !b) return attached; // an earlier receipt may already have settled this claim
+            if (!attached) return attached;
             const w = b.wake_claim;
             if (attached.outcome === 'stopped') await endStoppedWake(b, attached.subject);
             await db.exec('UPDATE pr_wake_deliveries SET settled = true WHERE wake_id = $1', [taskId]);
@@ -247,7 +253,8 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     async function recoverRunJob(jobId, subject, project, run) {
         if (!subject || !project) return null;
         const pending = await db.maybe(`SELECT t.id FROM pr_bindings b JOIN run_tasks t ON t.id = b.wake_claim->>'id'
-            WHERE t.subject = $1 AND t.project_id = $2 AND t.job_id IS NULL LIMIT 1`, [subject, project]);
+            WHERE t.subject = $1 AND t.project_id = $2 AND t.job_id IS NULL LIMIT 1`, [subject, project])
+            || await settledWake(subject, project, null);
         if (!pending) return null;
         let job;
         try { job = await run.read(jobId, { subject, project }); }
@@ -262,22 +269,54 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         const row = matched ? await accept(matched.id, jobId)
             : await db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND job_id = $2 AND subject = $3 AND project_id = $4',
                 [job.idempotency_key, jobId, subject, project]);
-        return row ? { row, job } : null;
+        if (row) return { row, job };
+        // Run said no to a retry after accepting the lost first send: the person was told the fix could not start,
+        // its slot was given back and another fix may run on the branch, so this job is stopped, not adopted.
+        if (!TERMINAL.has(job.state) && await settledWake(subject, project, job.idempotency_key)) {
+            let how = 'cancelled';
+            try { await run.cancel(jobId, { subject, project }); }
+            catch (e) {
+                if (![403, 404, 409].includes(e.status)) throw e; // Events delivers again on any other failure
+                how = `could not cancel (${e.status} ${e.code})`;
+            }
+            log.warn(`[Codes] pr-follow: ${how} Run job ${jobId}, accepted for a fix already settled as refused`);
+        }
+        return null;
     }
 
+    /** A wake settled with no job (refused, or ended with its binding while Run refused it), recently enough that a
+     *  job Run accepted for it may still run. */
+    const SETTLED_WINDOW_MS = 6 * 3600_000; // Run's queued TTL (45 min) plus its longest wall time (90 min), with room
+    function settledWake(subject, project, taskId) {
+        return db.maybe(`SELECT t.id FROM run_tasks t WHERE t.subject = $1 AND t.project_id = $2 AND t.job_id IS NULL
+                AND t.state IN ('failed', 'cancelled') AND t.updated_at > $3 AND ($4::text IS NULL OR t.id = $4)
+                AND EXISTS (SELECT 1 FROM pr_wake_deliveries d WHERE d.wake_id = t.id AND d.settled) LIMIT 1`,
+        [subject, project, store.now() - SETTLED_WINDOW_MS, taskId]);
+    }
+
+    // An earlier send of this claim may have been accepted: only Run's own definite no to the retry (start answers
+    // 'refused' for it) settles it; a Stop or a failure before this send keeps the key until Run proves the outcome.
+    const unsettled = (claim, outcome) => outcome === 'unknown' || (claim.uncertain && outcome !== 'refused');
+
     async function settleUnaccepted(binding, claim, outcome, error) {
-        if (outcome === 'unknown' || claim.uncertain) {
+        if (unsettled(claim, outcome)) {
             await db.exec(`UPDATE pr_bindings SET wake_claim = wake_claim || '{"phase":"unknown","uncertain":true}'::jsonb
                 WHERE id = $1 AND wake_claim->>'lease' = $2`, [binding.id, claim.lease]);
         } else {
-            await store.tx(async () => {
-                const released = await db.maybe("UPDATE pr_bindings SET wake_claim = NULL WHERE id = $1 AND wake_claim->>'lease' = $2 RETURNING id",
+            const rejected = await store.tx(async () => {
+                const released = await db.maybe("UPDATE pr_bindings SET wake_claim = NULL WHERE id = $1 AND wake_claim->>'lease' = $2 RETURNING id, state",
                     [binding.id, claim.lease]);
-                if (released) {
-                    await db.exec('UPDATE pr_wake_deliveries SET settled = true WHERE wake_id = $1', [claim.id]);
-                    await tasks.rejectWake(claim.id, outcome, error);
-                }
+                if (!released) return null;
+                await db.exec('UPDATE pr_wake_deliveries SET settled = true WHERE wake_id = $1', [claim.id]);
+                // A close, merge or Stop comment that ended the binding first wins, as at admission: the wake ended
+                // before it was sent, and nobody is told a fix for an ended pull request could not start.
+                return tasks.rejectWake(claim.id, released.state === 'active' ? outcome : 'stopped', error);
             });
+            // Outside the transaction, as for any task that could not start; the refusal itself is settled.
+            if (rejected && tasks.wakeRejected) {
+                try { await tasks.wakeRejected(rejected); }
+                catch (e) { log.warn(`[Codes] pr-follow ${binding.repo}#${binding.pr_number}: the refusal notice failed: ${String(e && e.message).slice(0, 200)}`); }
+            }
         }
     }
 
@@ -308,7 +347,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                     log.info(`[Codes] pr-follow ${b.repo}#${b.pr_number} woke ${task.id} (${reason}, ${eventId})`);
                 } else {
                     await settleUnaccepted(binding, claim, task.wakeOutcome, task.wakeError);
-                    if (task.wakeOutcome === 'unknown' || claim.uncertain) unknown = true;
+                    if (unsettled(claim, task.wakeOutcome)) unknown = true;
                     else if (task.wakeOutcome === 'refused') refused = true;
                 }
             } catch (e) {
