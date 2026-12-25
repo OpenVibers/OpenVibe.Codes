@@ -456,9 +456,13 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             if (halted.includes(row.id)) row = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
         }
         if (row) return { row, job };
+        if (!await settledWake(subject, project, job.idempotency_key)) return null;
+        // The fix's free-minutes hold, kept when Run refused the retry, now names this job: its events (the caller's
+        // not-a-task path) record when it started and settle the hold with what it ran.
+        if (tasks.freeAttachKey) await tasks.freeAttachKey(job.idempotency_key, jobId);
         // Run said no to a retry after accepting the lost first send: the person was told the fix could not start,
         // its slot was given back and another fix may run on the branch, so this job is stopped, not adopted.
-        if (!TERMINAL.has(job.state) && await settledWake(subject, project, job.idempotency_key)) {
+        if (!TERMINAL.has(job.state)) {
             let how = 'cancelled';
             try { await run.cancel(jobId, { subject, project }); }
             catch (e) {
