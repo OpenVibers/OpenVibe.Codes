@@ -265,9 +265,12 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
      * token at hand, a fleet reading older than five minutes is read again first, so the turn's agent is chosen on
      * today's usage.
      */
-    async function message(task, { text, attachments = [], attachmentIds = [], agent = null, model = undefined, token = null } = {}) {
+    async function message(task, { text, attachments = [], attachmentIds = [], agent = null, model = undefined, token = null, askedAt = null } = {}) {
         const current = (agent != null || model !== undefined) ? await retarget(task, { agent, model }) : task;
         const made = await enqueue(current, { text, attachments, attachmentIds });
+        // The owner's message was taken (enqueue throws on a refusal): an archived conversation comes back to the list,
+        // unless the owner archived it after writing (plan 273; the same rule as run-tasks.js reopenFor).
+        if (askedAt) await db.exec('UPDATE run_tasks SET archived_at = NULL WHERE id = $1 AND archived_at IS NOT NULL AND archived_at <= $2::timestamptz', [current.id, askedAt]);
         await refreshFleet(current.subject, token);
         const started = await startNext(current.id);
         return { message: made, started };
