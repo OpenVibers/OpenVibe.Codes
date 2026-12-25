@@ -359,6 +359,8 @@ async function createApp(opts = {}) {
         if (timer.unref) timer.unref();
         app.locals.sharingTimer = timer;
     }
+    // Mission Control as JSON (GET /api/v1/me/mission, plan new 189): only with CODES_MISSION_CONTROL on, like the page.
+    if (config.missionControl && config.missionControl.enabled) app.use('/api/v1', require('./http/mission-page').createMissionApi(ctx));
     app.use('/api/v1', require('./http/spare-api').createSpareApi({ config, keys, spare: ctx.spare, actorLimits: ctx.actorLimits, log }));
     app.use('/api/v1', createApi(ctx));
     app.use('/api/v1', createSkillsApi({ config, skills: ctx.skills, actorLimits: ctx.actorLimits, log }));
