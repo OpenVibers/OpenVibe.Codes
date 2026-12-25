@@ -24,7 +24,7 @@ const DESCRIPTION = 'The open coding-agent harness: Claude Code, Codex, OpenCode
 const { version: VERSION } = require('../../package.json');
 const INSTALL_HINT = `npm install -g https://codeload.github.com/OpenVibers/OpenVibe.Codes/tar.gz/refs/tags/v${VERSION}`;
 // Sign-in and the API are not for crawlers. The console's old addresses redirect to openvibe.services.
-const DISALLOW = ['/auth/', '/api/', '/tasks', '/run/tasks', '/settings', '/internal/', '/conductor', '/approvals', '/machines', '/memory', '/knowledge', '/usage', '/mission'];
+const DISALLOW = ['/auth/', '/api/', '/tasks', '/run/tasks', '/settings', '/internal/', '/conductor', '/approvals', '/machines', '/memory', '/knowledge', '/usage', '/mission', '/bridge'];
 
 // Titles and one-line summaries for llms.txt. Full text uses the public HTML renderers.
 // These are the pages publicPages() lists (and so the sitemap), so the two cannot name different sets.
