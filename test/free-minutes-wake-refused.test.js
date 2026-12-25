@@ -65,7 +65,9 @@ const runEvent = (j, state, timings) => ev(`run.job.${state === 'running' ? 'sta
         },
     };
     const notify = { async push() { return { sent: true }; } };
-    const t = await boot({ run, notify, env: {
+    // GitHub as Codes reads it before any launch (main's AW-07 rule): the PR is open on the fix's branch.
+    const github = { async pullRequestNow(repo, n) { return { state: 'open', head_ref: `fixture-${n}`, head_same_repo: true }; } };
+    const t = await boot({ run, notify, github, env: {
         CODES_EVENTS_SECRET: SECRET, CODES_PR_FOLLOW_ENABLED: '1',
         CODES_FREE_MINUTES_DAILY: String(DAILY), CODES_SHARED_NODES: SHARED,
     } });
