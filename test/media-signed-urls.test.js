@@ -17,8 +17,19 @@ const { createMedia } = require('../server/media');
     let missing = new Set();
     let broken = [];       // the next downloads answer this way: 'cut' (the answer stops halfway), 'stall' (headers, then
                            // nothing), 'page' (200 with an HTML page)
+    const tokenAsks = [];
+    let tokenAnswer = 'ok';  // Network's token endpoint: 'ok', '503', 'drop' or 'bad' (a refused client)
+    let reject401 = 0;       // answer this many downloads with 401 (Codes' token no longer taken)
     const server = http.createServer((req, res) => {
         const u = new URL(req.url, 'http://x');
+        if (req.method === 'POST' && u.pathname === '/oauth/token') {
+            tokenAsks.push(tokenAnswer);
+            if (tokenAnswer === 'drop') return req.socket.destroy();
+            if (tokenAnswer === '503') { res.writeHead(503, { 'content-type': 'application/json' }); return res.end('{"error":"temporarily_unavailable"}'); }
+            if (tokenAnswer === 'bad') { res.writeHead(401, { 'content-type': 'application/json' }); return res.end('{"error":"invalid_client"}'); }
+            res.writeHead(200, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify({ access_token: `tok${tokenAsks.length}`, token_type: 'Bearer', expires_in: 300 }));
+        }
         const m = /^\/api\/v2\/codes\/objects\/([^/]+)\/download$/.exec(u.pathname);
         if (req.method !== 'GET' || !m) { res.writeHead(404); return res.end(); }
         downloads.push({ id: m[1], ttl: u.searchParams.get('ttl'), subject: req.headers['x-ov-subject'] });
@@ -27,6 +38,11 @@ const { createMedia } = require('../server/media');
         if (how === 'stall') { res.writeHead(200, { 'content-type': 'application/json', 'content-length': '400' }); return res.write('{'); }
         if (how === 'page') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<html><body>Please sign in</body></html>'); }
         setTimeout(() => {
+            if (reject401 > 0) {
+                reject401--;
+                res.writeHead(401, { 'content-type': 'application/problem+json' });
+                return res.end(JSON.stringify({ code: 'token.invalid', status: 401 }));
+            }
             if (busy > 0) {
                 busy--;
                 res.writeHead(429, { 'content-type': 'application/problem+json', 'retry-after': '7' });
@@ -44,7 +60,12 @@ const { createMedia } = require('../server/media');
     const config = { media: { url: `http://127.0.0.1:${server.address().port}`, app: 'codes', ttl: 600 } };
     const tokens = { authHeaders: async () => ({ authorization: 'Bearer svc' }) };
     const fresh = () => createMedia({ config, tokens, now: () => clock });
-    const reset = () => { downloads.length = 0; busy = 0; missing = new Set(); broken = []; };
+    const reset = () => { downloads.length = 0; busy = 0; missing = new Set(); tokenAsks.length = 0; tokenAnswer = 'ok'; reject401 = 0; broken = []; };
+    // The real token client (openvibe-sdk/auth), asking the fake Network on the same server for Codes' Media token.
+    const withNetwork = () => createMedia({
+        config: { ...config, oauth: { clientId: 'codes', clientSecret: 'test-secret' }, networkInternalUrl: config.media.url },
+        now: () => clock,
+    });
 
     await check('two readers asking at once share one lookup, with the configured life', async () => {
         reset();
@@ -146,6 +167,52 @@ const { createMedia } = require('../server/media');
         for (const [a] of got) assert.ok(a && a.busy === true && a.url === '', 'each reader keeps the picture, marked busy');
         clock += got[0][0].retry_after * 1000;
         assert.ok((await media.signed('obj_a', 'sub_ada')).url.startsWith('https://openvibe.media/o/'), 'the next lookup is not stuck behind the stalled one');
+    });
+
+
+    for (const [how, what] of [['503', 'answers 503'], ['drop', 'drops the connection']]) {
+        await check(`Network ${what} for Codes' Media token: the pictures are busy, not missing, and Network is not asked again meanwhile`, async () => {
+            reset();
+            const media = withNetwork();
+            tokenAnswer = how;
+            const list = [{ media: 'obj_a', name: 'a.png', kind: 'image' }, { media: 'obj_b', name: 'b.png', kind: 'image' }];
+            const out = await media.signAttachments(list, 'sub_ada');
+            assert.strictEqual(out.length, 2, 'no picture is dropped as missing');
+            for (const a of out) {
+                assert.strictEqual(a.busy, true, 'marked busy');
+                assert.strictEqual(a.url, '');
+                assert.ok(a.retry_after >= 1 && a.retry_after <= 60);
+            }
+            assert.strictEqual(tokenAsks.length, 1, 'one ask of Network for the whole wave');
+            assert.strictEqual(downloads.length, 0);
+            tokenAnswer = 'ok';
+            clock += 5 * 1000;
+            const again = await media.signAttachments(list, 'sub_ada');
+            assert.ok(again.every((a) => a.url.startsWith('https://openvibe.media/o/') && !a.busy), 'once Network answers, both are signed');
+        });
+    }
+
+    await check('Network refusing Codes\' client (invalid_client) is not busy: nothing to wait for', async () => {
+        reset();
+        const media = withNetwork();
+        tokenAnswer = 'bad';
+        const out = await media.signAttachments([{ media: 'obj_a', name: 'a.png' }], 'sub_ada');
+        assert.deepStrictEqual(out, [], 'left out, as before');
+    });
+
+    await check('Media no longer taking Codes\' token (401): a new token is fetched and the picture is signed, not dropped', async () => {
+        reset();
+        const media = withNetwork();
+        reject401 = 1;
+        const out = await media.signAttachments([{ media: 'obj_a', name: 'a.png' }], 'sub_ada');
+        assert.strictEqual(out.length, 1, 'the picture stays');
+        assert.ok(out[0].url.startsWith('https://openvibe.media/o/obj_a'), 'signed with the new token');
+        assert.strictEqual(downloads.length, 2, 'asked once more, once');
+        assert.strictEqual(tokenAsks.length, 2, 'with a new token');
+        reject401 = 2;
+        const twice = await media.signAttachments([{ media: 'obj_b', name: 'b.png' }], 'sub_ada');
+        assert.deepStrictEqual(twice, [], 'a 401 again with the new token is a refusal: left out');
+        assert.strictEqual(downloads.length, 4, 'and never more than one ask again');
     });
 
     server.closeAllConnections();
