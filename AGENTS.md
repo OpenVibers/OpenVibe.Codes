@@ -109,6 +109,9 @@ never UPDATE a version body.
 - Per-person budgets: starts and cancels 6/minute, 60/hour. `permission` is `review` (read-only),
   `edit` (default) or `full`.
 - Codes never sends or accepts a shared loopback key (tested by grep and at runtime).
+- The task bridge's MCP endpoint (`POST /mcp/tasks`, off unless `CODES_TASK_BRIDGE_ENABLED=1`) takes only the
+  person's own Network token as a Bearer; a 401 names `/.well-known/oauth-protected-resource/mcp/tasks` (RFC 9728),
+  which names Network as the authorization server.
 
 ## Frontend loading model
 

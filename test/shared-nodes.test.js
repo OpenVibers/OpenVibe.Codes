@@ -4,7 +4,8 @@
  * OpenVibe's shared nodes for coding tasks (plan new 269, server/domain/shared-nodes.js). Off by default, and on only
  * with CODES_SHARED_PLACEMENT=1, a daily free-minutes limit and a shared node. While on, a task of a person with no
  * machine of their own is pinned to a shared node, and its Run job names first-party trust; a person with a machine,
- * a task pinned to a machine, a benchmark and a person whose fleet cannot be read are placed as before.
+ * a task pinned to a machine, a benchmark and a person whose fleet cannot be read are never sent to a shared node. A
+ * shared-node job takes the daily limit's hold (domain/free-minutes.js), which pins every job while the limit is on.
  */
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
@@ -78,6 +79,12 @@ const ON = { CODES_SHARED_PLACEMENT: '1', CODES_FREE_MINUTES_DAILY: '30', CODES_
             const row = await tasks.start({ subject: ada.subject, project: PROJECT, args: args() });
             assert.strictEqual(calls[calls.length - 1].node, SHARED, 'the job is pinned to the shared node');
             assert.strictEqual(row.pin, SHARED, 'the task keeps the pin, so its retries and next turns go there too');
+            // The daily limit (domain/free-minutes.js) counts it: the job took a hold on that shared node, and its wall
+            // clock is capped to the hold.
+            const hold = await db.maybe('SELECT node, held_ms FROM codes_free_minute_holds WHERE subject = $1 AND task_id = $2', [ada.subject, row.id]);
+            assert.ok(hold, 'a shared-node job holds free minutes');
+            assert.strictEqual(hold.node, SHARED);
+            assert.strictEqual(calls[calls.length - 1].limits.wall_ms, Number(hold.held_ms));
         });
 
         await check('a person whose machine Bot lists, with no fleet report in Codes yet, is never sent to a shared node', async () => {
@@ -105,8 +112,10 @@ const ON = { CODES_SHARED_PLACEMENT: '1', CODES_FREE_MINUTES_DAILY: '30', CODES_
         await check('a person with a machine, a machine they named and a benchmark are placed as before', async () => {
             const bea = t.network.addUser('bea');
             await onMachine(bea.subject, OWN);
-            await tasks.start({ subject: bea.subject, project: PROJECT, args: args() });
-            assert.strictEqual(calls[calls.length - 1].node, undefined, 'their own machine: Run places it, as before');
+            const own = await tasks.start({ subject: bea.subject, project: PROJECT, args: args() });
+            // While the daily limit is on, free-minutes pins the job to the machine the fleet's router picks: theirs.
+            assert.strictEqual(calls[calls.length - 1].node, OWN, 'their own machine, never a shared node');
+            assert.strictEqual(own.pin, null, 'no shared pin is kept');
             const cal = t.network.addUser('cal');
             await tasks.start({ subject: cal.subject, project: PROJECT, args: args(), pin: OWN });
             assert.strictEqual(calls[calls.length - 1].node, OWN, 'the machine they named wins');
