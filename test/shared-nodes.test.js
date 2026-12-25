@@ -53,6 +53,25 @@ const ON = { CODES_SHARED_PLACEMENT: '1', CODES_FREE_MINUTES_DAILY: '30', CODES_
         ]);
     });
 
+    await check('with shared placement on, a hosted job (plan 271) still names first-party only and is never pinned', async () => {
+        const bodies = [];
+        const config = configLib.load({ NODE_ENV: 'test', ...ON, CODES_HOSTED_JOBS: '1', OV_OAUTH_CLIENT_SECRET: 'local-fixture', CODES_RUN_URL: 'http://mock.run', OV_NETWORK_INTERNAL_URL: 'http://mock.network' });
+        assert.strictEqual(config.run.sharedPlacement, true);
+        assert.strictEqual(config.hosted.enabled, true);
+        assert.strictEqual(configLib.load({ NODE_ENV: 'test' }).run.sharedPlacement, false, 'shared placement off by default');
+        assert.strictEqual(configLib.load({ NODE_ENV: 'test' }).hosted.enabled, false, 'hosted jobs off by default');
+        const client = createRunClient({ config, async fetchImpl(url, init) {
+            if (new URL(url).pathname === '/api/v1/jobs') { bodies.push(JSON.parse(init.body)); return Response.json({ job: { state: 'queued' } }); }
+            return Response.json({ access_token: 'synthetic-token', token_type: 'Bearer', expires_in: 60 });
+        } });
+        await client.submit({ subject: 'usr_a', project: PROJECT, args: {}, key: 'h1', hosted: true });
+        await client.submit({ subject: 'usr_a', project: PROJECT, args: {}, key: 'h2', node: SHARED });
+        assert.deepStrictEqual(bodies.map((b) => [b.node, b.requirements.trust]), [
+            [undefined, ['first-party']], [SHARED, ['user-owned', 'first-party']],
+        ]);
+        await assert.rejects(client.submit({ subject: 'usr_a', project: PROJECT, args: {}, key: 'h3', hosted: true, node: SHARED }), (e) => e.code === 'run.hosted_pinned');
+    });
+
     const calls = [];
     let failNext = false;
     const run = {

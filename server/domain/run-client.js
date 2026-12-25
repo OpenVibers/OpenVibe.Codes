@@ -36,8 +36,9 @@ function createRunClient({ config, fetchImpl = globalThis.fetch, now = () => Dat
         let res;
         let auth;
         try { auth = await tokens.authHeaders(); }
-        catch (e) { throw new RunError(503, 'run.unavailable', `OpenVibe.Run did not answer: ${e.message}`); }
-        if (beforeSend && !await beforeSend()) throw new RunError(409, 'run.submit_not_admitted', 'the pull request wake ended before submission');
+        // Nothing has left Codes yet: such a failure is marked unsent, so a caller knows Run cannot have the request.
+        catch (e) { throw Object.assign(new RunError(503, 'run.unavailable', `OpenVibe.Run did not answer: ${e.message}`), { unsent: true }); }
+        if (beforeSend && !await beforeSend()) throw Object.assign(new RunError(409, 'run.submit_not_admitted', 'the pull request wake ended before submission'), { unsent: true });
         try {
             res = await fetchImpl(`${base}${path}`, {
                 method,
@@ -62,7 +63,12 @@ function createRunClient({ config, fetchImpl = globalThis.fetch, now = () => Dat
      * runs it nowhere else, and refuses it `409 run.job.node_offline` when the machine is away. A job pinned to one of
      * OpenVibe's shared nodes (domain/shared-nodes.js, off by default) also names `first-party` trust, which that node is.
      */
-    async function submit({ subject, project, args, key, limits = null, ttlMs = null, node = null, beforeSend = null }) {
+    /**
+     * `hosted` (plan 271): the job runs on OpenVibe's own workers (trust first-party) and never on a machine of the
+     * person's; such a job is never pinned to a node.
+     */
+    async function submit({ subject, project, args, key, limits = null, ttlMs = null, node = null, beforeSend = null, hosted = false }) {
+        if (hosted && node) throw new RunError(400, 'run.hosted_pinned', 'A hosted job is never pinned to a machine');
         const wall = Math.max(1000, Math.min(90 * 60_000, Number(limits && limits.wall_ms) || Number(args && args.limits && args.limits.ms) || 30 * 60_000));
         const body = {
             class: 'code', artifact: { name: 'openvibe-codes', version: JOB_PROTOCOL }, args,
@@ -73,7 +79,7 @@ function createRunClient({ config, fetchImpl = globalThis.fetch, now = () => Dat
             },
             ttl_ms: Math.max(60_000, Math.min(86_400_000, Number(ttlMs) || 45 * 60_000)),
             egress: 'public',
-            requirements: { kind: 'run.code', mobility: 'job', latency_class: 'background', objective: 'balanced', trust: shared.trustFor(node) },
+            requirements: { kind: 'run.code', mobility: 'job', latency_class: 'background', objective: 'balanced', trust: hosted ? ['first-party'] : shared.trustFor(node) },
             // The machine the job runs on, pinned: a conductor's folder and memory are there (Codes C9c). Absent, Run
             // places the job where it fits, as before.
             ...(node ? { node: String(node).slice(0, 64) } : {}),
