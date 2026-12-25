@@ -278,7 +278,9 @@ function upgrade(id, env = process.env, { to = null, spawn = spawnSync, log = ()
         fs.mkdirSync(path.dirname(link), { recursive: true });
         const tmpLink = `${link}.next-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
         try {
-            fs.symlinkSync(bin, tmpLink);
+            // Relative, as npm's own links are: the same folder seen at another path (a Link job sees the person's
+            // sandbox at /sandbox, the host at its own path; a moved home) still leads to the version.
+            fs.symlinkSync(path.relative(path.dirname(link), bin), tmpLink);
             fs.renameSync(tmpLink, link);
         } finally { fs.rmSync(tmpLink, { force: true }); }
         log(`${id} now runs ${version}${from && from !== version ? ` (was ${from}, kept for the jobs still on it)` : ''}`);

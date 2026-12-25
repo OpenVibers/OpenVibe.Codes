@@ -42,6 +42,8 @@ fi
 prefix=""; spec=""
 while [ $# -gt 0 ]; do [ "$1" = "--prefix" ] && { prefix="$2"; shift; }; spec="$1"; shift; done
 ver="\${spec##*@}"; say="$ver"; [ "$ver" = "4.0.0" ] && say="0.0.1"; [ "$ver" = "7.0.0" ] && say="7.0.0-rc.1"
+# Real npm (bin-links) will not write over a command that is a link it did not make: EEXIST, nothing changed.
+[ -L "$prefix/bin/claude" ] && { echo "npm error code EEXIST" >&2; echo "npm error path $prefix/bin/claude" >&2; exit 1; }
 mkdir -p "$prefix/bin"
 printf '#!/bin/sh\\nenv > "${dumps}/proof-%s"\\necho "%s (Claude Code)"\\n' "$ver" "$say" > "$prefix/bin/claude"
 chmod +x "$prefix/bin/claude"
@@ -189,7 +191,7 @@ const runs = (link) => spawnSync(link, ['--version'], { encoding: 'utf8' }).stdo
             assert.equal(up.ok, true, JSON.stringify(up));
             const where = path.join(fs.realpathSync(base), 'rel-home', 'tools', 'bin', 'claude');
             assert.ok(path.isAbsolute(up.where) && fs.realpathSync(path.dirname(up.where)) === path.dirname(where), up.where);
-            assert.ok(path.isAbsolute(fs.readlinkSync(up.where)), 'the link names an absolute path');
+            assert.ok(!path.isAbsolute(fs.readlinkSync(up.where)), 'the link names its version relative to itself, as npm\'s do');
             process.chdir(os.tmpdir());
             assert.equal(runs(up.where), '1.0.0 (Claude Code)', 'and resolves from anywhere');
             process.chdir(base);
@@ -258,6 +260,53 @@ const runs = (link) => spawnSync(link, ['--version'], { encoding: 'utf8' }).stdo
                 assert.ok(!/^npm_config_/m.test(d), 'no npm_config_* of the runner');
             }
         } finally { fs.rmSync(t.root, { recursive: true, force: true }); fs.rmSync(runnerHome, { recursive: true, force: true }); }
+    });
+
+    // Review of b56e99bd: a Link job sees the person's sandbox at /sandbox while the host sees it at its own path, and a
+    // home can move; and `install` after an upgrade must not run into the upgrade's link.
+    await check('moved-home: the same folder at another path still runs the version the link names', () => {
+        const t = setup();
+        const here = path.join(t.root, 'home-on-the-host');
+        const moved = path.join(t.root, 'home-in-the-job');
+        try {
+            const env = provision.withTools({ ...t.env, OPENVIBE_CODES_HOME: here, HOME: here });
+            assert.equal(provision.upgrade('claude-code', env, { to: '1.0.0' }).ok, true);
+            assert.equal(provision.upgrade('claude-code', env, { to: '2.0.0' }).ok, true);
+            fs.renameSync(here, moved);
+            const there = provision.withTools({ ...t.env, OPENVIBE_CODES_HOME: moved, HOME: moved });
+            const link = path.join(moved, 'tools', 'bin', 'claude');
+            assert.equal(spawnSync(link, ['--version'], { encoding: 'utf8' }).stdout.trim(), '2.0.0 (Claude Code)', 'the link leads to 2.0.0 there too');
+            assert.equal(provision.activeVersion('claude-code', there), '2.0.0');
+            const back = provision.upgrade('claude-code', there, { to: '1.0.0' });
+            assert.deepEqual([back.ok, back.from, back.to], [true, '2.0.0', '1.0.0'], JSON.stringify(back));
+            assert.equal(spawnSync(link, ['--version'], { encoding: 'utf8' }).stdout.trim(), '1.0.0 (Claude Code)');
+        } finally { fs.rmSync(t.root, { recursive: true, force: true }); }
+    });
+
+    await check('install-after-upgrade: install goes side by side once an upgrade owns the link', () => {
+        const t = setup();
+        try {
+            assert.equal(provision.upgrade('claude-code', t.env, { to: '1.0.0' }).ok, true);
+            const running = fs.realpathSync(t.link);
+            // No pin: npm's latest, beside 1.0.0, whose files a job may still be using.
+            const latest = provision.install('claude-code', t.env);
+            assert.equal(latest.ok, true, JSON.stringify(latest));
+            assert.deepEqual([latest.where, latest.version], [t.link, '2.0.0 (Claude Code)']);
+            assert.equal(provision.activeVersion('claude-code', t.env), '2.0.0');
+            assert.equal(spawnSync(running, ['--version'], { encoding: 'utf8' }).stdout.trim(), '1.0.0 (Claude Code)', '1.0.0 is untouched');
+            // The pin, through the alias that shares the command; a kept version is not installed again.
+            const npmRuns = fs.readdirSync(t.dumps).filter((f) => f.startsWith('npm-')).length;
+            const pinned = provision.install('claude-other', { ...t.env, OPENVIBE_CODES_PIN_CLAUDE_OTHER: '1.0.0' });
+            assert.deepEqual([pinned.ok, pinned.version], [true, '1.0.0 (Claude Code)'], JSON.stringify(pinned));
+            assert.equal(fs.readdirSync(t.dumps).filter((f) => f.startsWith('npm-')).length, npmRuns + 1, 'only `npm view`');
+            assert.equal(runs(t.link), '1.0.0 (Claude Code)');
+            // A pin with no published build changes nothing.
+            const missing = provision.install('claude-code', { ...t.env, OPENVIBE_CODES_PIN_CLAUDE_CODE: '3.0.0' });
+            assert.equal(missing.ok, false);
+            assert.match(missing.error, /no published build to install; 1\.0\.0 stays/);
+            assert.equal(provision.activeVersion('claude-code', t.env), '1.0.0');
+            assert.deepEqual(leaked(t.dumps), []);
+        } finally { fs.rmSync(t.root, { recursive: true, force: true }); }
     });
 
     done();

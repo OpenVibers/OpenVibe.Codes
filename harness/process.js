@@ -243,4 +243,4 @@ function exitReason({ code, signal, timedOut, cancelled, stderr, spawnError, tre
     return `${name} ended without a result (exit ${code})${last ? `: ${ev.scrub(last).slice(0, 200)}` : ''}`;
 }
 
-module.exports = { spawnAgent, startProcess, exitReason, signalTree, treeAlive, confirmTree, onIteratorClose, within, cleanupError, CLEANUP_TIMEOUT_MS };
+module.exports = { spawnAgent, startProcess, exitReason, signalTree, treeAlive, groupRunning, confirmTree, onIteratorClose, within, cleanupError, CLEANUP_TIMEOUT_MS };
