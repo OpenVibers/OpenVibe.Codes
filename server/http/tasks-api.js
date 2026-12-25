@@ -756,7 +756,12 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
                         actorRef: { bench: { request, cell: started.length, total, run_id: runId, task_count: matrix.filter((x) => x.model === model && x.harness === harness && x.repetition === repetition).length, benchmark: `${req.params.id}@${Number(definition.version) || 1}`, session, model, provider: (harnessOffer && harnessOffer.provider) || String(model).split('/')[0] || 'unknown', harness, harness_version: (harnessOffer && harnessOffer.version) || 'unknown', repetition, task_id: String(task.id), kind: definition.kind, expected: task.expected, judges: definition.judges || [], scoring: definition.scoring || {}, limits: definition.limits || {} } } });
                     started.push(taskStore.present(taskRow));
                 }
-            } catch (e) { return problem(req, res, 502, 'codes.bench_start_failed', `Codes started ${started.length} of ${total} tasks: ${e.message}`); }
+            } catch (e) {
+                // Today's free minutes on shared nodes used up (domain/free-minutes.js) is the person's own limit, which
+                // every start route answers as a 429 (app.js), never a fault of Codes; the count says how far it got.
+                if (e && e.code === 'codes.free_minutes_used') return problem(req, res, 429, e.code, `Codes started ${started.length} of ${total} tasks: ${e.message}`.slice(0, 400));
+                return problem(req, res, 502, 'codes.bench_start_failed', `Codes started ${started.length} of ${total} tasks: ${e.message}`);
+            }
             return res.status(202).json({ session, tasks: started, task: started[0] || null, total: started.length });
         } finally { benchStarting.delete(p.subject); }
     });
@@ -849,6 +854,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
             ? await taskStore.continueTask(row, { note: text, agent: use.harness || null, model: use.model || null, effort: use.effort || null })
             : await taskStore.messageTask(row, { note: text });
         if (out.error) {
+            if (out.code === 'codes.free_minutes_used') return problem(req, res, 429, out.code, out.error);
             if (out.error === 'no such task') return problem(req, res, 404, 'codes.task_not_found', out.error);
             if (/needs words|at most/.test(out.error)) return problem(req, res, 422, 'codes.message_invalid', out.error);
             if (/stopped on purpose/.test(out.error)) return problem(req, res, 409, 'agents.run_closed', out.error);
@@ -892,7 +898,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const model = typeof b.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:\/#-]{0,99}$/.test(b.model) ? b.model : null;
         const effort = EFFORTS.includes(b.effort) ? b.effort : null;
         const out = await taskStore.continueTask(row, { note: note || (typeof b.text === 'string' ? b.text.slice(0, 4000) : null), agent, model, effort });
-        if (out.error) return problem(req, res, 409, 'codes.task_conflict', out.error);
+        if (out.error) return problem(req, res, out.code === 'codes.free_minutes_used' ? 429 : 409, out.code === 'codes.free_minutes_used' ? out.code : 'codes.task_conflict', out.error);
         // One continuation at a time: an attempt that is already live answers this press, and no second one starts.
         if (!out.live) log.info(`[Codes] task ${row.id} carried on (${agent ? `with ${agent}` : 'by the owner'})`);
         return res.json(await timeline(out.row));
@@ -910,6 +916,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const text = typeof b.text === 'string' ? b.text : (typeof b.note === 'string' ? b.note : null);
         const out = await taskStore.messageTask(row, { note: text });
         if (out.error) {
+            if (out.code === 'codes.free_minutes_used') return problem(req, res, 429, out.code, out.error);
             const status = out.error === 'no such task' ? 404 : /needs words|at most/.test(out.error) ? 422 : 409;
             return problem(req, res, status,
                 status === 404 ? 'codes.task_not_found' : status === 422 ? 'codes.message_invalid' : 'codes.task_conflict', out.error);

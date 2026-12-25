@@ -25,7 +25,7 @@ const MOVED_EXACT = ['/policy/rfc', '/policy/compatibility', '/policy/licensing'
 // Bench calls it server to server with the person's Network token in X-OV-User-Token, and fetch keeps custom headers
 // on a cross-origin 308, so a redirect would hand that token to openvibe.services and the run would never start here.
 // Bench's own /api/v1/benchmarks/:id addresses are not served here and still move.
-const API_STAYS = /^\/api\/v1\/(harnesses|runs|tasks|model-plans|repos$|admin\/repo-sources$|task\/[^/]+\/share|skill\/[^/]+\/share|skills|memory-store|share|shared-with-me|actions|me|connections|conductor|approvals|fleet|knowledge|attachments|sessions\/imports|sessions\/import-links|runner|bridge|benchmarks\/[^/]+\/run\/?$)(\/|$)/;
+const API_STAYS = /^\/api\/v1\/(harnesses|runs|tasks|model-plans|repos$|admin\/repo-sources$|admin\/hosted-jobs|task\/[^/]+\/share|skill\/[^/]+\/share|skills|memory-store|share|shared-with-me|actions|me|connections|conductor|approvals|fleet|knowledge|attachments|sessions\/imports|sessions\/import-links|runner|bridge|benchmarks\/[^/]+\/run\/?$)(\/|$)/;
 
 const under = (p, prefix) => p === prefix || p.startsWith(`${prefix}/`);
 

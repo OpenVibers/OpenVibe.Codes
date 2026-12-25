@@ -129,6 +129,7 @@ No path in Codes sends or accepts a shared loopback key (tested by grep and at r
 - [test/moved.test.js](test/moved.test.js) — every former console address answers 301 or 308 to the same path on openvibe.services, and what stays here is untouched.
 - [test/bench-run-route.test.js](test/bench-run-route.test.js) — Bench's start of a benchmark run is answered here against a stand-in Bench, never redirected with the person's token; Bench's other benchmark addresses still move.
 - [test/bench-run-twice.test.js](test/bench-run-twice.test.js) — that start sent twice starts one matrix: a double click is refused while the first is under way (429), a retry within ten minutes answers the matrix already started, and two starts at once cannot both pass the daily cap.
+- [test/bench-run-free-minutes.test.js](test/bench-run-free-minutes.test.js) — that start, with the daily free minutes on shared nodes on, answers a matrix that runs out part-way with the same 429 `codes.free_minutes_used` as every other start, saying how many of its tasks started.
 - [test/auth-jwks.test.js](test/auth-jwks.test.js) — the Network signing key is fetched and verified: the last good keys through an outage, backoff, readiness reporting the cache.
 - [test/security-session.test.js](test/security-session.test.js) — a session cookie must hold a Network session token, not a FedCM assertion or an app/service token.
 - [test/security-secrets.test.js](test/security-secrets.test.js) — no secret reaches a response, the database or a log line.
@@ -148,6 +149,8 @@ No path in Codes sends or accepts a shared loopback key (tested by grep and at r
 See [.env.example](.env.example). Required in production: `OV_OAUTH_CLIENT_SECRET`, `BASE_URL`, `DATABASE_URL` (and `DATABASE_DIRECT_URL` for the boot migrations, run as the owner). Optional: `VALKEY_URL`, `CODES_LIMITS_MINUTE` / `CODES_LIMITS_HOUR`.
 
 ### OpenVibe.AI's model catalog
+
+Behind `CODES_HOSTED_JOBS` (off by default), the owner can start a coding job on OpenVibe's own Run workers (`POST /api/v1/admin/hosted-jobs` with an `idempotency_key`, [server/domain/hosted-jobs.js](server/domain/hosted-jobs.js)). Each job needs a dollar budget up to `CODES_HOSTED_MAX_USD` and a run time up to `CODES_HOSTED_MAX_MINUTES`. Only a harness whose every model request goes to OpenVibe.AI with the run token is admitted (`openvibe-ai`), and OpenVibe.AI must confirm that it reserves each request's cost from what is left of the budget before the request runs (`admission: reserve`); otherwise the job is refused (`codes.hosted_unmetered`) and Run never sees it. The same key is the same job: a retry answers it, and a start whose reply from Run was lost is `submit_unknown` until a retry finds the job again. The job asks Run for `first-party` workers only and is never pinned to a machine. `POST …/:id/stop` and `POST …/:id/settle` work with the switch off too. Settling checks Run's answer (a job counts as hosted only when it was placed on a node, started, and ran under requirements that exclude user-owned machines) and keeps a versioned receipt of AI's spend counters and Run's metered seconds: `unread` (no counter read), `pending` (inside so far, not final), `within` or `over`. The receipt only rises, and it is final once the job ended and the counters were read 15 minutes after the run tokens expired.
 
 Behind `CODES_AI_CATALOG` (off by default), the model pickers read OpenVibe.AI's `GET /v1/models` with Codes' own Network token and cache the answer five minutes ([server/domain/ai-catalog.js](server/domain/ai-catalog.js)). While AI's own `AI_MODEL_CATALOG` is on, the OpenVibe.AI choices are the dynamic aliases (`openvibe/auto`, `economy`, `balanced`, `fast`, `private`) and then its exact ids (`<org>/<model>[:<quant>]@<revision>`), each with its retail output price per million tokens and its availability on the `<option>`. The chosen id is sent unchanged as `model`; an exact id AI refuses (`ai.model_not_found`, `ai.model_unavailable`) is shown as that error, never swapped for another model. With either flag off, the pickers are exactly as before. A chosen model's answer carries AI's `x_openvibe` disclosure; `resolved_model` is recorded as the attempt's model and shown where Codes already shows it.
 
@@ -192,5 +195,5 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 <!-- versions:start -->
 - openvibe-contracts: v0.501.0
 - openvibe-sdk: v0.248.0
-- openvibe-shared: v4.523.0
+- openvibe-shared: v4.524.0
 <!-- versions:end -->
