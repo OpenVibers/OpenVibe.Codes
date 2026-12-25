@@ -66,6 +66,15 @@ const server = http.createServer((req, res) => {
         await q.goto(`${base}/?run=codes:tsk_7`, { maxMs: 6000 });
         assert.strictEqual((await until(q, 'window.__mounted')).open, 'codes:tsk_7', '?run= opens that session');
 
+        // A "Run here" link (plan 307) names a machine or an agent: the server-rendered form keeps that pick, so nothing
+        // takes over the page.
+        for (const ask of ['machine=dev_01ARZ3NDEKTSV4RRFFQ69G5FD1', 'agent=codex']) {
+            const s = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
+            await s.goto(`${base}/?${ask}`, { maxMs: 6000 });
+            await wait(800);
+            assert.deepStrictEqual(await s.evaluate("[!!document.getElementById('ssr'), !window.__mounted, !window.__harness]"), [true, true, true], `?${ask} keeps the form`);
+        }
+
         // Not served yet: the harness still takes over.
         serveSession = false;
         const r = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
