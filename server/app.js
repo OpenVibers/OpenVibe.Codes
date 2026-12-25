@@ -81,6 +81,7 @@ const { createBenchPriors } = require('./domain/bench-priors');
 const { createPlacementContext } = require('./domain/placement-context');
 const { createGitHub } = require('./domain/github');
 const { createUsage } = require('./domain/usage');
+const { createFreeMinutes } = require('./domain/free-minutes');
 const { assetVersion, send } = require('./render/layout');
 const { html, raw } = require('./render/html');
 
@@ -158,8 +159,9 @@ async function createApp(opts = {}) {
     const sharing = opts.sharing || createSharing({ db: store.db, config, fetchImpl: fetchImpl || globalThis.fetch, log });
     // The skills hub (Compute plan §5, E6): versioned skills, rules and MCP servers, shared through the same SDK.
     const skills = opts.skills || createSkills({ store, sharing, log });
-    const tasks = createRunTasks({ store, run, config, log, userSettings, sessions, outbox, runTokens, connections, attempts, fleet, notices, placementContext, harnesses, knowledge, sharing, attachments, modelPlans, goalVerifier: opts.goalVerifier || null, benchAttemptEnded: opts.benchAttemptEnded || benchPublisher.onTaskTerminal });
-    const ctx = { sessionImports, homes, actorTasks, config, store, keys, aiCatalogConfig, sso, harnesses, log, sessions, outbox, run, tasks, connections, aiCatalog, modelPlans, runTokens, attempts, fleet, notices, notify, userSettings, attachments, benchPublisher, placementOutcomes, benchPriors, placementContext, knowledge, sharing, skills };
+    const freeMinutes = createFreeMinutes({ store, config });
+    const tasks = createRunTasks({ store, run, config, log, userSettings, freeMinutes, sessions, outbox, runTokens, connections, attempts, fleet, notices, placementContext, harnesses, knowledge, sharing, attachments, modelPlans, goalVerifier: opts.goalVerifier || null, benchAttemptEnded: opts.benchAttemptEnded || benchPublisher.onTaskTerminal });
+    const ctx = { freeMinutes, sessionImports, homes, actorTasks, config, store, keys, aiCatalogConfig, sso, harnesses, log, sessions, outbox, run, tasks, connections, aiCatalog, modelPlans, runTokens, attempts, fleet, notices, notify, userSettings, attachments, benchPublisher, placementOutcomes, benchPriors, placementContext, knowledge, sharing, skills };
     // The C4b screens: the person's machines (from Network), their own choices, the GitHub reader and their usage.
     ctx.machines = createMachines({ config, fetchImpl: fetchImpl || globalThis.fetch, log });
     // Spare usage (plan §AD.37): the person's list, started on an agent whose plan resets soon with time left.
@@ -374,7 +376,7 @@ async function createApp(opts = {}) {
     app.use('/api/v1', createAttachmentsApi({ attachments: ctx.attachments, actorLimits: ctx.actorLimits, config, keys, log }));
     app.use('/api/v1', createRunnerApi());
     app.use('/api/v1', createImportsApi({ sessionImports: ctx.sessionImports, actorLimits: ctx.actorLimits, config, keys, log }));
-    app.use('/api/v1', createMeApi({ config, store, sso, keys, run, harnesses, tasks, fleet: () => ctx.fleet, userSettings: ctx.userSettings, github: ctx.github, approvals: ctx.approvals, repoPicker: ctx.repoPicker, forge: ctx.forge, homes: ctx.homes, actorTasks: ctx.actorTasks, actorLimits: ctx.actorLimits, log }));
+    app.use('/api/v1', createMeApi({ config, store, sso, keys, run, harnesses, tasks, fleet: () => ctx.fleet, userSettings: ctx.userSettings, github: ctx.github, approvals: ctx.approvals, repoPicker: ctx.repoPicker, forge: ctx.forge, homes: ctx.homes, actorTasks: ctx.actorTasks, actorLimits: ctx.actorLimits, freeMinutes, log }));
     // The owner's repository sources (ask 348): the dropdown's sources and their order.
     ctx.adminRepos = require('./http/admin-repos').createAdminRepos(ctx);
     app.use('/api/v1', ctx.adminRepos.api);
@@ -442,6 +444,14 @@ async function createApp(opts = {}) {
 
     // eslint-disable-next-line no-unused-vars
     app.use((err, req, res, _next) => {
+        // A start refused because today's free minutes on shared nodes are used (domain/free-minutes.js) is the
+        // person's own limit, not a fault: every start route answers it as a 429 with its plain message.
+        if (err && err.code === 'codes.free_minutes_used' && !res.headersSent) {
+            res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+            const detail = String(err.message || 'Your free minutes on shared nodes are used for today.').slice(0, 300);
+            if (req.path.startsWith('/api/')) return contracts.http.sendProblem(res, 429, err.code, { detail, ctx: req.ov });
+            return res.status(429).type('text/plain').send(`${detail}\n`);
+        }
         // Never log request bodies: forms here carry secrets.
         log.error('[Codes]', err && err.message ? err.message.slice(0, 300) : err);
         if (res.headersSent) return;
