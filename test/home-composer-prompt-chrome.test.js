@@ -212,12 +212,15 @@ async function checkLateStyles(p, network) {
             const ta = document.querySelector(${JSON.stringify(COMPOSER + ' textarea')});
             const ghost = ta?.nextElementSibling;
             const css = document.getElementById('ov-trending-css');
-            const current = ta && window.OVTrending?.current(ta)?.query;
-            if (!ghost?.classList.contains('ovt-ghost') || !css || css.sheet || !current) return null;
-            ta.focus({ preventScroll: true });
+            if (!ghost?.classList.contains('ovt-ghost') || !css || css.sheet || !window.OVTrending) return null;
+            // Shared 4.501.0+ shows the line only once its ghost is positioned
+            // (place()): give the ghost its box, then focus shows the hint.
             ghost.style.position = 'absolute';
             ghost.style.display = 'block';
             ghost.style.boxSizing = 'border-box';
+            ta.focus({ preventScroll: true });
+            const current = window.OVTrending.current(ta)?.query;
+            if (!current) return null;
             const lines = ghost.querySelectorAll('.ovt-line');
             const line = lines[lines.length - 1];
             return { current, viewport: innerWidth, width: ghost.getBoundingClientRect().width,
