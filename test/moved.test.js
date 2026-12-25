@@ -61,6 +61,13 @@ const { movedTo } = require('../server/http/moved');
         }
     });
 
+    await check('the hosted jobs admin (plan 271) and a benchmark session (plan 276) both stay in the one rule', async () => {
+        const session = encodeURIComponent('bmk_demo:1766400000000:abc123');
+        for (const p of ['/api/v1/admin/hosted-jobs', '/api/v1/admin/hosted-jobs/hjb_x/stop', `/api/v1/benchmarks/sessions/${session}/cancel`]) {
+            assert.strictEqual(movedTo({ path: p, originalUrl: p }), null, p);
+        }
+    });
+
     await check('/docs/harnesses is the catalog\'s old address: 301 to /harnesses here', async () => {
         const r = await t.get('/docs/harnesses');
         assert.strictEqual(r.status, 301);

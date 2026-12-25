@@ -387,6 +387,9 @@ async function createApp(opts = {}) {
     // The owner's repository sources (ask 348): the dropdown's sources and their order.
     ctx.adminRepos = require('./http/admin-repos').createAdminRepos(ctx);
     app.use('/api/v1', ctx.adminRepos.api);
+    // Hosted coding jobs (plan 271): owner-only; new jobs only while CODES_HOSTED_JOBS is on.
+    ctx.hostedJobs = require('./domain/hosted-jobs').createHostedJobs({ config, store, run, runTokens, log });
+    app.use('/api/v1', require('./http/admin-hosted-jobs').createAdminHostedJobs(ctx).api);
     ctx.githubLearningRoutes = require('./http/github-learning').createGitHubLearningRoutes(ctx);
     app.use('/api/v1', ctx.githubLearningRoutes.api);
     // The Dock's agent view (Dock K-D3, Agent Streams S1): the person's own desk stream with a view ticket minted here.

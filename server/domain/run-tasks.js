@@ -1458,8 +1458,19 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         return db.one(`INSERT INTO codes_task_messages (id, task_id, n, text, state) VALUES ($1, $2, $3, $4, 'queued') RETURNING *`,
             [store.newId('msg'), row.id, Number(n.n), text]);
     }
+    /**
+     * The owner wrote to the conversation and the write was taken (plan 273): an archived conversation comes back to the
+     * list, unless the owner archived it after writing (askedAt, when the write was sent, on the app's clock like the
+     * archive's own time). Only the owner's write passes askedAt: a service's write, an automatic carry-on, a refused
+     * or a no-op press never reopens it.
+     */
+    async function reopenFor(taskId, askedAt) {
+        if (!askedAt) return;
+        await db.exec('UPDATE run_tasks SET archived_at = NULL WHERE id = $1 AND archived_at IS NOT NULL AND archived_at <= $2::timestamptz', [taskId, askedAt]);
+    }
+
     /** A message to the task: it waits while an attempt is live, and carries the task on when nothing runs. */
-    async function messageTask(row, { note = null } = {}) {
+    async function messageTask(row, { note = null, askedAt = null } = {}) {
         if (!row || !row.id) return { error: 'no such task' };
         const clean = cleanMessage(note);
         if (clean.error) return { error: clean.error };
@@ -1468,13 +1479,15 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         const live = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
         if (live) {
             const message = await queueMessage(row, clean.text);
+            await reopenFor(row.id, askedAt);
             log.info(`[Codes] task ${row.id}: a message waits for the next attempt`);
             return { queued: true, message, attempt: live, row };
         }
-        const carried = await continueTask(row, { note: clean.text });
+        const carried = await continueTask(row, { note: clean.text, askedAt });
         if (carried.live) {
             // An attempt started between the check and the carry-on: the message waits after all.
             const message = await queueMessage(carried.row || row, clean.text);
+            await reopenFor(row.id, askedAt);
             return { queued: true, message, attempt: carried.attempt, row: carried.row || row };
         }
         return carried;
@@ -1488,7 +1501,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
      * continue after a crash, a wrap-up, another manual press — that attempt is returned, and no second one is started
      * beside it. Two sessions on one worktree would fight over the same files.
      */
-    async function continueTask(row, { note = null, agent = null, model = null, effort = null, attachmentIds = [], messageId = null } = {}) {
+    async function continueTask(row, { note = null, agent = null, model = null, effort = null, attachmentIds = [], messageId = null, askedAt = null } = {}) {
         if (!row || !row.id) return { error: 'no such task' };
         const attempts = await attemptStore.list(row.id);
         const ending = attempts[attempts.length - 1];
@@ -1599,6 +1612,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         }
         if (free.hold) await freeMinutes.attach(free.hold.id, job.id);
         await attemptStore.bind(attempt.id, { job_id: job.id, state: 'queued' });
+        // The next attempt started: the owner's write was taken, so an archived conversation comes back (reopenFor).
+        await reopenFor(row.id, askedAt);
         const updated = await db.one('UPDATE run_tasks SET job_id = $2, updated_at = $3 WHERE id = $1 RETURNING *', [row.id, job.id, store.now()]);
         await taskOutbox.emitTask(updated, row.state);
         return { attempt, job, row: updated };

@@ -23,7 +23,7 @@ const MOVED_EXACT = ['/policy/rfc', '/policy/compatibility', '/policy/licensing'
 // their own agents read and add (Know K5), the sessions a person carries here (plan §AD.22), the task bridge (268)
 // and the read and cancel of a benchmark session (plan 276; POST /api/v1/benchmarks/:id/run is not on this list, not
 // even for the id `sessions`).
-const API_STAYS = /^\/api\/v1\/(harnesses|runs|tasks|model-plans|repos$|admin\/repo-sources$|task\/[^/]+\/share|skill\/[^/]+\/share|skills|memory-store|share|shared-with-me|actions|me|connections|conductor|approvals|fleet|knowledge|attachments|sessions\/imports|sessions\/import-links|runner|bridge|benchmarks\/sessions(?!\/[rR][uU][nN]\/?$))(\/|$)/;
+const API_STAYS = /^\/api\/v1\/(harnesses|runs|tasks|model-plans|repos$|admin\/repo-sources$|admin\/hosted-jobs|task\/[^/]+\/share|skill\/[^/]+\/share|skills|memory-store|share|shared-with-me|actions|me|connections|conductor|approvals|fleet|knowledge|attachments|sessions\/imports|sessions\/import-links|runner|bridge|benchmarks\/sessions(?!\/[rR][uU][nN]\/?$))(\/|$)/;
 
 const under = (p, prefix) => p === prefix || p.startsWith(`${prefix}/`);
 
