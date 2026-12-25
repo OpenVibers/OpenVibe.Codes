@@ -243,7 +243,8 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     async function recoverRunJob(jobId, subject, project, run) {
         if (!subject || !project) return null;
         const pending = await db.maybe(`SELECT t.id FROM pr_bindings b JOIN run_tasks t ON t.id = b.wake_claim->>'id'
-            WHERE t.subject = $1 AND t.project_id = $2 AND t.job_id IS NULL LIMIT 1`, [subject, project]);
+            WHERE t.subject = $1 AND t.project_id = $2 AND t.job_id IS NULL LIMIT 1`, [subject, project])
+            || await settledWake(subject, project, null);
         if (!pending) return null;
         let job;
         try { job = await run.read(jobId, { subject, project }); }
@@ -258,11 +259,36 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         const row = matched ? await accept(matched.id, jobId)
             : await db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND job_id = $2 AND subject = $3 AND project_id = $4',
                 [job.idempotency_key, jobId, subject, project]);
-        return row ? { row, job } : null;
+        if (row) return { row, job };
+        // Run said no to a retry after accepting the lost first send: the person was told the fix could not start,
+        // its slot was given back and another fix may run on the branch, so this job is stopped, not adopted.
+        if (!TERMINAL.has(job.state) && await settledWake(subject, project, job.idempotency_key)) {
+            let how = 'cancelled';
+            try { await run.cancel(jobId, { subject, project }); }
+            catch (e) {
+                if (![403, 404, 409].includes(e.status)) throw e; // Events delivers again on any other failure
+                how = `could not cancel (${e.status} ${e.code})`;
+            }
+            log.warn(`[Codes] pr-follow: ${how} Run job ${jobId}, accepted for a fix already settled as refused`);
+        }
+        return null;
     }
 
+    /** A wake settled as refused with no job, recently enough that a job Run accepted for it may still run. */
+    const SETTLED_WINDOW_MS = 6 * 3600_000; // Run's queued TTL (45 min) plus its longest wall time (90 min), with room
+    function settledWake(subject, project, taskId) {
+        return db.maybe(`SELECT t.id FROM run_tasks t WHERE t.subject = $1 AND t.project_id = $2 AND t.job_id IS NULL
+                AND t.state = 'failed' AND t.updated_at > $3 AND ($4::text IS NULL OR t.id = $4)
+                AND EXISTS (SELECT 1 FROM pr_wake_deliveries d WHERE d.wake_id = t.id AND d.settled) LIMIT 1`,
+        [subject, project, store.now() - SETTLED_WINDOW_MS, taskId]);
+    }
+
+    // An earlier send of this claim may have been accepted: only Run's own definite no to the retry (start answers
+    // 'refused' for it) settles it; a Stop or a failure before this send keeps the key until Run proves the outcome.
+    const unsettled = (claim, outcome) => outcome === 'unknown' || (claim.uncertain && outcome !== 'refused');
+
     async function settleUnaccepted(binding, claim, outcome, error) {
-        if (outcome === 'unknown' || claim.uncertain) {
+        if (unsettled(claim, outcome)) {
             await db.exec(`UPDATE pr_bindings SET wake_claim = wake_claim || '{"phase":"unknown","uncertain":true}'::jsonb
                 WHERE id = $1 AND wake_claim->>'lease' = $2`, [binding.id, claim.lease]);
         } else {
@@ -310,7 +336,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                     log.info(`[Codes] pr-follow ${b.repo}#${b.pr_number} woke ${task.id} (${reason}, ${eventId})`);
                 } else {
                     await settleUnaccepted(binding, claim, task.wakeOutcome, task.wakeError);
-                    if (task.wakeOutcome === 'unknown' || claim.uncertain) unknown = true;
+                    if (unsettled(claim, task.wakeOutcome)) unknown = true;
                     else if (task.wakeOutcome === 'refused') refused = true;
                 }
             } catch (e) {
