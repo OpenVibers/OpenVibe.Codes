@@ -212,12 +212,19 @@ async function checkLateStyles(p, network) {
             const ta = document.querySelector(${JSON.stringify(COMPOSER + ' textarea')});
             const ghost = ta?.nextElementSibling;
             const css = document.getElementById('ov-trending-css');
-            const current = ta && window.OVTrending?.current(ta)?.query;
-            if (!ghost?.classList.contains('ovt-ghost') || !css || css.sheet || !current) return null;
-            ta.focus({ preventScroll: true });
-            ghost.style.position = 'absolute';
-            ghost.style.display = 'block';
-            ghost.style.boxSizing = 'border-box';
+            if (!ghost?.classList.contains('ovt-ghost') || !css || css.sheet || !window.OVTrending) return null;
+            if (ghost.style.position !== 'absolute') {
+                ta.focus({ preventScroll: true });
+                ghost.style.position = 'absolute';
+                ghost.style.display = 'block';
+                ghost.style.boxSizing = 'border-box';
+                // Shared (4.523.0) draws no line while its stylesheet has not given the ghost its box, and draws
+                // again only on that stylesheet's load: with the box given here, ask it once to draw now.
+                window.OVTrending.update(ta);
+                return null;
+            }
+            const current = window.OVTrending.current(ta)?.query;
+            if (!current) return null;
             const lines = ghost.querySelectorAll('.ovt-line');
             const line = lines[lines.length - 1];
             return { current, viewport: innerWidth, width: ghost.getBoundingClientRect().width,

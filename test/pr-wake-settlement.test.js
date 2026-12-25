@@ -21,7 +21,8 @@ const ev = (event_type, source, subject, payload, timestamp = at()) => ({
 });
 const gh = (n, type, payload, timestamp) => ev(type, 'github', { type: 'pr', id: `${SLUG}#${n}` }, { repo: SLUG, pr_number: n, ...payload }, timestamp);
 const red = (n, name = 'build') => gh(n, 'github.check.completed', { conclusion: 'failure', check_name: name });
-const comment = (n, body) => gh(n, 'github.pr.commented', { author_type: 'User', author: 'fixture', body });
+// A writer's comment, named by GitHub account id (AW-07: only an account GitHub verifies as a writer steers).
+const comment = (n, body) => gh(n, 'github.pr.commented', { author_type: 'User', author: 'fixture', author_id: 4242, body });
 const ending = (n, how) => how === 'stop' ? comment(n, 'stop') : gh(n, 'github.pr.updated', { action: 'closed', merged: how === 'merge' });
 const finish = () => ({ state: 'succeeded', result: { ok: true, summary: 'the real fixture result' }, timings: { finished_at: at() } });
 const runEvent = (j, state = j.state) => ev(`run.job.${state === 'running' ? 'started' : state}`, 'run',
@@ -65,9 +66,13 @@ const deadline = (promise) => {
             if (!byId.has(id)) throw new RunError(404, 'run.job_not_found');
             return byId.get(id);
         },
-        async cancel() { throw new Error('this fixture never calls Run cancellation'); },
+        // A binding that ends stops the follow-up Run accepted (AW-07): Run confirms the cancel.
+        async cancel(id) { return { id, state: 'cancelled' }; },
     };
-    const t = await boot({ run, env: { CODES_EVENTS_SECRET: SECRET, CODES_PR_FOLLOW_ENABLED: '1' } });
+    // GitHub as Codes reads it before a comment steers and before any launch (AW-07): a writer, an open PR.
+    const github = { async writeAccess(repo, { id }) { return id === 4242; },
+        async pullRequestNow(repo, n) { return { state: 'open', head_ref: `fixture-${n}`, head_same_repo: true }; } };
+    const t = await boot({ run, github, env: { CODES_EVENTS_SECRET: SECRET, CODES_PR_FOLLOW_ENABLED: '1' } });
     const db = t.ctx.store.db;
     const ada = t.network.addUser('ada');
     const bindings = (n) => t.ctx.prBindings.forPr(SLUG, n);
@@ -93,6 +98,18 @@ const deadline = (promise) => {
         const job = finish();
         job.result.push = { pushed: true, branch: `fixture-${n}`, pull_request: `${REPO}/pull/${n}` };
         return t.ctx.tasks.applyEvent(initial, { state: 'succeeded', job, timings: job.timings });
+    };
+    // Bindings written before a PR bound once (AW-07), which the wake still serves: each a finished ticket of its own on
+    // the same PR branch.
+    const preRuleBindings = async (n, k) => {
+        for (let j = 0; j < k; j++) {
+            const args = parseArgs(JSON.stringify({ repo: REPO, prompt: 'Fix a fixture typo', agent: 'claude-code', permission: 'edit' }));
+            const ticket = await t.ctx.tasks.start({ subject: ada.subject, project: PROJECT, args });
+            const job = finish();
+            await t.ctx.tasks.applyEvent(ticket, { state: 'succeeded', job, timings: job.timings });
+            await db.exec(`INSERT INTO pr_bindings (id, task_id, repo, pr_number, role, how_found, branch, state, fix_count, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, 'fix', 'created', $5, 'active', 0, $6, $6)`, [t.ctx.store.newId('prb'), ticket.id, SLUG, n, `fixture-${n}`, t.ctx.store.now()]);
+        }
     };
     const finishWake = async (job, eventState = 'succeeded') => {
         Object.assign(job, finish());
@@ -446,8 +463,9 @@ const deadline = (promise) => {
         await check('two red checks that each pass bindings by during the other\'s slot still spend all 3 automatic fixes', async () => {
             // The interleaving the PostgreSQL run met: A holds the PR's slot while B passes four bindings by; B takes
             // the fifth after A's first fix, so A passes the rest by in turn. Each pause sits outside a transaction.
-            const n = 2140;
-            for (let k = 0; k < 5; k++) await seed(n);
+            // A PR binds once (AW-07), so its other four tickets are bindings written before that rule.
+            const n = 2141; await seed(n); await preRuleBindings(n, 4);
+            assert.equal((await bindings(n)).length, 5);
             const i = sent.length;
             const als = new AsyncLocalStorage();
             const store = t.ctx.store;
@@ -502,7 +520,7 @@ const deadline = (promise) => {
             const req = deliver(red(n));
             try {
                 await deadline(barrier.entered);
-                for (let k = 0; k < 4; k++) await seed(n);
+                await preRuleBindings(n, 4);
                 // The other check passes every binding by while the first one's slot is outstanding.
                 await outcome(red(n, 'another CI'), 'ignored:fix_running');
                 barrier.open();
@@ -516,7 +534,12 @@ const deadline = (promise) => {
 
         await check('two concurrent red checks across five bindings spend exactly 3 automatic fixes; manual work and another PR still run', async () => {
             const n = 2130;
-            for (let k = 0; k < 5; k++) await seed(n);
+            // A PR binds once (AW-07), so its other four tickets are bindings written before that rule.
+            await seed(n);
+            await seed(n);
+            assert.equal((await bindings(n)).length, 1, 'a second ticket\'s result on the PR binds nothing');
+            await preRuleBindings(n, 4);
+            assert.equal((await bindings(n)).length, 5);
             const i = sent.length;
             const replies = await deadline(Promise.all([deliver(red(n)), deliver(red(n, 'another CI'))]));
             for (const r of replies) assert.equal(r.status, 200, r.text);
@@ -533,6 +556,56 @@ const deadline = (promise) => {
             await seed(n + 1);
             await outcome(red(n + 1), 'woke');
             assert.equal(await count(n + 1), 1);
+        });
+
+        await check('a red check that passed the bindings while another held the automatic slot is not left short: 3 fixes', async () => {
+            // A holds the PR's one automatic slot (fix 1, first binding) while B passes the first four bindings; A's slot
+            // settles just before B claims the last one, and A passes the rest while B's request is out. B, the last
+            // holder, looks at the PR again once its slot settles, so the PR still gets its 3 automatic fixes.
+            const n = 2140; await seed(n); await preRuleBindings(n, 4);
+            assert.equal((await bindings(n)).length, 5);
+            const i = sent.length;
+            const first = gate();
+            const second = gate();
+            const { tx } = t.ctx.store;
+            const { exec } = db;
+            next = async (o) => { const j = mint(o); await first.wait(); return j; };
+            const a = deliver(red(n));
+            let b = null;
+            try {
+                await deadline(first.entered);
+                next = async (o) => { const j = mint(o); await second.wait(); return j; };
+                let settled;
+                const aSettled = new Promise((r) => { settled = r; });
+                db.exec = async (...args) => {
+                    const out = await exec(...args);
+                    if (args[0].startsWith('UPDATE pr_bindings SET task_id')) settled();
+                    return out;
+                };
+                let calls = 0;
+                t.ctx.store.tx = async (fn) => {
+                    // Only B runs while A waits on Run: its claims of bindings 1-4 found A's slot; the fifth is the last one.
+                    if (++calls === 5) { first.open(); await aSettled; }
+                    return tx(fn);
+                };
+                b = deliver(red(n, 'another CI'));
+                await deadline(second.entered);
+                t.ctx.store.tx = tx; db.exec = exec;
+                const ra = await deadline(a);
+                assert.equal(ra.status, 200, ra.text);
+                assert.equal(ra.json().outcome, 'woke');
+                second.open();
+                const rb = await deadline(b);
+                assert.equal(rb.status, 200, rb.text);
+                assert.equal(rb.json().outcome, 'woke');
+                assert.equal(sent.length - i, 3);
+                assert.equal(await count(n), 3);
+                assert.deepEqual(sent.slice(i).map((o) => Number(o.args.prompt.match(/Automatic follow-up (\d) of 3/)[1])), [1, 2, 3]);
+                await outcome(red(n), 'ignored:max_fixes');
+            } finally {
+                t.ctx.store.tx = tx; db.exec = exec; first.open(); second.open(); next = null;
+                await deadline(a).catch(() => {}); if (b) await deadline(b).catch(() => {});
+            }
         });
     } finally { await t.close(); }
     done();
