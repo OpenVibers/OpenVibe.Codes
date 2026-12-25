@@ -869,6 +869,42 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
         } finally { await t.close(); }
     });
 
+    await check('follow-up after main: a held recovery and the whole diff ride beside the person\'s words (W1-R01 + brief_text)', async () => {
+        const { boot } = require('./helpers/boot');
+        const submitted = [];
+        let n = 0;
+        const t = await boot({ run: {
+            enabled: true,
+            async submit(o) { n += 1; submitted.push(o); return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2N${String(n).padStart(2, '0')}`, state: 'queued' }; },
+            async read(jobId) { return { id: jobId, state: 'queued', result: null }; },
+            async cancel(jobId) { return { id: jobId, state: 'cancelled' }; },
+            async streamUrl() { throw new Error('not used'); },
+        } });
+        try {
+            const ada = t.network.addUser('ada-recovery');
+            const db = t.ctx.store.db;
+            const span = '\n\n(This request spans Codes, Shared. This task is the Codes part; the others are separate tasks.)';
+            const args = parseArgs(JSON.stringify({ repo: 'https://github.com/OpenVibers/OpenVibe.Codes', prompt: `write the weekly report${span}`, brief_text: 'write the weekly report', agent: 'claude-code' }));
+            const row = await t.ctx.tasks.start({ subject: ada.subject, project: 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', args });
+            const patch = 'diff --git a/report.md b/report.md\nnew file mode 100644\n--- /dev/null\n+++ b/report.md\n@@ -0,0 +1 @@\n+# Weekly\n';
+            const clone = `codes-held-${row.id}-job_1`;
+            const result = { ok: false, summary: 'stopped halfway', patch, recovery: { state: 'pending', reason: 'no durable receipt could be written', held: clone } };
+            await db.exec("UPDATE run_tasks SET state = 'failed', result = $2::jsonb, updated_at = $3 WHERE id = $1", [row.id, JSON.stringify(result), Date.now()]);
+            await db.exec("UPDATE codes_attempts SET state = 'failed', reason = 'error', finished_at = now() WHERE task_id = $1", [row.id]);
+            const fresh = await db.one('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
+            const carried = await t.ctx.tasks.continueTask(fresh, { note: 'finish the table' });
+            assert.ok(!carried.error, carried.error);
+            const next = submitted.at(-1).args;
+            // main's follow-up: the held clone, the whole diff beside it and the task the attempt belongs to
+            assert.deepStrictEqual(next.recovery, { state: 'held', clone });
+            assert.strictEqual(next.base_patch, patch);
+            assert.strictEqual(next.task_id, row.id);
+            // this branch's: the skills brief is matched against the person's words only
+            assert.strictEqual(next.brief_text, 'write the weekly report\n\nfinish the table', JSON.stringify(next.brief_text));
+            assert.doesNotMatch(next.brief_text, /This request spans/);
+        } finally { await t.close(); }
+    });
+
     await check('PR wake after main: the claimed follow-up keeps the PR evidence in the prompt and the person\'s words as brief_text', async () => {
         const { boot } = require('./helpers/boot');
         const submitted = [];
