@@ -188,7 +188,7 @@ async function createApp(opts = {}) {
     tasks.setConductor(ctx.conductor);
     // A ticket follows its pull request (AL5): bindings need tasks (a follow-up is a task), and tasks need
     // bindings (a terminal result with a PR binds it) — wired to each other here, not in a constructor.
-    ctx.prBindings = require('./domain/pr-bindings').createPrBindings({ store, tasks, outbox, config, log });
+    ctx.prBindings = require('./domain/pr-bindings').createPrBindings({ store, tasks, outbox, config, log, github: ctx.github });
     // GitHub issues as tasks (plan §AD.6 (2)): a watched repository's labeled issues; started by server/index.js.
     ctx.issueTickets = require('./domain/issue-tickets').createIssueTickets({ store, tasks, config, log });
     tasks.attachBindings(ctx.prBindings);
@@ -360,6 +360,7 @@ async function createApp(opts = {}) {
         app.locals.sharingTimer = timer;
     }
     const taskBridge = require('./domain/task-bridge').createTaskBridge({ store, now: store.now, secret: config.taskBridge.secret });
+    ctx.taskBridge = taskBridge;   // the owner's page (/bridge) reads it too
     // The harnesses that connected, by what each said it supports (announce_harness on /mcp/tasks).
     const bridgeHarnesses = require('./domain/bridge-harnesses').createBridgeHarnesses({ store, bridge: taskBridge, now: store.now });
     app.use('/api/v1', require('./http/task-bridge-api').createTaskBridgeApi({ config, keys, bridge: taskBridge, harnesses: bridgeHarnesses, actorLimits: ctx.actorLimits, log }));
