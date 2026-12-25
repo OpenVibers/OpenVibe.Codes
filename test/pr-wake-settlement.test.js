@@ -442,6 +442,79 @@ const deadline = (promise) => {
             });
         }
 
+        await check('a red check that met another wake\'s slot cannot take a later binding and leave the earlier ones unwoken', async () => {
+            // The order CI hit on PostgreSQL, made certain: the second delivery skips bindings while the first holds
+            // the slot, the slot frees, and the second claims a later binding while the first is between bindings.
+            const n = 2140;
+            for (let k = 0; k < 3; k++) await seed(n);
+            const i = sent.length;
+            const firstSend = gate();
+            const firstSettled = gate();
+            const secondPast = gate();
+            const secondSend = gate();
+            const tx = t.ctx.store.tx;
+            const many = db.many;
+            const maybe = db.maybe;
+            let locks = 0;
+            let watch = false;
+            let accepted = false;
+            let depth = 0;
+            db.many = (...args) => {
+                if (watch && args[0].startsWith('SELECT id FROM pr_bindings WHERE repo') && args[1][1] === n) locks++;
+                return many(...args);
+            };
+            db.maybe = (...args) => {
+                if (watch && args[0].startsWith("SELECT * FROM pr_bindings WHERE wake_claim->>'id' = $1 FOR UPDATE")) accepted = true;
+                return maybe(...args);
+            };
+            t.ctx.store.tx = async (fn) => {
+                const top = depth++ === 0;
+                const before = locks;
+                try { return await tx(fn); } finally {
+                    depth--;
+                    // Park outside the transaction (PGlite runs one at a time): the second delivery after it passed
+                    // two bindings, the first after its first fix was accepted.
+                    if (top && locks === 2 && before === 1) await secondPast.wait();
+                    if (top && accepted) { accepted = false; await firstSettled.wait(); }
+                }
+            };
+            next = async (o) => {
+                const j = mint(o);
+                await firstSend.wait();
+                next = async (p) => { const k = mint(p); await secondSend.wait(); return k; };
+                return j;
+            };
+            const first = deliver(red(n));
+            let second = null;
+            try {
+                await deadline(firstSend.entered);
+                watch = true;
+                second = deliver(red(n, 'another CI'));
+                const parked = await deadline(Promise.race([secondPast.entered.then(() => true), second.then(() => false)]));
+                firstSend.open();
+                await deadline(firstSettled.entered);
+                secondPast.open();
+                if (parked && await deadline(Promise.race([secondSend.entered.then(() => true), second.then(() => false)]))) {
+                    // The first delivery goes on over the bindings left while the second one's fix is in flight.
+                    firstSettled.open();
+                    await deadline(first);
+                }
+                firstSettled.open();
+                secondSend.open();
+                const replies = await deadline(Promise.all([first, second]));
+                for (const r of replies) assert.equal(r.status, 200, r.text);
+                assert.equal(sent.length - i, 3, 'every binding of the PR is woken once');
+                assert.equal(await count(n), 3);
+                assert.deepEqual(sent.slice(i).map((o) => Number(o.args.prompt.match(/Automatic follow-up (\d) of 3/)[1])), [1, 2, 3]);
+                assert.ok((await bindings(n)).every((b) => Number(b.fix_count) === 1 && b.wake_claim === null));
+                for (const o of sent.slice(i)) await finishWake(byKey.get(o.key));
+            } finally {
+                firstSend.open(); firstSettled.open(); secondPast.open(); secondSend.open();
+                await deadline(Promise.all([first, second].filter(Boolean))).catch(() => {});
+                t.ctx.store.tx = tx; db.many = many; db.maybe = maybe; next = null;
+            }
+        });
+
         await check('two concurrent red checks across five bindings spend exactly 3 automatic fixes; manual work and another PR still run', async () => {
             const n = 2130;
             for (let k = 0; k < 5; k++) await seed(n);
