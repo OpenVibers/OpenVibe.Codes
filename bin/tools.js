@@ -48,9 +48,20 @@ Signed out, the catalogue works and public tools can be found. OPENVIBE_TOOLS_TO
 own tools, making one, and running any tool people made (an mtl_ id: you pay for its run, sent once at
 /api/v1/made-tools/<id>/run). Every tool is also an MCP tool: https://openvibe.tools/mcp`;
 
-class ToolsError extends Error { constructor(message, code = 'tools.failed', errors = null) { super(message); this.code = code; if (errors) this.errors = errors; } }
+class ToolsError extends Error { constructor(message, code = 'tools.failed', errors = null, status = 0) { super(message); this.code = code; if (errors) this.errors = errors; if (status) this.status = status; } }
 
 const MADE_ID = /^mtl_[0-9A-HJKMNP-TV-Z]{26}$/;
+
+/**
+ * A delegated person token (an Apps-page key Connect turned into one, openvibe-sdk auth/delegated.js: typ 'delegated',
+ * scope read|write)? Read from the token's own claims, not verified: it only picks the path. Tools' /mcp reads that
+ * scope before any run (a read-only key runs nothing); its made-tool run route does not, so such a token stays on /mcp.
+ */
+function delegatedToken(token) {
+    const part = String(token || '').split('.')[1];
+    if (!part) return false;
+    try { const c = JSON.parse(Buffer.from(part, 'base64url').toString('utf8')); return !!c && c.typ === 'delegated'; } catch { return false; }
+}
 
 async function http(path, { method = 'GET', body, auth = false, fetchImpl = globalThis.fetch, timeoutMs = 120_000 } = {}) {
     const token = TOKEN();
@@ -64,7 +75,7 @@ async function http(path, { method = 'GET', body, auth = false, fetchImpl = glob
     try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
     if (!res.ok) {
         const errors = data && Array.isArray(data.errors) ? data.errors.slice(0, 20).map((e) => ({ pointer: String((e && e.pointer) || '/'), message: String((e && e.message) || '').slice(0, 200) })) : null;
-        throw new ToolsError(String((data && (data.detail || data.title || data.error)) || `openvibe.tools answered ${res.status}`).slice(0, 300), (data && data.code) || 'tools.failed', errors);
+        throw new ToolsError(String((data && (data.detail || data.title || data.error)) || `openvibe.tools answered ${res.status}`).slice(0, 300), (data && data.code) || 'tools.failed', errors, res.status);
     }
     return data;
 }
@@ -88,6 +99,11 @@ async function runMade(id, input, opts = {}) {
     try {
         d = await http(`/api/v1/made-tools/${encodeURIComponent(id)}/run`, { method: 'POST', body: { input }, auth: true, ...opts });
     } catch (err) {
+        // A 5xx (the proxy's 504 after its 60 s, a 502 while Tools restarts, or Tools' own error mid-run) does not say
+        // the run did not happen: the same warning as no answer, never a plain "failed".
+        if (err instanceof ToolsError && err.status >= 500) {
+            throw new ToolsError(`${err.message.replace(/[.\s]+$/, '')}; the run may still have gone ahead (and been paid), so check before you run it again`, err.code === 'tools.failed' ? 'tools.run.unknown' : err.code, err.errors || null, err.status);
+        }
         if (err instanceof ToolsError) throw err;
         if (err && err.name === 'TimeoutError') throw new ToolsError('openvibe.tools did not answer in time; the run may still have gone ahead (and been paid), so check before you run it again', 'tools.run.timeout');
         throw new ToolsError('openvibe.tools could not be reached; the run may have gone ahead, so check before you run it again', 'tools.unreachable');
@@ -191,7 +207,7 @@ async function tools(argv, { out = (s) => process.stdout.write(`${s}\n`), json: 
         if (sub === 'run') {
             const [tool, ...pairs] = o.rest;
             if (!tool) throw new ToolsError('Name the tool: openvibe-codes tools run dns target=example.com', 'tools.input');
-            if (MADE_ID.test(tool)) {
+            if (MADE_ID.test(tool) && !delegatedToken(TOKEN())) {
                 const m = await runMade(tool, inputOf(pairs, o.input), opts);
                 if (json) { out(JSON.stringify(m)); return m.ok ? 0 : 1; }
                 out(m.ok ? (typeof m.result === 'string' ? m.result : JSON.stringify(m.result, null, 2)) : `failed: ${m.result}`);

@@ -181,6 +181,42 @@ function fake() {
         delete process.env.OPENVIBE_TOOLS_TOKEN;
     });
 
+    await check('run mtl_…: a 5xx (the proxy\'s 504, a 502 in a restart) warns the run may have gone ahead; a read-only delegated key stays on /mcp, where its scope is read', async () => {
+        const ID = 'mtl_01JCZ3NDEKTSV4RRFFQ69G5FA1';
+        const calls = [];
+        let answer = null;
+        const fetchImpl = async (url, init = {}) => { calls.push(new URL(url).pathname); return answer(); };
+        const run = async (args) => { const lines = []; const code = await tools(['run', ...args], { out: (s) => lines.push(s), fetchImpl }); return { code, text: lines.join('\n') }; };
+        process.env.OPENVIBE_TOOLS_TOKEN = 'tok-ada';
+
+        // nginx's /api/ location gives up at 60 s, the model may take 75: its page, not Tools' words.
+        answer = () => new Response('<html><center>504 Gateway Time-out</center></html>', { status: 504, headers: { 'content-type': 'text/html' } });
+        let r = await run([ID, 'note=hi']);
+        assert.deepStrictEqual([r.code, calls.length], [1, 1], 'sent once');
+        assert.match(r.text, /answered 504; the run may still have gone ahead \(and been paid\), so check before you run it again/);
+        answer = () => new Response('<html>502 Bad Gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } });
+        r = await run([ID, '--json']);
+        assert.strictEqual(JSON.parse(r.text).error.code, 'tools.run.unknown', 'not a plain tools.failed');
+        assert.match(JSON.parse(r.text).error.message, /may still have gone ahead/);
+        answer = () => new Response(JSON.stringify({ code: 'tools.made.failed', detail: 'Something went wrong with that tool' }), { status: 500, headers: { 'content-type': 'application/problem+json' } });
+        r = await run([ID, '--json']);
+        assert.deepStrictEqual([JSON.parse(r.text).error.code, /may still have gone ahead/.test(JSON.parse(r.text).error.message)], ['tools.made.failed', true], 'Tools\' own 5xx keeps its code, with the warning');
+        answer = () => new Response(JSON.stringify({ code: 'tools.made.not_found', detail: 'No tool has that id' }), { status: 404, headers: { 'content-type': 'application/problem+json' } });
+        r = await run([ID]);
+        assert.strictEqual(r.text, 'openvibe-codes tools: No tool has that id', 'a refusal before any run stays plain');
+
+        // An Apps-page key Connect turned into a delegated token (openvibe-sdk auth/delegated.js), granted reading only:
+        // Tools' made-tool run route does not read its scope, /mcp does, so the run goes there and is refused.
+        const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+        process.env.OPENVIBE_TOOLS_TOKEN = `${b64({ alg: 'RS256', typ: 'JWT' })}.${b64({ subject_id: 'usr_01JCZ3NDEKTSV4RRFFQ69G5FA1', typ: 'delegated', svc: ['tools'], act: { sub: 'ck_abc' }, scope: 'read', aud: ['openvibe.tools'] })}.sig`;
+        calls.length = 0;
+        answer = () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { isError: true, content: [{ type: 'text', text: 'This key may only read in OpenVibe Tools' }] } }), { status: 200 });
+        r = await run([ID, 'note=hi']);
+        assert.deepStrictEqual(calls, ['/mcp'], 'never the made-tool run route');
+        assert.deepStrictEqual([r.code, r.text], [1, 'failed: This key may only read in OpenVibe Tools']);
+        delete process.env.OPENVIBE_TOOLS_TOKEN;
+    });
+
     await check('help and an unknown command', async () => {
         const lines = [];
         assert.strictEqual(await tools([], { out: (s) => lines.push(s) }), 0);
