@@ -193,6 +193,10 @@ function load(env = process.env) {
         // The Memory page's portable import shows a review (one tick per item, conflicts side by side) before
         // anything is written. Off by default: it needs OpenVibe.AI's import preview.
         memory: { portableReview: bool(env.CODES_MEMORY_PORTABLE_REVIEW) },
+        // The task bridge (plan new 268): owner-scoped tasks a person's own worker claims on a lease. Off unless set.
+        // Claims are an HMAC under CODES_TASK_BRIDGE_SECRET (32+ characters), so a retried claim answers the same claims
+        // after a restart; switched on without it, every bridge route answers 503.
+        taskBridge: { enabled: env.CODES_TASK_BRIDGE_ENABLED === '1', secret: String(env.CODES_TASK_BRIDGE_SECRET || '') },
         // Goal and independent-verification flow (AL1) stays opt-in: a task without a goal behaves exactly as before.
         // The verifier is a cheap fast model on OpenVibe.AI; CODES_GOALS_MODEL may name another rung.
         goals: {
