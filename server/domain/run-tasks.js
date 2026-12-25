@@ -898,10 +898,18 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             finished_at = $6::timestamptz, updated_at = $7 WHERE id = $1 AND job_id IS NULL AND state = 'queued' RETURNING *`,
         [taskId, state, error || null, stopped ? 'stopped' : 'unfinished',
             stopped ? 'the pull request binding ended before submission' : `the task could not start: ${error}`, at, store.now()]);
-        if (!row) return;
+        if (!row) return null;
         const first = await db.maybe('SELECT id FROM codes_attempts WHERE task_id = $1 AND n = 1', [taskId]);
         if (first) await attemptStore.end(first.id, { state, reason: stopped ? 'stopped' : 'refused', finished_at: at });
         await taskOutbox.emitTask(row, 'queued');
+        return row;
+    }
+
+    /** After the release commits: a refused wake is a task that could not start, told and learned from like any other. */
+    async function wakeRejected(row) {
+        if (!row || row.state !== 'failed') return row; // a wake that ended before it was sent needs no one
+        if (notices) await notices.needs(row, row.outcome_note);
+        return recordPlacementOutcome(row);
     }
 
     /** A Run job document (run.job-read-result@1) as the task row. */
@@ -1523,7 +1531,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     return {
-        start, attachWakeJob, rejectWake, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
+        start, attachWakeJob, rejectWake, wakeRejected, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
         latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,
