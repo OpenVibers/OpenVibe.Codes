@@ -74,6 +74,11 @@ async function startNetworkStub() {
             VALUES ($1, 'dev_laptop', 'laptop', 'codex', true, true, '[]'::jsonb, true, now())`, [subject]);
         await db.exec(`INSERT INTO codes_knowledge (id, subject, kind, text, repo, dedupe_key, created_at, updated_at, last_seen_at)
             VALUES ($1, $2, 'lesson', $3, 'github.com/a/b', $4, 1, 1, 1)`, [`kn_${ids.ulid()}`, subject, `${subject} learned this (README.md)`, ids.ulid()]);
+        // The task bridge (plan new 268): a task queued for the person's own worker, and a kept answer for its retry.
+        await db.exec(`INSERT INTO codes_bridge_tasks (id, subject, kind, role, instruction, state, revision, claim_hash, created_at, updated_at)
+            VALUES ($1, $2, 'build', 'builder', $3, 'claimed', 1, $4, 1, 1)`, [`brt_${ids.ulid()}`, subject, `${subject} bridge task`, 'f'.repeat(64)]);
+        await db.exec(`INSERT INTO codes_bridge_requests (subject, request_id, op, response, created_at)
+            VALUES ($1, 'claim-1', 'claim', '{"leases":[]}'::jsonb, 1)`, [subject]);
     }
     const deliver = async (event, { secret = SECRET } = {}) => {
         const body = JSON.stringify({ event, seq: 1 });
@@ -136,6 +141,13 @@ async function startNetworkStub() {
             assert.ok(races, 'races.json is in the export');
             assert.strictEqual(races.content.length, 1, 'Ada’s race only');
             assert.strictEqual(races.content[0].prompt, `${ada} race`);
+            const bridge = part.body.files.find((x) => x.name === 'bridge-tasks.json');
+            assert.ok(bridge, 'bridge-tasks.json is in the export');
+            assert.deepStrictEqual(bridge.content.map((r) => r.instruction), [`${ada} bridge task`], 'Ada’s bridge task only');
+            assert.ok(!('claim_hash' in bridge.content[0]), 'a claim’s hash stays out of the export');
+            const kept = part.body.files.find((x) => x.name === 'bridge-requests.json');
+            assert.ok(kept, 'bridge-requests.json is in the export');
+            assert.deepStrictEqual(kept.content.map((r) => r.request_id), ['claim-1'], 'Ada’s kept answer only');
         });
 
         await check('a deletion erases them, keeps everyone else’s, and confirms once', async () => {
@@ -158,7 +170,7 @@ async function startNetworkStub() {
                 ['codes_attempts', 'task_id', [boTask]], ['codes_task_proof', 'task_id', [boTask]], ['codes_events_inbox', 'task_id', [boTask]],
                 ['codes_notices', 'task_id', [boTask]], ['codes_machine_fleet', 'subject', [bo]],
                 ['codes_run_tokens', 'subject', [bo]], ['codes_user_settings', 'subject', [bo]], ['codes_model_plans', 'subject', [bo]], ['codes_outbox', 'subject', [bo]],
-                ['codes_knowledge', 'subject', [bo]],
+                ['codes_knowledge', 'subject', [bo]], ['codes_bridge_tasks', 'subject', [bo]], ['codes_bridge_requests', 'subject', [bo]],
             ]) {
                 const left = (await db.many(`SELECT ${key} FROM ${table}`)).map((r) => r[key]);
                 assert.deepStrictEqual(left, who, `${table}: only Bo’s row is left`);
