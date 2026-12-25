@@ -72,6 +72,22 @@ const { boot, check, done } = require('./helpers/boot');
             assert.strictEqual(receiptOf(page.text), 'Handed to Studio for Codex \u00b7 Studio did not start it');
         });
 
+        await check('pinning it to the list keeps its machine: the receipt heads the conversation, the Pin answer ends it', async () => {
+            const made = await t.get('/chat', { as: ada, form: { mode: 'code', repo: REPO, text: 'Keep this one', agent: 'codex', machine: STUDIO } });
+            const id = made.headers.get('location').split('/').pop();
+            const pinned = await t.get(`/tasks/${id}/pin`, { as: ada, form: { pin: '1' } });
+            assert.strictEqual(pinned.headers.get('location'), `/tasks/${id}?kept=pinned#kept`);
+            const row = await db.maybe('SELECT pin, pinned_at FROM run_tasks WHERE id = $1', [id]);
+            assert.strictEqual(row.pin, STUDIO, 'the list pin is not the machine pin');
+            assert.ok(row.pinned_at, 'pinned to the list');
+            const page = await t.get(`/tasks/${id}?kept=pinned`, { as: ada });
+            assert.strictEqual(page.status, 200);
+            assert.match(receiptOf(page.text) || '', /^Handed to Studio for Codex \u00b7 /, 'the receipt is still there');
+            assert.strictEqual((page.text.match(/Handed to /g) || []).length, 1, 'one receipt');
+            const at = page.text.indexOf('Handed to '), said = page.text.indexOf('id="kept"');
+            assert.ok(said > at, 'the receipt comes first and the Pin answer last');
+        });
+
         await check('a machine that cannot take it is refused at the start, and no task is made', async () => {
             const before = await count();
             const off = await t.get('/chat', { as: ada, form: { mode: 'code', repo: REPO, text: 'Fix it', agent: 'codex', machine: ATTIC } });

@@ -269,3 +269,15 @@ html.co-has-messenger, html.co-has-messenger body { overflow: hidden; }
 /* Task 186 UI note #1136: the session overlay is on chat pages, which do not load run.css. */
 button.ovse-yai-r { white-space: normal; overflow: visible; text-overflow: clip; max-width: 100%; }
 .ovse-yai-r .ovse-yai-t b { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+
+/* Your list (plan 273): pin a conversation to the top of the rail, or archive it out of the rail. */
+.ch-keep { display: grid; gap: 10px; font-size: 14px; }
+.ch-keep p { margin: 0; color: var(--ch-soft, var(--text-secondary)); line-height: 1.45; }
+.ch-keep-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.ch-keep-acts form { margin: 0; }
+.ch-keep-acts .ovk-btn { min-height: 44px; display: inline-flex; align-items: center; gap: 6px; }
+/* Without JavaScript the panel's button does nothing: on a phone the head's pin link (#keep) opens the drawer at Pin and
+   Archive, and its Close link (any other address) shuts it. A wide screen shows the panel beside the conversation. */
+@media (max-width:1179px) { .ch .ovt-panel:has(#keep:target) { translate: 0 0; visibility: visible; transition: none; } }
+@media (min-width:1180px) { .ch-keep-go { display: none !important; } }
+.ch-keep-close { justify-self: start; min-height: 44px; display: inline-flex; align-items: center; }

@@ -33,6 +33,8 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
                                        command that fixes what is missing; for OpenCode and Codex, the version in use
                                        beside the newest linux-x64 release (--offline: GitHub is not asked)
   openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root)
+  openvibe-codes upgrade <agent…> [--to <version>]   a new version beside the old one, checked with no keys, then
+                                       switched in one step: jobs already running keep the version they started on
   openvibe-codes upgrade-build opencode|codex [--to <version>] [--check]   the newest release with a linux-x64 build,
                                        checked against its digest and run once with no keys, then switched in one step
                                        beside the old one: jobs already running keep the version they started on
@@ -288,6 +290,21 @@ async function main() {
         }
         return bad ? 1 : 0;
     }
+    if (cmd === 'upgrade') {
+        if (!o._.length) { out('which agents? openvibe-codes upgrade claude-code codex …  [--to <version>]'); return 1; }
+        // An option this command does not know (`--to=2.1.0`, a typo) or `--to` with nothing after it would otherwise
+        // fall back to npm's latest: refuse, and change nothing.
+        const unknown = Object.keys(o).filter((key) => !['_', 'json', 'to', 'profile', 'forAgent'].includes(key));
+        if (unknown.length) { out(`upgrade does not know --${unknown[0]}: openvibe-codes upgrade <agent…> [--to <version>]`); return 1; }
+        if ('to' in o && (typeof o.to !== 'string' || !o.to || o.to.startsWith('--'))) { out('--to needs a version (like 2.1.325); nothing was changed'); return 1; }
+        let bad = 0;
+        for (const id of o._) {
+            const r = provision.upgrade(id, env, { to: 'to' in o ? o.to : null, log: (m) => { if (!o.json) out(dim(m)); } });
+            if (o.json) out(JSON.stringify({ id, ...r })); else out(`${r.ok ? '✔' : '✗'} ${id}${r.ok ? ` ${r.from ? `${r.from} → ` : ''}${r.to}` : ` ${r.error}`}`);
+            if (!r.ok) bad++;
+        }
+        return bad ? 1 : 0;
+    }
     if (cmd === 'upgrade-build') {
         // OpenCode and Codex's standalone build: their release builds, never their own updater over the live copy.
         if (!o._.length) { out('which agents? openvibe-codes upgrade-build opencode codex  [--to <version>] [--check]'); return 1; }
@@ -393,13 +410,15 @@ async function main() {
         const where = sandboxEnv(env);
         const rows = await probeWithUsage({ home: where.HOME, env: where });
         if (o.forAgent) {
-            for (const r of rows) out(agentOut.line({ event: 'login', id: r.id, installed: !!r.installed, signed_in: !!r.signed_in, windows: r.windows || [] }));
+            // A credit that expires goes as its own field: the fleet never reads it as a window's reset.
+            for (const r of rows) out(agentOut.line({ event: 'login', id: r.id, installed: !!r.installed, signed_in: !!r.signed_in, windows: r.windows || [], ...(r.credit_expiry ? { credit_expiry: r.credit_expiry } : {}) }));
             return 0;
         }
         if (o.json) { out(JSON.stringify(rows, null, 2)); return 0; }
         for (const r of rows) {
             const windows = r.windows.length ? r.windows.map((w) => `${w.name}${w.used != null ? (w.limit === 100 ? ` ${w.used}% used` : ` ${w.used}/${w.limit}`) : ''}${w.resets_at ? ` (resets ${w.resets_at})` : ''}`).join(', ') : (r.usage_note || '');
-            out(`${r.installed ? '✔' : '·'} ${r.id.padEnd(16)} ${r.signed_in ? 'signed in' : 'not signed in'}${windows ? dim(' · ' + windows) : ''}`);
+            const credits = (r.credit_expiry || []).map((c) => `${c.name}${c.balance != null ? ` ${c.balance}${c.currency ? ` ${c.currency}` : ''} left` : ''}, expires ${c.expires_at} (no reset)`).join(', ');
+            out(`${r.installed ? '✔' : '·'} ${r.id.padEnd(16)} ${r.signed_in ? 'signed in' : 'not signed in'}${windows ? dim(' · ' + windows) : ''}${credits ? dim(' · ' + credits) : ''}`);
         }
         return 0;
     }
