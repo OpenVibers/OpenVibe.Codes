@@ -841,7 +841,13 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                     const refused = !sent || (e instanceof RunError && (e.code === 'run.unconfigured'
                         || (e.status >= 400 && e.status < 500 && e.status !== 408
                             && (e.status !== 409 || e.code === 'run.job.node_offline'))));
-                    if (!refused || prWake.uncertain) return { ...current, wakeOutcome: 'unknown' };
+                    // After a lost answer the key may already name a job, so only Run's own no to this very request
+                    // settles it: a 4xx it sent back, never one Codes made up, a timeout, an expired token (401), a
+                    // rate limit (425/429) or any 409 but node_offline (a conflict may name the first job). A job
+                    // Run did accept before saying no is cancelled when its event arrives (pr-bindings recoverRunJob).
+                    const definite = sent && e instanceof RunError && e.status >= 400 && e.status < 500
+                        && ![401, 408, 425, 429].includes(e.status) && (e.status !== 409 || e.code === 'run.job.node_offline');
+                    if (!refused || (prWake.uncertain && !definite)) return { ...current, wakeOutcome: 'unknown' };
                     return { ...current, wakeOutcome: 'refused', wakeError: e instanceof RunError ? `${e.code}: ${e.message}` : e.message };
                 }
             } else {
