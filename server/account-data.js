@@ -15,6 +15,8 @@
  * - their conductor's turns (codes_conductor_messages, C9b) and the approvals it asked them (codes_approvals);
  * - the events Codes sent about them (codes_outbox);
  * - the last job their tasks finished on each of their machines, per agent (codes_machine_last_jobs): ids and times;
+ * - the tasks they queued for their own worker and what it reported (codes_bridge_tasks, plan new 268), with the
+ *   answers kept for the worker's retries (codes_bridge_requests): never a claim;
  * - telemetry samples that name them: the SDK covers telemetry_samples itself (telemetry.json, then subject NULL).
  *
  * Export carries the tasks whole, and the task-keyed rows as session-lines.json, attempts.json and proof.json.
@@ -96,6 +98,14 @@ const TABLES = [
         erase: { keep: 'deleted in extraErase with its versions, assignments and share rows' },
     },
     { table: 'codes_skill_assignments', subject: 'subject', file: 'skill-assignments.json', order: 'created_at', columns: ['skill_id', 'project', 'created_at'] },
+    // The task bridge (plan new 268): the tasks a person queued for their own worker, with what the worker reported,
+    // and the answers kept for the worker's retries (never a claim: only its hash is on the task, and it stays out).
+    // Both leave with the person and are erased with them.
+    {
+        table: 'codes_bridge_tasks', subject: 'subject', file: 'bridge-tasks.json', order: 'created_at',
+        columns: ['id', 'kind', 'role', 'instruction', 'allowed_paths', 'idempotency_key', 'state', 'revision', 'lease_expires_at', 'progress', 'result', 'created_at', 'updated_at'],
+    },
+    { table: 'codes_bridge_requests', subject: 'subject', file: 'bridge-requests.json', order: 'created_at', columns: ['request_id', 'op', 'response', 'created_at'] },
 ];
 
 // The rows that hang under a person's tasks: exported under the task, erased before it.
