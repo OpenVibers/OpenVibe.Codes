@@ -7,6 +7,7 @@
  *                        at most MAX_OPEN open tasks, counted and inserted under the owner's lock
  *   list(subject, { before })   the owner's view: every open task (pending), a page of finished ones (history, newest
  *                        first, next: the cursor for the page after) and the counts of every state over all their tasks
+ *   board(subject)       the owner's page: blocked and unverified on their own, then open and completed, with the role
  *   notices(subject)     only ids and kinds of queued tasks: never a body
  *   claim(subject, { max, request_id })   at most MAX_LEASES live leases; each claim bumps the task's revision
  *   body(subject, id, claim)              role, instruction, allowed paths: only to a live claim
@@ -114,6 +115,32 @@ function createTaskBridge({ store, now = () => Date.now(), secret = '' }) {
         });
     }
 
+    const countsOf = async (subject) => {
+        const counts = { queued: 0, claimed: 0, completed: 0, unverified: 0, blocked: 0 };
+        for (const r of await db.many('SELECT state, count(*) AS n FROM codes_bridge_tasks WHERE subject = $1 GROUP BY state', [subject])) counts[r.state] = Number(r.n);
+        return counts;
+    };
+
+    /**
+     * The owner's page (/bridge): blocked and unverified tasks each in a list of their own (newest first, PAGE each), so
+     * a finished page of history never hides one; then every open task and the newest completed ones; and the counts.
+     * Each row adds the role (the owner's own label) but never the instruction or the paths: the body stays behind a claim.
+     */
+    async function board(subject) {
+        await expire(subject);
+        const counts = await countsOf(subject);
+        const rows = async (states, order, limit) => (await db.many(`SELECT * FROM codes_bridge_tasks WHERE subject = $1 AND state = ANY($2::text[]) ORDER BY ${order} LIMIT $3`, [subject, states, limit]))
+            .map((r) => ({ ...present(r), role: r.role }));
+        const newest = 'updated_at DESC, id DESC';
+        return {
+            counts, max_leases: MAX_LEASES, shown: PAGE,
+            blocked: await rows(['blocked'], newest, PAGE),
+            unverified: await rows(['unverified'], newest, PAGE),
+            pending: await rows(OPEN, 'created_at, id', MAX_OPEN),
+            completed: await rows(['completed'], newest, PAGE),
+        };
+    }
+
     /**
      * Every open task (bounded by MAX_OPEN), so a queued or claimed one is never hidden behind history; finished ones a
      * page at a time, newest first; and the counts of every state over all the owner's tasks.
@@ -126,8 +153,7 @@ function createTaskBridge({ store, now = () => Date.now(), secret = '' }) {
             after = [m[1], m[2]];
         }
         await expire(subject);
-        const counts = { queued: 0, claimed: 0, completed: 0, unverified: 0, blocked: 0 };
-        for (const r of await db.many('SELECT state, count(*) AS n FROM codes_bridge_tasks WHERE subject = $1 GROUP BY state', [subject])) counts[r.state] = Number(r.n);
+        const counts = await countsOf(subject);
         const pending = await db.many('SELECT * FROM codes_bridge_tasks WHERE subject = $1 AND state = ANY($2::text[]) ORDER BY created_at, id LIMIT $3', [subject, OPEN, MAX_OPEN]);
         const history = after
             ? await db.many('SELECT * FROM codes_bridge_tasks WHERE subject = $1 AND state = ANY($2::text[]) AND (created_at, id) < ($3::bigint, $4::text) ORDER BY created_at DESC, id DESC LIMIT $5', [subject, DONE, after[0], after[1], PAGE + 1])
@@ -248,7 +274,7 @@ function createTaskBridge({ store, now = () => Date.now(), secret = '' }) {
         });
     }
 
-    return { add, list, notices, claim, body, progress, submit, MAX_LEASES, LEASE_MS, MAX_OPEN };
+    return { add, list, board, notices, claim, body, progress, submit, MAX_LEASES, LEASE_MS, MAX_OPEN };
 }
 
 module.exports = { createTaskBridge, MAX_LEASES, LEASE_MS, MAX_OPEN, PAGE };

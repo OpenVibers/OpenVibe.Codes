@@ -25,6 +25,21 @@ const { asyncRouter } = require('./router');
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const BRT = /^brt_[0-9A-HJKMNP-TV-Z]{26}$/;
 
+/**
+ * The person a Bearer header names: their own Network token (issuer Network, audience openvibe.network or
+ * openvibe.codes), else null. A Dock token, a delegated token or a service token names nobody here.
+ */
+async function bearerSubject({ config, keys }, header) {
+    const h = String(header || '');
+    if (!h.startsWith('Bearer ') || !keys) return null;
+    try {
+        if (!keys.loaded()) await keys.ensure();
+        const v = await keys.verifyUser(h.slice(7).trim(), { issuer: config.networkIssuer, audience: [config.oauth.sessionAudience, config.serviceAudience] });
+        const subject = v.ok && typeof v.claims.subject_id === 'string' ? v.claims.subject_id : null;
+        return USER.test(subject || '') ? subject : null;
+    } catch { return null; }
+}
+
 function createTaskBridgeApi({ config, keys, bridge, actorLimits, log = console }) {
     const r = asyncRouter();
     const json = express.json({ limit: '32kb' });
@@ -50,14 +65,7 @@ function createTaskBridgeApi({ config, keys, bridge, actorLimits, log = console 
     };
     async function subjectOf(req) {
         const header = String(req.headers.authorization || '');
-        if (header.startsWith('Bearer ') && keys) {
-            try {
-                if (!keys.loaded()) await keys.ensure();
-                const v = await keys.verifyUser(header.slice(7).trim(), { issuer: config.networkIssuer, audience: [config.oauth.sessionAudience, config.serviceAudience] });
-                const subject = v.ok && typeof v.claims.subject_id === 'string' ? v.claims.subject_id : null;
-                return USER.test(subject || '') ? subject : null;
-            } catch { return null; }
-        }
+        if (header.startsWith('Bearer ') && keys) return await bearerSubject({ config, keys }, header);
         return sameOrigin(req) && req.viewer && req.viewer.kind === 'user' && USER.test(req.viewer.subject || '') ? req.viewer.subject : null;
     }
     /**
@@ -104,4 +112,4 @@ function createTaskBridgeApi({ config, keys, bridge, actorLimits, log = console 
     return r;
 }
 
-module.exports = { createTaskBridgeApi };
+module.exports = { createTaskBridgeApi, bearerSubject };
