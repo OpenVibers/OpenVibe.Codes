@@ -1005,7 +1005,7 @@ ${conductorSection}
     // Mission Control (/mission, plan new 189): the person's orchestration at a glance, behind CODES_MISSION_CONTROL.
     if (config.missionControl && config.missionControl.enabled) r.use(require('./mission-page').createMissionPage(ctx, { page, wrap, header, pill, viewer, signIn, age, conductorState }));
     // The task bridge's queue (/bridge, plan new 268): the owner's view, blocked and unverified on their own; off with the bridge.
-    if (config.taskBridge && config.taskBridge.enabled && ctx.taskBridge) r.use(require('./bridge-page').createBridgePage(ctx, { page, wrap, header, pill, viewer, signIn, age }));
+    if (require('./bridge-page').bridgePageOn(ctx)) r.use(require('./bridge-page').createBridgePage(ctx, { page, wrap, header, pill, viewer, signIn, age }));
 
     // The Memory page (OpenVibe Memory M2b): the person's own notes, in Codes' own kit. The routes live in their own
     // module and borrow this one's kit (the page, the frame, the card, the pill, the flash and the same-origin check).
