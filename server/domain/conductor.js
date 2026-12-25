@@ -416,17 +416,38 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             const next = await db.maybe("SELECT * FROM codes_conductor_messages WHERE task_id = $1 AND state = 'queued' ORDER BY n ASC LIMIT 1", [taskId]);
             if (!next) return { idle: true };
             const attempt = await attemptOf(taskId);
+            // Free minutes on shared nodes (plan new 269): each turn is a job of its own and holds its minutes before
+            // it is taken; none left today and the turn is not taken (it is marked below, and nothing is sent).
+            let free = null;
+            if (tasks.freePlacement) {
+                try {
+                    free = await tasks.freePlacement({ subject: task.subject, agent: task.agent || PRIMARY_AGENT, pin: task.pin || null, taskId, key: next.id, wallMs });
+                } catch (e) {
+                    if (e && e.code === 'codes.free_minutes_used') return { refused: e, next };
+                    throw e;
+                }
+            }
             const message = await db.one("UPDATE codes_conductor_messages SET state = 'running', started_at = $2::timestamptz WHERE id = $1 RETURNING *", [next.id, store.iso()]);
             await db.exec(
                 `UPDATE run_tasks SET state = 'queued', outcome = NULL, outcome_note = NULL, error = NULL, finished_at = NULL,
                     session_complete_at = NULL, updated_at = $2 WHERE id = $1`,
                 [taskId, store.now()],
             );
-            return { task, message, attempt };
+            return { task, message, attempt, free };
         });
+        if (taken.refused) {
+            const why = String(taken.refused.message).slice(0, 500);
+            await store.tx(async () => {
+                await db.exec("UPDATE codes_conductor_messages SET state = 'failed', error = $2, finished_at = $3::timestamptz WHERE id = $1 AND state = 'queued'", [taken.next.id, why, store.iso()]);
+                await db.exec("UPDATE run_tasks SET outcome = 'unfinished', outcome_note = $2, updated_at = $3 WHERE id = $1",
+                    [taskId, `the turn could not start: ${why}`, store.now()]);
+            });
+            log.warn(`[Codes] conductor ${taskId}: the turn could not start: ${why}`);
+            return { error: why, code: taken.refused.code, status: taken.refused.status };
+        }
         if (taken.error || taken.running || taken.idle || taken.stopped) return taken;
 
-        const { task, message: turn, attempt } = taken;
+        const { task, message: turn, attempt, free } = taken;
         // The agent this turn runs on (failover), the session it resumes, and — when it is not the agent of the last
         // turn — what happened in the conversation while it was away.
         let over = null;
@@ -453,6 +474,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             over = null;
         }
         let job;
+        let submitting = false;
         try {
             // Who leads can be an API harness too (DeepSeek, OpenVibe.AI, a local model): that turn is funded like a
             // coding task, with the person's own key or a run token. A plan CLI needs nothing here.
@@ -468,14 +490,20 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             }
             if (funding && funding.env && Object.keys(funding.env).length) args.env = funding.env;
             if (funding && attempt) await attempts.bind(attempt.id, { run_mode: funding.mode });
+            // A turn on a shared node runs no longer than its free-minutes hold.
+            const wall = free && free.hold ? Math.min(wallMs, free.hold.held_ms) : wallMs;
+            submitting = true;
             job = await run.submit({
                 subject: task.subject, project: task.project_id, args, key: turn.id,
-                limits: { wall_ms: wallMs, cpu_ms: wallMs, mem_bytes: 4 * 1024 ** 3 }, ttlMs: Math.min(86_400_000, wallMs + 10 * 60_000),
+                limits: { wall_ms: wall, cpu_ms: wall, mem_bytes: 4 * 1024 ** 3 }, ttlMs: Math.min(86_400_000, wallMs + 10 * 60_000),
                 // Pinned to the machine the person chose (Codes C9c): the turn resumes a session whose folder and
-                // memory are there, so Run must not place it anywhere else.
-                node: task.pin || null,
+                // memory are there, so Run must not place it anywhere else. While the free-minutes limit is on, an
+                // unpinned turn goes to the machine it was counted for.
+                node: (free && free.node) || task.pin || null,
             });
         } catch (e) {
+            // Run's answer unknown (a timeout, a 5xx): it may be running the turn, so its hold stays; a refusal gives it back.
+            if (tasks.freeAfterFailedSubmit) await tasks.freeAfterFailedSubmit(free, e, submitting);
             const why = String((e && (e.detail || e.message)) || 'the turn could not start').slice(0, 500);
             await store.tx(async () => {
                 await db.exec("UPDATE codes_conductor_messages SET state = 'failed', error = $2, finished_at = $3::timestamptz WHERE id = $1", [turn.id, why, store.iso()]);
@@ -485,6 +513,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             log.warn(`[Codes] conductor ${task.id}: the turn could not start: ${why}`);
             return { error: why };
         }
+        if (tasks.freeAttach) await tasks.freeAttach(free, job.id);
         await store.tx(async () => {
             if (attempt) await attempts.bind(attempt.id, { job_id: job.id, state: 'queued', machine: task.machine, model: (over && over.model) || task.model });
             await db.exec("UPDATE codes_conductor_messages SET job_id = $2 WHERE id = $1", [turn.id, job.id]);

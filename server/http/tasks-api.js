@@ -32,6 +32,7 @@ const { serviceAuth, capabilities, http, validate } = require('openvibe-contract
 const { asyncRouter } = require('./router');
 const { parseArgs } = require('../../harness/job');
 const { createRunTasks, TERMINAL } = require('../domain/run-tasks');
+const { createAgentsRunView } = require('../domain/agents-run');
 const { createTaskEvents } = require('./task-events');
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
 const { expandMatrix } = require('../domain/bench');
@@ -774,6 +775,9 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
     });
 
     const agentRuns = require('../agent-ui/codes').createCodesRuns({ store, fallback: require('../agent-ui/titles').createTitleFallback({ config, clean: require('../agent-ui/codes').clean }) });
+    const agentsRun = createAgentsRunView({ store, harnesses, config });
+    const wantsAgentsRun = (req) => String(req.query.shape || req.query.contract || '') === 'agents.run@1'
+        || /application\/vnd\.openvibe\.agents\.run\+json/i.test(String(req.get('accept') || ''));
     r.get('/runs/:id', guardAny('codes.task.read'), actorLimits.reads('codes.read'), async (req, res) => {
         const match = /^(tsk_[0-9A-HJKMNP-TV-Z]{26})(?:~([1-9][0-9]*))?$/.exec(req.params.id);
         const attempt = match && match[2] ? Number(match[2]) : null;
@@ -782,6 +786,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const row = task && await agentRuns.resolve(task, attempt);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
         if (!(config.agentUiSetting ? config.agentUiSetting() : config.agentUi)) return problem(req, res, 404, 'codes.runs_disabled', 'Run streams are disabled.');
+        if (wantsAgentsRun(req)) return res.json(await agentsRun(row));
         return res.json(await agentRuns.snapshot(row));
     });
     r.get('/runs/:id/events', guardAny('codes.task.read'), actorLimits.reads('codes.read'), async (req, res) => {
@@ -826,6 +831,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
             ? await taskStore.continueTask(row, { note: text, agent: use.harness || null, model: use.model || null, effort: use.effort || null, askedAt })
             : await taskStore.messageTask(row, { note: text, askedAt });
         if (out.error) {
+            if (out.code === 'codes.free_minutes_used') return problem(req, res, 429, out.code, out.error);
             if (out.error === 'no such task') return problem(req, res, 404, 'codes.task_not_found', out.error);
             if (/needs words|at most/.test(out.error)) return problem(req, res, 422, 'codes.message_invalid', out.error);
             if (/stopped on purpose/.test(out.error)) return problem(req, res, 409, 'agents.run_closed', out.error);
@@ -870,7 +876,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const model = typeof b.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:\/#-]{0,99}$/.test(b.model) ? b.model : null;
         const effort = EFFORTS.includes(b.effort) ? b.effort : null;
         const out = await taskStore.continueTask(row, { note: note || (typeof b.text === 'string' ? b.text.slice(0, 4000) : null), agent, model, effort, askedAt });
-        if (out.error) return problem(req, res, 409, 'codes.task_conflict', out.error);
+        if (out.error) return problem(req, res, out.code === 'codes.free_minutes_used' ? 429 : 409, out.code === 'codes.free_minutes_used' ? out.code : 'codes.task_conflict', out.error);
         // One continuation at a time: an attempt that is already live answers this press, and no second one starts.
         if (!out.live) log.info(`[Codes] task ${row.id} carried on (${agent ? `with ${agent}` : 'by the owner'})`);
         return res.json(await timeline(out.row));
@@ -889,6 +895,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const text = typeof b.text === 'string' ? b.text : (typeof b.note === 'string' ? b.note : null);
         const out = await taskStore.messageTask(row, { note: text, askedAt });
         if (out.error) {
+            if (out.code === 'codes.free_minutes_used') return problem(req, res, 429, out.code, out.error);
             const status = out.error === 'no such task' ? 404 : /needs words|at most/.test(out.error) ? 422 : 409;
             return problem(req, res, status,
                 status === 404 ? 'codes.task_not_found' : status === 422 ? 'codes.message_invalid' : 'codes.task_conflict', out.error);
