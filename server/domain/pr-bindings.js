@@ -152,11 +152,11 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             // event may recover only an existing automatic slot, preserving that slot's original input.
             if (old && !sameDelivery && (!automatic || !old.automatic)) return { waiting: !automatic };
             const now = store.now();
-            if (old && old.phase !== 'unknown' && now - old.at < LEASE_MS) return { waiting: Boolean(sameDelivery) };
+            if (old && old.phase !== 'unknown' && now - old.at < LEASE_MS) return { waiting: Boolean(sameDelivery), yielded: !sameDelivery };
             const fixes = rows.reduce((n, r) => n + Number(r.fix_count), 0);
             if (!old && automatic && fixes >= MAX_FIXES_PER_PR) return { capped: true };
             // One unresolved automatic slot per PR. This also keeps its "N of 3" stable over a refusal/retry.
-            if (!old && automatic && rows.some((r) => r.wake_claim?.automatic)) return {};
+            if (!old && automatic && rows.some((r) => r.wake_claim?.automatic)) return { yielded: true };
             const parent = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [b.task_id]);
             if (!parent || !current.branch) return {};
             if (!TERMINAL.has(parent.state)) return { waiting: !automatic };
@@ -330,6 +330,9 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             const picked = await claimWake(b, { evidence, automatic, eventId, eventAt });
             if (picked.capped) capped = true;
             if (picked.waiting) waiting = true;
+            // The slot's holder goes on over the bindings left (an unknown one is retried). Skipping on would let this
+            // delivery take a later binding while the holder is between bindings, and each would skip the other's.
+            if (picked.yielded && automatic) break;
             if (!picked.claim) continue;
             const { claim, parent, binding } = picked;
             try {
