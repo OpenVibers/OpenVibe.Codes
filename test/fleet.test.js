@@ -7,7 +7,7 @@
 const assert = require('node:assert/strict');
 const { check, done } = require('./helpers/boot');
 const { createStore } = require('../server/db');
-const { createFleet } = require('../server/domain/fleet');
+const { createFleet, windowOf } = require('../server/domain/fleet');
 const { createAttempts } = require('../server/domain/attempts');
 const { readiness } = require('../server/domain/readiness');
 const { testDb } = require('./helpers/db');
@@ -69,6 +69,96 @@ const answer = (doc) => ({ ok: true, status: 200, json: async () => doc });
             assert.equal(by.deepseek.state, 'absent');
             assert.equal(rows[0].agent, 'minimax-code', 'the one with the most room comes first');
             assert.equal(by['minimax-code'].machines[0].machine, 'dev_ada_laptop');
+        });
+
+        await check('each window keeps when it was read; only an online, signed-in machine\'s windows are what the plan has left for a job', async () => {
+            const READ = new Date(NOW - 3 * 3600e3).toISOString();
+            const fleet = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log, now: () => NOW, fetchImpl: async () => machines([
+                { id: 'dev_ada_laptop', node_id: 'lnk_ada', name: 'ada-laptop', online: true, fleet_at: new Date(NOW - 60e3).toISOString(), fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: 'week', used: 10, limit: 100, resets_at: RESET, read_at: READ }, { name: '5h', used: 0, limit: 100, read_at: 'not a time' }] },
+                ] },
+                { id: 'dev_ada_desk', node_id: 'lnk_desk', name: 'ada-desk', online: true, fleet_at: new Date(NOW).toISOString(), fleet: [
+                    { agent: 'codex', installed: true, signed_in: false, windows: [{ name: 'week', used: 20, limit: 100, resets_at: RESET, read_at: new Date(NOW).toISOString() }] },
+                ] },
+                { id: 'dev_ada_old', node_id: 'lnk_old', name: 'ada-old', online: false, fleet_at: new Date(NOW).toISOString(), fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: 'day', used: 50, limit: 100, resets_at: RESET, read_at: new Date(NOW).toISOString() }] },
+                ] },
+            ]) });
+            await fleet.refresh(SUBJECT, 'tok');
+            const codex = (await fleet.agents(SUBJECT, null)).find((r) => r.agent === 'codex');
+            assert.deepEqual(codex.windows.map((w) => [w.name, w.pct]).sort(), [['5h', 0], ['day', 50], ['week', 20]], 'the page still shows the fullest reading of every machine');
+            assert.deepEqual(codex.signed_in_windows.map((w) => [w.name, w.pct, w.read_at]).sort(), [['5h', 0, null], ['week', 10, READ]],
+                'the plan\'s windows: the signed-in, online laptop\'s only, each with its own reading time (a malformed one is none)');
+            assert.ok(!('read_at' in codex), 'no row-wide reading time from the heartbeat');
+        });
+
+        await check('a reading time no date can hold is no time: one such window never stops the whole fleet from being read', async () => {
+            const OK = new Date(NOW - 60e3).toISOString();
+            for (const v of [1e20, '1e20', 9e15, -1e20]) {
+                assert.equal(windowOf({ name: 'week', pct: 10, resets_at: RESET, read_at: v }).read_at, null, `read_at ${v} is unknown`);
+                assert.equal(windowOf({ name: 'week', pct: 10, resets_at: v, read_at: OK }).resets_at, null, `resets_at ${v} is unknown`);
+            }
+            const fleet = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log, now: () => NOW, fetchImpl: async () => machines([
+                { id: 'dev_ada_laptop', node_id: 'lnk_ada', name: 'ada-laptop', online: true, fleet_at: 1e20, fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: 'week', used: 10, limit: 100, resets_at: RESET, read_at: OK }] },
+                    { agent: 'opencode', installed: true, signed_in: true, windows: [{ name: 'week', used: 10, limit: 100, resets_at: 1e20, read_at: 1e20 }] },
+                ] },
+            ]) });
+            const out = await fleet.refresh(SUBJECT, 'tok');
+            assert.equal(out.ok, true, 'the answer is stored');
+            const rows = await fleet.agents(SUBJECT, null);
+            assert.deepEqual(rows.find((r) => r.agent === 'codex').signed_in_windows.map((w) => [w.pct, w.read_at]), [[10, OK]], 'the good reading is there');
+            assert.deepEqual(rows.find((r) => r.agent === 'opencode').signed_in_windows.map((w) => [w.read_at, w.resets_at]), [[null, null]], 'the other is stored with no times');
+        });
+
+        await check('a percent that is not a number is no number: false, a blank string or [] from a machine is never 0 used', async () => {
+            const OK = new Date(NOW - 60e3).toISOString();
+            for (const v of [false, true, '  ', [], [5], {}]) {
+                assert.equal(windowOf({ name: '5h', used: v, limit: 100, read_at: OK }).pct, null, `used ${JSON.stringify(v)} is unknown`);
+                assert.equal(windowOf({ name: '5h', pct: v, read_at: OK }).pct, null, `pct ${JSON.stringify(v)} is unknown`);
+            }
+            assert.equal(windowOf({ name: '5h', used: 0, limit: 100 }).pct, 0, 'a real 0 stays 0');
+            assert.equal(windowOf({ name: '5h', used: '62', limit: '100' }).pct, 62, 'a number in a string is still a number');
+            // Through Bot's answer to the planner: the 5h window that said `used: false` is no window that has not started.
+            const fleet = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log, now: () => NOW, fetchImpl: async () => machines([
+                { id: 'dev_ada_laptop', node_id: 'lnk_ada', name: 'ada-laptop', online: true, fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: '5h', used: false, limit: 100, read_at: OK }, { name: 'week', used: 20, limit: 100, resets_at: RESET, read_at: OK }] },
+                ] },
+            ]) });
+            await fleet.refresh(SUBJECT, 'tok');
+            const row = (await fleet.agents(SUBJECT, null)).find((r) => r.agent === 'codex');
+            assert.deepEqual(row.signed_in_windows.map((w) => [w.name, w.pct]), [['5h', null], ['week', 20]]);
+            const { plan } = require('../server/domain/spare');
+            const p = plan({ settings: { enabled: true, reset_within_hours: 168 }, tasks: [{ id: 't1', state: 'queued', priority: 3, agent: 'any' }], agents: [{ ...row, windows: row.signed_in_windows }], now: NOW });
+            assert.equal(p.picks.length, 0, 'nothing starts on an unknown 5h window');
+            assert.match(p.agents[0].why, /5h window reports no usable number/);
+        });
+
+        await check('merging machines: a stale fuller reading never masks a fresh emptier one; among fresh ones the fullest wins', async () => {
+            const { mergeWindows } = require('../server/domain/fleet');
+            const at = (minutes) => new Date(NOW - minutes * 60e3).toISOString();
+            const w = (pct, readAt, extra = {}) => ({ name: 'week', used: pct, limit: 100, pct, resets_at: RESET, read_at: readAt, ...extra });
+            assert.equal(mergeWindows([[w(100, at(180))], [w(10, at(1))]], NOW)[0].pct, 10, 'a 3 h old full reading does not hide a fresh one');
+            assert.equal(mergeWindows([[w(10, at(1))], [w(100, at(180))]], NOW)[0].pct, 10, 'whatever the order');
+            assert.equal(mergeWindows([[w(100, null)], [w(10, at(1))]], NOW)[0].pct, 10, 'nor an undated one');
+            assert.equal(mergeWindows([[w(100, at(1), { resets_at: new Date(NOW - 60e3).toISOString() })], [w(10, at(2))]], NOW)[0].pct, 10, 'nor one past its reset');
+            assert.equal(mergeWindows([[w(5, at(180))], [w(90, at(1))]], NOW)[0].pct, 90, 'nor does a stale empty one hide a fresh full one');
+            assert.equal(mergeWindows([[w(40, at(2))], [w(90, at(1))]], NOW)[0].pct, 90, 'two fresh readings (two accounts): the fullest');
+            assert.equal(mergeWindows([[w(90, null)], [w(40, null)]], NOW)[0].pct, 90, 'two undated ones: the fullest, as before');
+
+            // Through the fleet: two online, signed-in machines; the laptop's Link keeps resending a 3 h old full reading.
+            const fleet = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log, now: () => NOW, fetchImpl: async () => machines([
+                { id: 'dev_ada_laptop', node_id: 'lnk_ada', name: 'ada-laptop', online: true, fleet_at: new Date(NOW).toISOString(), fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: 'week', used: 100, limit: 100, resets_at: RESET, read_at: at(180) }] },
+                ] },
+                { id: 'dev_ada_desk', node_id: 'lnk_desk', name: 'ada-desk', online: true, fleet_at: new Date(NOW).toISOString(), fleet: [
+                    { agent: 'codex', installed: true, signed_in: true, windows: [{ name: 'week', used: 10, limit: 100, resets_at: RESET, read_at: at(1) }] },
+                ] },
+            ]) });
+            await fleet.refresh(SUBJECT, 'tok');
+            const codex = (await fleet.agents(SUBJECT, null)).find((r) => r.agent === 'codex');
+            assert.deepEqual(codex.signed_in_windows.map((x) => [x.pct, x.read_at]), [[10, at(1)]], 'the plan reads the fresh desk');
+            assert.deepEqual(codex.windows.map((x) => x.pct), [10], 'and the page shows it');
         });
 
         await check('roadFacts: the fleet as the coding ladder\'s facts; roads picks the agent with room, signed in, online', async () => {

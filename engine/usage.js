@@ -18,8 +18,11 @@
  * The token comes from the CLI's own login file on this machine and goes only to its own provider, in the Authorization
  * header. It is never refreshed here (that would rotate the CLI's session under it): an expired one reads as unknown
  * until the CLI refreshes it itself. Answers are kept 10 minutes (2 after a failure) in the home's cache, because the
- * endpoints are rate-limited. A window leaves as { name, used, limit: 100, resets_at }: the percent as "used of 100",
- * the shape the Link and Bot already carry. Labels, numbers and times only: never a token or an account name.
+ * endpoints are rate-limited. A window leaves as { name, used, limit: 100, resets_at, read_at }: the percent as "used of
+ * 100", the shape the Link and Bot already carry, and read_at, when its provider (or Codex's session file) said it: a
+ * cached answer keeps the time it was read, so a reading sent again is never taken for a fresh one. A percent the
+ * provider did not give (null, missing, negative) is unknown, never 0. Labels, numbers and times only: never a token or
+ * an account name.
  */
 const fs = require('fs');
 const os = require('os');
@@ -30,9 +33,11 @@ const FAIL_TTL_MS = 2 * 60_000;
 const TIMEOUT_MS = 8000;
 const UA = 'openvibe-codes (usage meter; https://openvibe.codes)';
 
+/** A percent used, or null when it is not one: null, '', a non-number and a negative are unknown; 0 is a real 0. */
 const pct = (v) => {
+    if (v == null || v === '' || typeof v === 'boolean') return null;
     const n = Number(v);
-    return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n * 10) / 10)) : null;
+    return Number.isFinite(n) && n >= 0 ? Math.min(100, Math.round(n * 10) / 10) : null;
 };
 const isoOf = (v) => {
     if (v == null || v === '') return null;
@@ -40,8 +45,10 @@ const isoOf = (v) => {
     const ms = Number.isFinite(n) && n > 0 ? (n < 1e12 ? n * 1000 : n) : Date.parse(String(v));
     return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 };
-/** A window as the fleet carries it. */
-const win = (name, used, resetsAt, minutes = null) => (used == null && !resetsAt ? null : { name, used, limit: 100, resets_at: resetsAt || null, ...(minutes ? { window_min: minutes } : {}) });
+/** A window as the fleet carries it; readAt is when the reading was taken (ms), or null when that is not known. */
+const win = (name, used, resetsAt, minutes = null, readAt = null) => (used == null && !resetsAt ? null : {
+    name, used, limit: 100, resets_at: resetsAt || null, read_at: Number.isFinite(readAt) ? new Date(readAt).toISOString() : null, ...(minutes ? { window_min: minutes } : {}),
+});
 /** A window's name from its length: 5h, week, or the hours. */
 function nameOf(seconds, fallback) {
     const s = Number(seconds);
@@ -70,11 +77,12 @@ async function claude({ file, fetchImpl, now }) {
     if (!token) return { windows: [], note: 'no plan session (an API key has no plan windows)' };
     if (Number(o.expiresAt) && Number(o.expiresAt) < now()) return { windows: [], note: 'session expired: Claude Code refreshes it on its next run' };
     const out = await getJson(fetchImpl, 'https://api.anthropic.com/api/oauth/usage', { Authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20' });
+    const readAt = now();
     const windows = [];
     for (const [key, name, minutes] of [['five_hour', '5h', 300], ['seven_day', 'week', 10080], ['seven_day_opus', 'week (Opus)', 10080], ['seven_day_sonnet', 'week (Sonnet)', 10080]]) {
         const w = out && out[key];
         if (!w || typeof w !== 'object') continue;
-        const one = win(name, pct(w.utilization), isoOf(w.resets_at), minutes);
+        const one = win(name, pct(w.utilization), isoOf(w.resets_at), minutes, readAt);
         if (one) windows.push(one);
     }
     return { windows };
@@ -113,13 +121,17 @@ function codexFromSessions(home, now) {
         try { e = JSON.parse(line); } catch { continue; }
         const rl = (e && e.payload && e.payload.rate_limits) || (e && e.rate_limits) || (e && e.msg && e.msg.rate_limits);
         if (!rl) continue;
-        const at = Date.parse((e && e.timestamp) || '') || now();
+        // When Codex wrote it: the reading is that old, however recently the file was read. No time, a malformed one or
+        // one in the future is an unknown time (and a reset counted from it unknown too), never "now".
+        const stamp = typeof (e && e.timestamp) === 'string' ? Date.parse(e.timestamp) : NaN;
+        const at = Number.isFinite(stamp) && stamp <= now() ? stamp : null;
         const windows = [];
         for (const [key, fallback] of [['primary', '5h'], ['secondary', 'week']]) {
             const w = rl[key];
             if (!w) continue;
-            const reset = w.resets_at != null ? isoOf(w.resets_at) : w.resets_in_seconds != null ? new Date(at + Number(w.resets_in_seconds) * 1000).toISOString() : null;
-            const one = win(nameOf(Number(w.window_minutes) * 60, fallback), pct(w.used_percent), reset, Number(w.window_minutes) || null);
+            const inS = w.resets_in_seconds == null || w.resets_in_seconds === '' ? NaN : Number(w.resets_in_seconds);
+            const reset = w.resets_at != null ? isoOf(w.resets_at) : at != null && Number.isFinite(inS) && inS >= 0 ? new Date(at + inS * 1000).toISOString() : null;
+            const one = win(nameOf(Number(w.window_minutes) * 60, fallback), pct(w.used_percent), reset, Number(w.window_minutes) || null, at);
             if (one) windows.push(one);
         }
         // A reading older than its own window's reset says nothing about now.
@@ -137,12 +149,13 @@ async function codex({ file, home, fetchImpl, now }) {
         try {
             const out = await getJson(fetchImpl, 'https://chatgpt.com/backend-api/wham/usage', { Authorization: `Bearer ${token}`, ...(t.account_id ? { 'ChatGPT-Account-Id': String(t.account_id) } : {}) });
             const rl = (out && (out.rate_limit || out.rate_limits)) || {};
+            const readAt = now();
             const windows = [];
             for (const [key, fallback] of [['primary_window', '5h'], ['secondary_window', 'week']]) {
                 const w = rl[key];
                 if (!w) continue;
                 const seconds = Number(w.limit_window_seconds);
-                const one = win(nameOf(seconds, fallback), pct(w.used_percent), isoOf(w.reset_at ?? w.resets_at), Number.isFinite(seconds) ? Math.round(seconds / 60) : null);
+                const one = win(nameOf(seconds, fallback), pct(w.used_percent), isoOf(w.reset_at ?? w.resets_at), Number.isFinite(seconds) ? Math.round(seconds / 60) : null, readAt);
                 if (one) windows.push(one);
             }
             const credits = out && out.credits && typeof out.credits === 'object' ? { has: Boolean(out.credits.has_credits), unlimited: Boolean(out.credits.unlimited), balance: Number.isFinite(Number(out.credits.balance)) ? Number(out.credits.balance) : null } : null;
@@ -158,7 +171,7 @@ async function codex({ file, home, fetchImpl, now }) {
 }
 
 /** Command Code: its credit windows (the calls its own /usage screen makes: cli.mjs fetchUsageData). */
-async function commandCode({ file, fetchImpl }) {
+async function commandCode({ file, fetchImpl, now = () => Date.now() }) {
     const login = readJson(file);
     const key = login && (login.apiKey || login.api_key);
     if (!key) return { windows: [], note: 'not signed in' };
@@ -168,15 +181,16 @@ async function commandCode({ file, fetchImpl }) {
     const orgId = who && who.org && who.org.id;
     const credits = await getJson(fetchImpl, `https://api.commandcode.ai/alpha/billing/credits${orgId ? `?orgId=${encodeURIComponent(orgId)}` : ''}`, H);
     const limits = (credits && credits.windowLimits) || {};
+    const readAt = now();
     const windows = [];
     // { fiveHour: { used, cap, exceeded, resetAt }, weekly: { … } }; resetAt 0 is a window that has not started.
     for (const [key2, name, minutes] of [['fiveHour', '5h', 300], ['weekly', 'week', 10080], ['daily', 'day', 1440], ['monthly', 'month', 43200]]) {
         const w = limits[key2];
         if (!w || typeof w !== 'object') continue;
-        const used = Number(w.used);
+        const used = w.used == null || w.used === '' ? NaN : Number(w.used);
         const cap = Number(w.cap ?? w.limit);
         const p = w.exceeded === true ? 100 : Number.isFinite(used) && Number.isFinite(cap) && cap > 0 ? pct((used / cap) * 100) : null;
-        const one = win(name, p, Number(w.resetAt) > 0 ? isoOf(w.resetAt) : null, minutes);
+        const one = win(name, p, Number(w.resetAt) > 0 ? isoOf(w.resetAt) : null, minutes, readAt);
         if (one) windows.push(one);
     }
     const monthly = credits && credits.credits && Number(credits.credits.monthlyCredits);
