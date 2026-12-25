@@ -22,6 +22,8 @@ const SUBJECT = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2CE';
 const NOW = Date.parse('2026-12-22T10:00:00Z');
 const SOON = '2026-12-22T14:00:00Z';     // 4 h ahead: inside the planner's 12 h
 const LATER = '2026-12-27T10:00:00Z';    // 5 days ahead
+// When the machine read its plan: a minute ago, fresh (the planner takes only a known, fresh reading: spare.js readingProblem).
+const READ = new Date(NOW - 60_000).toISOString();
 const promo = { name: 'promo API credit', kind: 'promotional_credit', balance: 4.5, currency: 'usd', expires_at: SOON, resets_at: SOON };
 const SETTINGS = { enabled: true, reset_within_hours: 12, min_left_pct: 15, keep_pct: 5, max_running: 1 };
 const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_at: '2026-12-01T00:00:00Z' };
@@ -117,7 +119,7 @@ const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_
         const login = { limits: [{ name: '5h', used: 20, limit: 100, resets_at: SOON }, blankKind, overlapping, spaced] };
         assert.deepEqual(windowsOf(login).map((w) => w.name), ['5h']);
         assert.deepEqual(creditsOf(login).map((c) => c.name), ['blank kind', 'overlap', 'spaced']);
-        const agents = [{ agent: 'command-code', signed_in: true, windows: [{ ...blankKind, pct: 0 }, { ...overlapping, pct: 0 }, { name: 'week', pct: 10, resets_at: LATER }] }];
+        const agents = [{ agent: 'command-code', signed_in: true, windows: [{ ...blankKind, pct: 0 }, { ...overlapping, pct: 0 }, { name: 'week', pct: 10, resets_at: LATER, read_at: READ }] }];
         const p = plan({ settings: SETTINGS, tasks: [TASK], agents, now: NOW });
         assert.equal(p.picks.length, 0, 'their reset fields are no plan reset coming up');
         assert.match(p.agents[0].why, /next reset is in 120 h/);
@@ -155,11 +157,11 @@ const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_
     });
 
     await check('the planner never starts work on a credit about to expire', () => {
-        const agents = [{ agent: 'command-code', signed_in: true, windows: [promo, { name: 'week', pct: 10, resets_at: LATER }] }];
+        const agents = [{ agent: 'command-code', signed_in: true, windows: [promo, { name: 'week', pct: 10, resets_at: LATER, read_at: READ }] }];
         const p = plan({ settings: SETTINGS, tasks: [TASK], agents, now: NOW });
         assert.equal(p.picks.length, 0, 'the expiry is no reset coming up');
         assert.match(p.agents[0].why, /next reset is in 120 h/, 'it names the plan\'s own reset');
-        const fullCredit = [{ agent: 'command-code', signed_in: true, windows: [{ ...promo, pct: 100 }, { name: '5h', pct: 30, resets_at: SOON }] }];
+        const fullCredit = [{ agent: 'command-code', signed_in: true, windows: [{ ...promo, pct: 100 }, { name: '5h', pct: 30, resets_at: SOON, read_at: READ }] }];
         assert.equal(plan({ settings: SETTINGS, tasks: [TASK], agents: fullCredit, now: NOW }).picks.length, 1, 'a spent credit does not block a plan window with room');
     });
 
@@ -167,7 +169,8 @@ const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_
         // What reaches Codes is what the machine's windowsOf keeps (the Link and Bot pass name, used, limit and reset
         // only), so the chain is followed from the login file to the router's and the planner's decision.
         const decide = (item) => {
-            const windows = windowsOf({ limits: [item, { name: '5h', used: 30, limit: 100, resets_at: SOON }] }).map(windowOf).filter(Boolean);
+            // The machine stamps each window with when it was read (engine/usage.js), so the planner decides on a fresh reading.
+            const windows = windowsOf({ limits: [item, { name: '5h', used: 30, limit: 100, resets_at: SOON }] }).map((w) => windowOf({ ...w, read_at: READ })).filter(Boolean);
             const agents = [{ agent: 'command-code', signed_in: true, windows }];
             return { names: windows.map((w) => w.name), room: roomFor({ 'command-code': { signed_in: true, windows } }, 'command-code', NOW), picks: plan({ settings: SETTINGS, tasks: [TASK], agents, now: NOW }).picks.length };
         };
@@ -271,7 +274,7 @@ const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_
 
         await check('credit-expiry::credits-only-fleet: Codes stores a spent credit an agent reports alone as full, and the view shows it', async () => {
             const OTHER = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2CF';
-            const trial = { kind: 'trial', name: 'trial', used: 100, limit: 100, expires_at: SOON, resets_at: SOON };
+            const trial = { kind: 'trial', name: 'trial', used: 100, limit: 100, expires_at: SOON, resets_at: SOON, read_at: READ };
             const own = createFleet({ config: { bot: { internalUrl: 'http://bot.test' } }, store, log: { warn() {} }, now: () => NOW, fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ machines: [
                 { id: 'dev_bo_laptop', node_id: 'lnk_bo', name: 'bo-laptop', online: true, fleet_at: new Date(NOW).toISOString(), fleet: [
                     { agent: 'command-code', installed: true, signed_in: true, windows: [trial] },
@@ -282,6 +285,7 @@ const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_
             const rows = await own.agents(OTHER, null);
             const cc = rows.find((r) => r.agent === 'command-code');
             assert.deepEqual(cc.windows.map((w) => [w.name, w.pct, w.resets_at]), [['trial', 100, null]], 'what it has used, never its expiry or reset as a reset');
+            assert.equal(cc.windows[0].read_at, READ, 'it keeps when it was read, as every stored window does');
             assert.equal(cc.state, 'limited', 'the dot is red, not "ok"');
             const router = await own.forRouter(OTHER);
             assert.equal(router['command-code'].room, false, 'the router gives it no job');
@@ -292,7 +296,7 @@ const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_
             await spare.saveSettings(OTHER, { enabled: true });
             await spare.add(OTHER, { prompt: 'Tidy the README', repo: 'OpenVibers/OpenVibe.Codes' });
             const meter = (await spare.view(OTHER)).agents.find((a) => a.agent === 'command-code');
-            assert.deepEqual(meter.windows, [{ name: 'trial', used_pct: 100, resets_at: null }], 'the spare view shows it full, with no reset');
+            assert.deepEqual(meter.windows, [{ name: 'trial', used_pct: 100, resets_at: null, read_at: READ }], 'the spare view shows it full, with no reset');
             assert.equal(meter.take, false);
         });
     } finally {

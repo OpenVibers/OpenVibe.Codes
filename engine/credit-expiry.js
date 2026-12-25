@@ -121,7 +121,9 @@ function budgetOf(item) {
     const pct = numOf(item.pct);
     if (used == null && pct == null) return null;
     const label = [item.name, item.label, item.id, item.window].find((v) => typeof v === 'string' && v.trim());
-    return { name: label ? label.trim().slice(0, 40) : 'API credit', used, limit, ...(pct != null ? { pct } : {}), resets_at: null };
+    // When it was read stays with it (fleet.js, spare.js: a reading of unknown age is never a fresh one).
+    const readAt = typeof item.read_at === 'string' && item.read_at.trim() ? item.read_at.trim() : null;
+    return { name: label ? label.trim().slice(0, 40) : 'API credit', used, limit, ...(pct != null ? { pct } : {}), resets_at: null, ...(readAt ? { read_at: readAt } : {}) };
 }
 
 module.exports = { KIND, isCreditExpiry, creditExpiryOf, budgetOf };
