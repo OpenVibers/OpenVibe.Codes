@@ -274,6 +274,10 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
     async function freeAttach(free, jobId) {
         if (free && free.hold && freeMinutes) await freeMinutes.attach(free.hold.id, jobId);
     }
+    /** The Run job an open hold is for, found by the job's Run key (a settled PR wake's late first job). */
+    async function freeAttachKey(key, jobId) {
+        if (freeMinutes) await freeMinutes.attachKey(key, jobId);
+    }
     /**
      * A Run job that is not a task's (a race's check, an agent sign-in, an agent-home set-up) moved: its hold learns
      * when it started, and its end settles it, as a task's job does in recordState. `subject` is whose job the event
@@ -927,9 +931,18 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                     const refused = !sent || (e instanceof RunError && (e.code === 'run.unconfigured'
                         || (e.status >= 400 && e.status < 500 && e.status !== 408
                             && (e.status !== 409 || e.code === 'run.job.node_offline'))));
+                    // After a lost answer the key may already name a job, so only Run's own no to this very request
+                    // settles it: a 4xx it sent back, never one Codes made up, a timeout, an expired token (401), a
+                    // rate limit (425/429) or any 409 but node_offline (a conflict may name the first job). A job
+                    // Run did accept before saying no is cancelled when its event arrives (pr-bindings recoverRunJob).
+                    const definite = sent && e instanceof RunError && e.status >= 400 && e.status < 500
+                        && ![401, 408, 425, 429].includes(e.status) && (e.status !== 409 || e.code === 'run.job.node_offline');
                     // Unknown: Run may hold the job, so its hold stays until the job's end settles it.
-                    if (!refused || prWake.uncertain) return { ...current, wakeOutcome: 'unknown' };
-                    await freeRelease(free);
+                    if (!refused || (prWake.uncertain && !definite)) return { ...current, wakeOutcome: 'unknown' };
+                    // A definite no to the retry of a lost first send settles the wake, but does not prove that first
+                    // send made no job: its free-minutes hold stays, and that job's events settle it with what it ran
+                    // (pr-bindings recoverRunJob attaches it by key). A plain refusal gives the hold back.
+                    if (!prWake.uncertain) await freeRelease(free);
                     return { ...current, wakeOutcome: 'refused', wakeError: e instanceof RunError ? `${e.code}: ${e.message}` : e.message };
                 }
             } else {
@@ -1649,7 +1662,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
 
     return {
         start, attachWakeJob, rejectWake, wakeRejected, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
-        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn, freePlacement, freeRelease, freeAfterFailedSubmit, freeAttach, freeJobEvent,
+        latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn, freePlacement, freeRelease, freeAfterFailedSubmit, freeAttach, freeAttachKey, freeJobEvent,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,
         setForge(f) { forge = f || null; },
