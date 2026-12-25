@@ -127,6 +127,7 @@ No path in Codes sends or accepts a shared loopback key (tested by grep and at r
 - [test/task-cli.test.js](test/task-cli.test.js) — `openvibe-codes task` against a stand-in Codes: the flags become the API's body and query, `--follow` reads the event stream as lines and ends on the outcome, and the exit code (0 done, 1 refused or needs someone, 2 the command line or the token).
 - [test/moved.test.js](test/moved.test.js) — every former console address answers 301 or 308 to the same path on openvibe.services, and what stays here is untouched.
 - [test/bench-run-route.test.js](test/bench-run-route.test.js) — Bench's start of a benchmark run is answered here against a stand-in Bench, never redirected with the person's token; Bench's other benchmark addresses still move.
+- [test/bench-run-twice.test.js](test/bench-run-twice.test.js) — that start sent twice starts one matrix: a double click is refused while the first is under way (429), a retry within ten minutes answers the matrix already started, and two starts at once cannot both pass the daily cap.
 - [test/auth-jwks.test.js](test/auth-jwks.test.js) — the Network signing key is fetched and verified: the last good keys through an outage, backoff, readiness reporting the cache.
 - [test/security-session.test.js](test/security-session.test.js) — a session cookie must hold a Network session token, not a FedCM assertion or an app/service token.
 - [test/security-secrets.test.js](test/security-secrets.test.js) — no secret reaches a response, the database or a log line.

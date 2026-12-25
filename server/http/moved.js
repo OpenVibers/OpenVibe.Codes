@@ -21,11 +21,11 @@ const MOVED_EXACT = ['/policy/rfc', '/policy/compatibility', '/policy/licensing'
 // own API (/me), the Action Center read (codes.actions.read), a person's own connections (Codes C3), the conductor
 // with its approvals inbox (Codes C9b), the fleet their machines report (Codes C9c) and the workspace knowledge
 // their own agents read and add (Know K5), the sessions a person carries here (plan §AD.22) and Bench's start of a
-// benchmark run (plan 276). That one is exact: Bench calls it server to server with the person's Network token in
-// X-OV-User-Token, and fetch keeps custom headers on a cross-origin 308, so a redirect would hand that token to
-// openvibe.services and the run would never start here. Bench's own /api/v1/benchmarks/:id addresses are not
-// served here and still move.
-const API_STAYS = /^\/api\/v1\/(harnesses|runs|tasks|model-plans|repos$|admin\/repo-sources$|task\/[^/]+\/share|skill\/[^/]+\/share|skills|memory-store|share|shared-with-me|actions|me|connections|conductor|approvals|fleet|knowledge|attachments|sessions\/imports|sessions\/import-links|runner|benchmarks\/[^/]+\/run$)(\/|$)/;
+// benchmark run (plan 276). That one is exact, but for the trailing slash Express serves too: Bench calls it server
+// to server with the person's Network token in X-OV-User-Token, and fetch keeps custom headers on a cross-origin 308,
+// so a redirect would hand that token to openvibe.services and the run would never start here. Bench's own
+// /api/v1/benchmarks/:id addresses are not served here and still move.
+const API_STAYS = /^\/api\/v1\/(harnesses|runs|tasks|model-plans|repos$|admin\/repo-sources$|task\/[^/]+\/share|skill\/[^/]+\/share|skills|memory-store|share|shared-with-me|actions|me|connections|conductor|approvals|fleet|knowledge|attachments|sessions\/imports|sessions\/import-links|runner|benchmarks\/[^/]+\/run\/?$)(\/|$)/;
 
 const under = (p, prefix) => p === prefix || p.startsWith(`${prefix}/`);
 

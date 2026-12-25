@@ -27,11 +27,12 @@
  * what is left, or "stopped"). GET /tasks/:id/events replays the session's lines in order — resumable with
  * Last-Event-ID, a heartbeat every 15 s — with the attempt each line belongs to.
  */
+const crypto = require('crypto');
 const express = require('express');
 const { serviceAuth, capabilities, http, validate } = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
 const { parseArgs } = require('../../harness/job');
-const { createRunTasks, TERMINAL } = require('../domain/run-tasks');
+const { createRunTasks, TERMINAL, asObject } = require('../domain/run-tasks');
 const { createAgentsRunView } = require('../domain/agents-run');
 const { createTaskEvents } = require('./task-events');
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
@@ -137,6 +138,9 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         tokenUrl: `${config.networkInternalUrl}/oauth/token`, clientId: config.oauth.clientId,
         clientSecret: config.oauth.clientSecret, audience: 'openvibe.bench', scope: 'bench.run.publish',
     }) : null;
+
+    const benchStarting = new Set();   // the people a benchmark start is under way for (POST /benchmarks/:id/run)
+    const BENCH_REPEAT_MS = 10 * 60_000;
 
     /** The route's guard: the service token, its capability and the person it acts for → req.principal. */
     const guard = (cap) => async (req, res, next) => {
@@ -678,63 +682,83 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         }
         const available = new Set(harnesses.list().map((h) => h.id));
         if (requestedHarnesses.some((h) => !available.has(h))) return problem(req, res, 422, 'codes.bench_harness_unknown', 'A harness is not in GET /api/v1/harnesses.');
-        let definition;
+        // A start sent twice must not start two matrices: each one costs the person model time. Bench gives up on
+        // this answer after 15 seconds and tells the person to try again, and a double click sends it twice at once.
+        // So one start per person is under way at a time (another meanwhile is 429, never 409, which Bench's run form
+        // reads as a cost confirmation; it also keeps two starts from both passing the caps below), and the same request
+        // again within ten minutes answers the matrix it started instead of starting another. Codes is one process.
+        const request = crypto.createHash('sha256').update(JSON.stringify([String(req.params.id), models, requestedHarnesses, repeat])).digest('hex').slice(0, 32);
+        if (benchStarting.has(p.subject)) return problem(req, res, 429, 'codes.bench_start_in_progress', 'This benchmark run is still being started; its tasks appear in your list.');
+        benchStarting.add(p.subject);
         try {
-            const response = await fetch(`${config.bench.url}/api/v1/benchmarks/${encodeURIComponent(String(req.params.id))}`, {
-                headers: { ...(await benchTokens.authHeaders()), Accept: 'application/json' }, signal: AbortSignal.timeout(15000),
-            });
-            const body = await response.json().catch(() => ({}));
-            if (!response.ok) return problem(req, res, response.status, body.code || 'codes.bench_definition_failed', body.detail || 'Bench did not return the benchmark definition.');
-            definition = body.definition;
-        } catch (e) { return problem(req, res, 503, 'codes.bench_unavailable', `Bench did not answer: ${e.message}`); }
-        let matrix;
-        try { matrix = expandMatrix(definition, models, requestedHarnesses, repeat); }
-        catch (e) { return problem(req, res, 422, e.code || 'codes.bench_empty', e.message); }
-        if (!matrix.length) return problem(req, res, 422, 'codes.bench_empty', 'The benchmark has no tasks.');
-        const total = matrix.length;
-        if (total > config.bench.maxMatrixSize) return problem(req, res, 422, 'codes.bench_matrix_too_large', `This matrix has ${total} tasks; the limit is ${config.bench.maxMatrixSize}.`);
-        const running = Number(await db.value("SELECT COUNT(*)::int AS n FROM (SELECT actor_ref->'bench'->>'session' AS session FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' GROUP BY actor_ref->'bench'->>'session' HAVING bool_or(state NOT IN ('succeeded','failed','cancelled','expired'))) active", [p.subject]));
-        if (running >= 3) return problem(req, res, 429, 'codes.bench_concurrency_limit', 'A person may have at most three benchmark runs active.');
-        const today = store.now() - (store.now() % 86400000);
-        const daily = Number(await db.value("SELECT COUNT(*)::int AS n FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND created_at >= $2", [p.subject, today]));
-        if (daily + total > config.bench.dailyTasks) return problem(req, res, 429, 'codes.bench_daily_limit', `The daily benchmark task cap is ${config.bench.dailyTasks}.`);
-
-        let project;
-        try {
-            const headers = { Authorization: `Bearer ${userToken}`, Accept: 'application/json' };
-            const projectsResponse = await fetch(`${config.networkInternalUrl}/api/v1/projects`, { headers, signal: AbortSignal.timeout(8000) });
-            if (!projectsResponse.ok) throw new Error(`Network answered ${projectsResponse.status}`);
-            const projects = (await projectsResponse.json()).projects || [];
-            project = projects.find((x) => x.name === 'bench' && !x.archived_at)?.id;
-            if (!project) {
-                const created = await fetch(`${config.networkInternalUrl}/api/v1/projects`, {
-                    method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'bench' }), signal: AbortSignal.timeout(8000),
+            const earlier = await db.many("SELECT * FROM run_tasks WHERE subject = $1 AND via = $2 AND actor_ref->'bench'->>'request' = $3 AND created_at >= $4 ORDER BY created_at, (actor_ref->'bench'->>'cell')::int", [p.subject, p.via, request, store.now() - BENCH_REPEAT_MS]);
+            const benchOf = (row) => asObject((asObject(row.actor_ref) || {}).bench) || {};
+            const last = earlier.length ? benchOf(earlier[earlier.length - 1]) : null;
+            const same = last ? earlier.filter((row) => benchOf(row).session === last.session) : [];
+            // Only a matrix that started whole and that nobody stopped is answered again: one that failed part-way said
+            // so, and one the person stopped was ended on purpose, so a new start of it starts anew.
+            if (same.length && same.length === Number(last.total) && !same.some((row) => row.state === 'cancelled')) {
+                const tasks = same.map((row) => taskStore.present(row));
+                return res.status(200).json({ session: last.session, tasks, task: tasks[0], total: tasks.length, created: false });
+            }
+            let definition;
+            try {
+                const response = await fetch(`${config.bench.url}/api/v1/benchmarks/${encodeURIComponent(String(req.params.id))}`, {
+                    headers: { ...(await benchTokens.authHeaders()), Accept: 'application/json' }, signal: AbortSignal.timeout(15000),
                 });
-                if (!created.ok) throw new Error(`Network answered ${created.status}`);
-                project = (await created.json()).id;
-            }
-        } catch (e) { return problem(req, res, 502, 'codes.bench_project_failed', `Could not get or create the person's bench project: ${e.message}`); }
+                const body = await response.json().catch(() => ({}));
+                if (!response.ok) return problem(req, res, response.status, body.code || 'codes.bench_definition_failed', body.detail || 'Bench did not return the benchmark definition.');
+                definition = body.definition;
+            } catch (e) { return problem(req, res, 503, 'codes.bench_unavailable', `Bench did not answer: ${e.message}`); }
+            let matrix;
+            try { matrix = expandMatrix(definition, models, requestedHarnesses, repeat); }
+            catch (e) { return problem(req, res, 422, e.code || 'codes.bench_empty', e.message); }
+            if (!matrix.length) return problem(req, res, 422, 'codes.bench_empty', 'The benchmark has no tasks.');
+            const total = matrix.length;
+            if (total > config.bench.maxMatrixSize) return problem(req, res, 422, 'codes.bench_matrix_too_large', `This matrix has ${total} tasks; the limit is ${config.bench.maxMatrixSize}.`);
+            const running = Number(await db.value("SELECT COUNT(*)::int AS n FROM (SELECT actor_ref->'bench'->>'session' AS session FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' GROUP BY actor_ref->'bench'->>'session' HAVING bool_or(state NOT IN ('succeeded','failed','cancelled','expired'))) active", [p.subject]));
+            if (running >= 3) return problem(req, res, 429, 'codes.bench_concurrency_limit', 'A person may have at most three benchmark runs active.');
+            const today = store.now() - (store.now() % 86400000);
+            const daily = Number(await db.value("SELECT COUNT(*)::int AS n FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND created_at >= $2", [p.subject, today]));
+            if (daily + total > config.bench.dailyTasks) return problem(req, res, 429, 'codes.bench_daily_limit', `The daily benchmark task cap is ${config.bench.dailyTasks}.`);
 
-        const session = `${req.params.id}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
-        const started = [];
-        const runIds = new Map();
-        try {
-            for (const cell of matrix) {
-                const { task, model, harness, repetition } = cell;
-                const key = `${model}\u0000${harness}\u0000${repetition}`;
-                if (!runIds.has(key)) runIds.set(key, store.newId('brn'));
-                const runId = runIds.get(key);
-                const harnessOffer = harnesses.list().find((h) => h.id === harness);
-                const inputs = Array.isArray(task.files) ? JSON.stringify(task.files).slice(0, 3000) : '';
-                const prompt = `Benchmark ${b.benchmark || req.params.id}, task ${task.id}.\n\n${String(task.prompt).slice(0, 10000)}${inputs ? `\n\nInput files:\n${inputs}` : ''}\n\nReturn only the requested artifact content. Respect the per-task limits: ${Number(definition.limits && definition.limits.ms) || 0} ms, ${Number(definition.limits && definition.limits.tokens) || 0} tokens, $${Number(definition.limits && definition.limits.usd) || 0}.`;
-                const limits = definition.limits || {};
-                const args = parseArgs(JSON.stringify({ kind: 'bench', prompt, agent: harness, model, limits }));
-                const taskRow = await taskStore.start({ subject: p.subject, project, args, via: p.via,
-                    actorRef: { bench: { run_id: runId, task_count: matrix.filter((x) => x.model === model && x.harness === harness && x.repetition === repetition).length, benchmark: `${req.params.id}@${Number(definition.version) || 1}`, session, model, provider: (harnessOffer && harnessOffer.provider) || String(model).split('/')[0] || 'unknown', harness, harness_version: (harnessOffer && harnessOffer.version) || 'unknown', repetition, task_id: String(task.id), kind: definition.kind, expected: task.expected, judges: definition.judges || [], scoring: definition.scoring || {}, limits: definition.limits || {} } } });
-                started.push(taskStore.present(taskRow));
-            }
-        } catch (e) { return problem(req, res, 502, 'codes.bench_start_failed', `Codes started ${started.length} of ${total} tasks: ${e.message}`); }
-        return res.status(202).json({ session, tasks: started, task: started[0] || null, total: started.length });
+            let project;
+            try {
+                const headers = { Authorization: `Bearer ${userToken}`, Accept: 'application/json' };
+                const projectsResponse = await fetch(`${config.networkInternalUrl}/api/v1/projects`, { headers, signal: AbortSignal.timeout(8000) });
+                if (!projectsResponse.ok) throw new Error(`Network answered ${projectsResponse.status}`);
+                const projects = (await projectsResponse.json()).projects || [];
+                project = projects.find((x) => x.name === 'bench' && !x.archived_at)?.id;
+                if (!project) {
+                    const created = await fetch(`${config.networkInternalUrl}/api/v1/projects`, {
+                        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'bench' }), signal: AbortSignal.timeout(8000),
+                    });
+                    if (!created.ok) throw new Error(`Network answered ${created.status}`);
+                    project = (await created.json()).id;
+                }
+            } catch (e) { return problem(req, res, 502, 'codes.bench_project_failed', `Could not get or create the person's bench project: ${e.message}`); }
+
+            const session = `${req.params.id}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+            const started = [];
+            const runIds = new Map();
+            try {
+                for (const cell of matrix) {
+                    const { task, model, harness, repetition } = cell;
+                    const key = `${model}\u0000${harness}\u0000${repetition}`;
+                    if (!runIds.has(key)) runIds.set(key, store.newId('brn'));
+                    const runId = runIds.get(key);
+                    const harnessOffer = harnesses.list().find((h) => h.id === harness);
+                    const inputs = Array.isArray(task.files) ? JSON.stringify(task.files).slice(0, 3000) : '';
+                    const prompt = `Benchmark ${b.benchmark || req.params.id}, task ${task.id}.\n\n${String(task.prompt).slice(0, 10000)}${inputs ? `\n\nInput files:\n${inputs}` : ''}\n\nReturn only the requested artifact content. Respect the per-task limits: ${Number(definition.limits && definition.limits.ms) || 0} ms, ${Number(definition.limits && definition.limits.tokens) || 0} tokens, $${Number(definition.limits && definition.limits.usd) || 0}.`;
+                    const limits = definition.limits || {};
+                    const args = parseArgs(JSON.stringify({ kind: 'bench', prompt, agent: harness, model, limits }));
+                    const taskRow = await taskStore.start({ subject: p.subject, project, args, via: p.via,
+                        actorRef: { bench: { request, cell: started.length, total, run_id: runId, task_count: matrix.filter((x) => x.model === model && x.harness === harness && x.repetition === repetition).length, benchmark: `${req.params.id}@${Number(definition.version) || 1}`, session, model, provider: (harnessOffer && harnessOffer.provider) || String(model).split('/')[0] || 'unknown', harness, harness_version: (harnessOffer && harnessOffer.version) || 'unknown', repetition, task_id: String(task.id), kind: definition.kind, expected: task.expected, judges: definition.judges || [], scoring: definition.scoring || {}, limits: definition.limits || {} } } });
+                    started.push(taskStore.present(taskRow));
+                }
+            } catch (e) { return problem(req, res, 502, 'codes.bench_start_failed', `Codes started ${started.length} of ${total} tasks: ${e.message}`); }
+            return res.status(202).json({ session, tasks: started, task: started[0] || null, total: started.length });
+        } finally { benchStarting.delete(p.subject); }
     });
 
     /**
