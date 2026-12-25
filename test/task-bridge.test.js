@@ -219,6 +219,23 @@ const ON = { CODES_TASK_BRIDGE_ENABLED: '1', CODES_TASK_BRIDGE_SECRET: SECRET };
             assert.ok(!String(t.logs()).includes(a.claim), 'no claim in the logs');
         });
 
+        await check('text PostgreSQL cannot store: the owner is told (422), a worker\'s report is kept without it', async () => {
+            const fy = t.network.addUser('fy');
+            for (const bad of [{ kind: ['build'] }, { instruction: 'a\u0000b' }, { role: 'cut \ud83d' }, { allowed_paths: ['src\u0000/'] }]) {
+                const r = await api('POST', '/tasks', fy, { kind: 'build', role: 'builder', instruction: 'Fix it', ...bad });
+                assert.deepEqual([r.status, r.json().code], [422, 'bridge.invalid'], `${JSON.stringify(bad)}: ${r.text}`);
+            }
+            const { task } = (await api('POST', '/tasks', fy, { kind: 'build', role: 'builder', instruction: 'Fix it' })).json();
+            const l = (await api('POST', '/claim', fy, { request_id: 'fy-c1' })).json().leases[0];
+            const p = await api('POST', `/tasks/${task.id}/progress`, fy, { claim: l.claim, revision: l.revision, note: 'step\u0000one', request_id: 'fy-p1' });
+            assert.equal(p.status, 200, p.text);
+            const evidence = { model: 'm\u0000x', effort: 'hi\ud800', run_ref: 'run\u0000_7' };
+            const r = await api('POST', `/tasks/${task.id}/result`, fy, { claim: l.claim, revision: l.revision, status: 'blocked', summary: 'tool said \u0000 then cut \ud83d', evidence, request_id: 'fy-r1' });
+            assert.equal(r.status, 200, r.text);
+            const done = (await api('GET', '/tasks', fy)).json().history.find((x) => x.id === task.id);
+            assert.deepEqual([done.state, done.progress, done.result.summary, done.result.evidence], ['blocked', 'stepone', 'tool said  then cut \ufffd', { model: 'mx', effort: 'hi\ufffd', run_ref: 'run_7' }]);
+        });
+
         await check('the budgets count the verified owner, not the address they share', async () => {
             // A worker's token for Codes itself (audience openvibe.codes): the bridge verifies it, the site's session does not.
             const worker = (user, request_id) => t.get('/api/v1/bridge/claim', { method: 'POST', bearer: t.network.userToken(user, { audience: 'openvibe.codes' }), json: { request_id } });
