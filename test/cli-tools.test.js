@@ -120,6 +120,67 @@ function fake() {
         delete process.env.OPENVIBE_TOOLS_TOKEN;
     });
 
+    await check('run mtl_…: straight at POST /api/v1/made-tools/:id/run as you, sent once, never MCP; no answer is not done', async () => {
+        const ID = 'mtl_01JCZ3NDEKTSV4RRFFQ69G5FA1';
+        const calls = [];
+        let answer = null;
+        const reply = (status, body, type = 'application/json') => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': type } });
+        const fetchImpl = async (url, init = {}) => {
+            const u = new URL(url);
+            calls.push({ path: u.pathname, method: init.method, auth: (init.headers || {}).Authorization || null, body: init.body ? JSON.parse(init.body) : null });
+            // A server that never answers; the open timer stands in for the socket that keeps a real request alive.
+            if (answer === 'hang') return new Promise((_, reject) => { const alive = setInterval(() => {}, 1000); init.signal.addEventListener('abort', () => { clearInterval(alive); reject(init.signal.reason); }); });
+            return answer();
+        };
+        const run = async (args, extra = {}) => { const lines = []; const code = await tools(['run', ...args], { out: (s) => lines.push(s), fetchImpl, ...extra }); return { code, text: lines.join('\n') }; };
+        delete process.env.OPENVIBE_TOOLS_TOKEN; delete process.env.OPENVIBE_TOKEN;
+
+        answer = () => reply(200, { state: 'succeeded', tool: ID, result: { data: { actions: ['send notes'] } }, model: 'deepseek-v4', took_ms: 812 });
+        let r = await run([ID, 'note=hi']);
+        assert.deepStrictEqual([r.code, calls.length], [1, 0], 'signed out: refused here, nothing sent (no MCP fallback)');
+        assert.match(r.text, /Sign in first/);
+
+        process.env.OPENVIBE_TOOLS_TOKEN = 'tok-ada';
+        r = await run([ID, 'note=hi', 'people=2']);
+        assert.strictEqual(r.code, 0);
+        assert.deepStrictEqual(calls, [{ path: `/api/v1/made-tools/${ID}/run`, method: 'POST', auth: 'Bearer tok-ada', body: { input: { note: 'hi', people: 2 } } }], 'one POST to its own address, as you');
+        assert.match(r.text, /"actions": \[\n\s+"send notes"/, 'the data, pretty');
+        r = await run([ID, '--json']);
+        assert.deepStrictEqual(JSON.parse(r.text), { ok: true, result: { actions: ['send notes'] }, model: 'deepseek-v4', took_ms: 812 });
+        answer = () => reply(200, { state: 'succeeded', tool: ID, result: { text: 'Done.' } });
+        assert.strictEqual((await run([ID])).text, 'Done.');
+
+        answer = () => reply(200, { state: 'failed', tool: ID, error: { code: 'tools.made.bad_answer', detail: 'The model\'s answer did not match the tool\'s output schema' } });
+        r = await run([ID, '--json']);
+        assert.deepStrictEqual([r.code, JSON.parse(r.text).ok, JSON.parse(r.text).error.code], [1, false, 'tools.made.bad_answer'], 'a failed run exits 1 with Tools\' code');
+
+        answer = () => reply(422, { code: 'tools.input.invalid', detail: 'The input does not match the tool\'s input schema', errors: [{ pointer: '/people', message: 'must be number' }] }, 'application/problem+json');
+        r = await run([ID, 'people=two']);
+        assert.strictEqual(r.code, 1);
+        assert.match(r.text, /does not match the tool's input schema\n {4}\/people must be number/, 'which field, in Tools\' words');
+        r = await run([ID, 'people=two', '--json']);
+        assert.deepStrictEqual(JSON.parse(r.text).error, { code: 'tools.input.invalid', message: 'The input does not match the tool\'s input schema', errors: [{ pointer: '/people', message: 'must be number' }] });
+
+        for (const odd of [() => reply(200, '<html>gateway</html>', 'text/html'), () => reply(200, {}), () => reply(200, { state: 'cancelled' })]) {
+            answer = odd;
+            r = await run([ID]);
+            assert.strictEqual(r.code, 1, 'an answer that is not a run result is not a success');
+            assert.match(r.text, /^failed: openvibe\.tools answered without a run result$/);
+        }
+
+        calls.length = 0;
+        answer = 'hang';
+        r = await run([ID, 'note=hi'], { timeoutMs: 50 });
+        assert.deepStrictEqual([r.code, calls.length], [1, 1], 'no answer in time: sent once, not again');
+        assert.match(r.text, /did not answer in time; the run may still have gone ahead \(and been paid\), so check before you run it again/);
+
+        calls.length = 0;
+        answer = () => reply(404, {});
+        await run(['mtl_lowercase', 'x=1']);
+        assert.strictEqual(calls[0].path, '/mcp', 'only a real mtl_ id leaves the MCP path');
+        delete process.env.OPENVIBE_TOOLS_TOKEN;
+    });
+
     await check('help and an unknown command', async () => {
         const lines = [];
         assert.strictEqual(await tools([], { out: (s) => lines.push(s) }), 0);
