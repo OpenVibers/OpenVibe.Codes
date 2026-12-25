@@ -1,7 +1,7 @@
 'use strict';
 /**
  * Promotional credit that expires, stored and shown apart from the plan windows (plan card 59, W3-USAGE-04). A machine
- * reports each agent's `credit_expiry` beside its windows; fleet.refresh keeps it in its own column (migration 0058), the
+ * reports each agent's `credit_expiry` beside its windows; fleet.refresh keeps it in its own column (migration 0062), the
  * spare view and page show it as "expires", never as a meter, and the planner still reads windows only.
  */
 const assert = require('node:assert/strict');
@@ -100,6 +100,31 @@ const inH = (h) => new Date(Date.now() + h * 3600e3).toISOString();
             const row = await t.ctx.store.db.one('SELECT windows, credit_expiry FROM codes_machine_fleet WHERE subject = $1 AND machine = $2 AND agent = $3', [ada.subject, 'dev_ada_laptop', 'codex']);
             assert.equal(row.windows[0].pct, 40, 'the new reading is stored');
             assert.deepEqual(row.credit_expiry.map((c) => c.name), ['promo'], 'the unreadable expiries are dropped');
+        });
+
+        await check('a stored credit follows the engine\'s sure reading: no guessed date or balance, and a blank field hides no alias', async () => {
+            // #802 (engine/credit-expiry.js): a credit expiry is money a person loses, so a reading that cannot be read
+            // for sure is unknown. The stored list follows the same rule as the machine's own `credit_expiry`.
+            const codex = laptop.fleet.find((e) => e.agent === 'codex');
+            codex.windows = [{ name: 'week', pct: 40, resets_at: inH(120), read_at: new Date().toISOString() }];
+            codex.credit_expiry = [
+                { name: 'impossible day', balance: 1, currency: 'USD', expires_at: '2027-02-30' },
+                { name: 'no zone', balance: 1, currency: 'USD', expires_at: '2027-01-05T00:00:00' },
+                { name: 'owed', balance: -3, currency: 'USD', expires_at: PROMO_AT },
+                { name: 'unsure', balance: 'n/a', currency: 'USD', expires_at: PROMO_AT },
+                { name: 'alias', balance: '', left: 7, currency: 'USD', expires_at: '', expiry: PROMO_AT },
+                { balance: 2, currency: 'USD', expires_at: PROMO_AT },
+            ];
+            const r = await t.get('/api/v1/fleet', { as: ada });
+            assert.equal(r.json().ok, true, `the refresh succeeds: ${JSON.stringify(r.json().problem)}`);
+            const row = await t.ctx.store.db.one('SELECT credit_expiry FROM codes_machine_fleet WHERE subject = $1 AND machine = $2 AND agent = $3', [ada.subject, 'dev_ada_laptop', 'codex']);
+            const expiresAt = new Date(PROMO_AT).toISOString();
+            assert.deepEqual(row.credit_expiry, [
+                { name: 'owed', balance: null, currency: 'USD', expires_at: expiresAt },
+                { name: 'unsure', balance: null, currency: 'USD', expires_at: expiresAt },
+                { name: 'alias', balance: 7, currency: 'USD', expires_at: expiresAt },
+                { name: 'API credit', balance: 2, currency: 'USD', expires_at: expiresAt },
+            ], 'an impossible day or a zone-less time is no date; a negative or text balance is unknown; a filled alias is read');
         });
 
         await check('two grants one machine reports with the same name and expiry are two grants, not the lower of them', async () => {

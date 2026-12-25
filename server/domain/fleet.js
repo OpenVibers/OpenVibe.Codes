@@ -23,6 +23,7 @@
 const { roomFor, windowFull, FULL_PCT, MIN_BALANCE_USD } = require('../../engine/router');
 const { readBalances } = require('../../engine/balance');
 const { serviceAuth } = require('openvibe-contracts');
+const { isCreditExpiry, budgetOf, creditExpiryOf } = require('../../engine/credit-expiry');
 
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const AGENT = /^[a-z0-9-]{1,40}$/;
@@ -45,10 +46,14 @@ const num = (value) => {
 };
 const str = (value, max) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null);
 
-/** One reported window, with only what a person may see: a label, two numbers, when it resets and when it was read (the
- *  provider's answer, engine/usage.js; null when the machine did not say, and then the reading's age is unknown). */
+/**
+ * One reported window, with only what a person may see: a label, two numbers, when it resets and when it was read (the
+ * provider's answer, engine/usage.js; null when the machine did not say, and then the reading's age is unknown). A credit
+ * grant that expires (engine/credit-expiry.js) is no window: its date is when what is left is lost, not a reset, and kept
+ * here it would read to the planner and the page as a plan about to free up.
+ */
 function windowOf(w) {
-    if (!w || typeof w !== 'object' || Array.isArray(w)) return null;
+    if (!w || typeof w !== 'object' || Array.isArray(w) || isCreditExpiry(w)) return null;
     const used = num(w.used ?? w.used_percent ?? w.percent_used);
     const limit = num(w.limit ?? w.total ?? w.max);
     let pct = num(w.pct);
@@ -59,21 +64,33 @@ function windowOf(w) {
 }
 
 /**
+ * The windows an agent reported, as stored: its plan windows; or, when it reported no plan window, its credits as the
+ * budget they are (what each has used, no reset), so a spent credit still reads as full and never as "no limit".
+ */
+function windowsOfEntry(list) {
+    const items = Array.isArray(list) ? list : [];
+    const plan = items.map(windowOf).filter(Boolean);
+    return (plan.length ? plan : items.map((w) => windowOf(budgetOf(w))).filter(Boolean)).slice(0, 10);
+}
+
+/**
  * One promotional credit grant the machine reported in its own list, `credit_expiry` (plan card 59): a label, what is
  * left, the currency and when it expires. It is not a window: nothing comes back at `expires_at`, so it never becomes
- * one, and a reading with no readable expiry is no reading at all.
+ * one. The list holds only grants, so each item is read as a declared credit by the engine's own reader
+ * (engine/credit-expiry.js): a date or a balance that cannot be read for sure is unknown, never a guess, and a reading
+ * with no readable expiry is no reading at all. A blank field never hides a filled alias.
  */
+const filled = (...values) => values.find((v) => v != null && !(typeof v === 'string' && !v.trim()));
 function creditOf(c) {
     if (!c || typeof c !== 'object' || Array.isArray(c)) return null;
-    const expires = iso(c.expires_at ?? c.expires ?? c.expiry);
-    if (!expires) return null;
-    const currency = str(c.currency, 8);
-    return {
-        name: str(c.name ?? c.label ?? c.id, 40) || 'credit',
-        balance: num(c.balance ?? c.left ?? c.remaining),
-        currency: currency && /^[A-Za-z]{3,8}$/.test(currency) ? currency.toUpperCase() : null,
-        expires_at: expires,
-    };
+    const read = creditExpiryOf({
+        name: filled(...[c.name, c.label, c.id].filter((v) => typeof v === 'string')),
+        balance: filled(c.balance, c.left, c.remaining, c.amount_usd, c.amount),
+        currency: c.currency,
+        expires_at: filled(c.expires_at, c.expiresAt, c.expires, c.expiry),
+    }, { declared: true });
+    if (!read) return null;
+    return { name: read.name, balance: read.balance, currency: read.currency || null, expires_at: read.expires_at };
 }
 
 /** The credits of one agent across machines: one per grant (name, expiry and currency); the lowest balance read wins, as
@@ -240,7 +257,7 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
                 await db.exec('DELETE FROM codes_machine_fleet WHERE subject = $1 AND machine = $2', [subject, machine]);
                 for (const entry of m.fleet) {
                     if (!entry || !AGENT.test(String(entry.agent || ''))) continue;
-                    const windows = (Array.isArray(entry.windows) ? entry.windows : []).map(windowOf).filter(Boolean).slice(0, 10);
+                    const windows = windowsOfEntry(entry.windows);
                     const credits = (Array.isArray(entry.credit_expiry) ? entry.credit_expiry : []).map(creditOf).filter(Boolean).slice(0, 10);
                     await db.exec(
                         `INSERT INTO codes_machine_fleet (subject, machine, node_id, name, agent, installed, signed_in, windows, credit_expiry, online, reported_at, updated_at)
@@ -396,4 +413,4 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
     return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
 }
 
-module.exports = { createFleet, stateOf, windowOf, creditOf, mergeWindows, mergeCredits, freshWindow, READING_MAX_AGE_MS, READ_SKEW_MS, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
+module.exports = { createFleet, stateOf, windowOf, windowsOfEntry, creditOf, mergeWindows, mergeCredits, freshWindow, READING_MAX_AGE_MS, READ_SKEW_MS, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
