@@ -324,34 +324,45 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         let unknown = false;
         let refused = false;
         let waiting = false;
-        // When resuming, settle the outstanding slot before considering any other binding.
-        for (const b of [...rows].sort((a, b) => Number(!!b.wake_claim) - Number(!!a.wake_claim))) {
-            if (!roles.has(b.role)) continue;
-            const picked = await claimWake(b, { evidence, automatic, eventId, eventAt });
-            if (picked.capped) capped = true;
-            if (picked.waiting) waiting = true;
-            if (!picked.claim) continue;
-            const { claim, parent, binding } = picked;
-            try {
-                const task = await tasks.start({
-                    subject: parent.subject, project: parent.project_id, args: claim.args, via: parent.via,
-                    actorRef: actorOf(parent.actor_ref),
-                    prWake: { id: claim.id, uncertain: claim.uncertain, admit: () => admit(binding, claim), accept: (job) => accept(claim.id, job.id) },
-                });
-                if (task.job_id) {
-                    if (task.outcome !== 'stopped') started.push(task.id);
-                    log.info(`[Codes] pr-follow ${b.repo}#${b.pr_number} woke ${task.id} (${reason}, ${eventId})`);
-                } else {
-                    await settleUnaccepted(binding, claim, task.wakeOutcome, task.wakeError);
-                    if (unsettled(claim, task.wakeOutcome)) unknown = true;
-                    else if (task.wakeOutcome === 'refused') refused = true;
+        // Another delivery's slot makes this one pass bindings by, trusting that delivery to carry on, but it may be
+        // past them already or never have read them. So after a pass that settled a slot of its own, the delivery goes
+        // over the PR's bindings again as they are now, until a pass settles none: a binding takes one event once, so
+        // the passes end, and the last delivery to settle a slot finds no other outstanding.
+        let pass = [...rows];
+        for (;;) {
+            let settled = false;
+            // When resuming, settle the outstanding slot before considering any other binding.
+            for (const b of pass.sort((a, b) => Number(!!b.wake_claim) - Number(!!a.wake_claim))) {
+                if (!roles.has(b.role)) continue;
+                const picked = await claimWake(b, { evidence, automatic, eventId, eventAt });
+                if (picked.capped) capped = true;
+                if (picked.waiting) waiting = true;
+                if (!picked.claim) continue;
+                const { claim, parent, binding } = picked;
+                try {
+                    const task = await tasks.start({
+                        subject: parent.subject, project: parent.project_id, args: claim.args, via: parent.via,
+                        actorRef: actorOf(parent.actor_ref),
+                        prWake: { id: claim.id, uncertain: claim.uncertain, admit: () => admit(binding, claim), accept: (job) => accept(claim.id, job.id) },
+                    });
+                    if (task.job_id) {
+                        if (task.outcome !== 'stopped') started.push(task.id);
+                        log.info(`[Codes] pr-follow ${b.repo}#${b.pr_number} woke ${task.id} (${reason}, ${eventId})`);
+                    } else {
+                        await settleUnaccepted(binding, claim, task.wakeOutcome, task.wakeError);
+                        if (unsettled(claim, task.wakeOutcome)) unknown = true;
+                        else if (task.wakeOutcome === 'refused') refused = true;
+                    }
+                } catch (e) {
+                    // A local unexpected failure may be after dispatch. Keep the key until Run proves the outcome.
+                    await settleUnaccepted(binding, claim, 'unknown');
+                    unknown = true;
+                    log.warn(`[Codes] pr-follow ${b.repo}#${b.pr_number} could not confirm a wake`);
                 }
-            } catch (e) {
-                // A local unexpected failure may be after dispatch. Keep the key until Run proves the outcome.
-                await settleUnaccepted(binding, claim, 'unknown');
-                unknown = true;
-                log.warn(`[Codes] pr-follow ${b.repo}#${b.pr_number} could not confirm a wake`);
+                if (!unknown) settled = true;
             }
+            if (!settled || unknown || !pass.length) break;
+            pass = (await forPr(pass[0].repo, pass[0].pr_number)).filter((b) => b.state === 'active');
         }
         return { started, capped, unknown, refused, waiting };
     }
