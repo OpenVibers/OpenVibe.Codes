@@ -195,7 +195,7 @@ async function createApp(opts = {}) {
     tasks.setConductor(ctx.conductor);
     // A ticket follows its pull request (AL5): bindings need tasks (a follow-up is a task), and tasks need
     // bindings (a terminal result with a PR binds it) — wired to each other here, not in a constructor.
-    ctx.prBindings = require('./domain/pr-bindings').createPrBindings({ store, tasks, outbox, config, log });
+    ctx.prBindings = require('./domain/pr-bindings').createPrBindings({ store, tasks, outbox, config, log, github: ctx.github });
     // GitHub issues as tasks (plan §AD.6 (2)): a watched repository's labeled issues; started by server/index.js.
     ctx.issueTickets = require('./domain/issue-tickets').createIssueTickets({ store, tasks, config, log });
     tasks.attachBindings(ctx.prBindings);
@@ -366,6 +366,11 @@ async function createApp(opts = {}) {
         if (timer.unref) timer.unref();
         app.locals.sharingTimer = timer;
     }
+    const taskBridge = require('./domain/task-bridge').createTaskBridge({ store, now: store.now, secret: config.taskBridge.secret });
+    ctx.taskBridge = taskBridge;   // the owner's page (/bridge) reads it too
+    app.use('/api/v1', require('./http/task-bridge-api').createTaskBridgeApi({ config, keys, bridge: taskBridge, actorLimits: ctx.actorLimits, log }));
+    // The same bridge as MCP tools for a person's own harness (POST /mcp/tasks, Network OAuth): off with the bridge.
+    app.use(require('./http/task-bridge-mcp').createTaskBridgeMcp({ config, keys, bridge: taskBridge, actorLimits: ctx.actorLimits, log }));
     // Mission Control as JSON (GET /api/v1/me/mission, plan new 189): only with CODES_MISSION_CONTROL on, like the page.
     if (config.missionControl && config.missionControl.enabled) app.use('/api/v1', require('./http/mission-page').createMissionApi(ctx));
     app.use('/api/v1', require('./http/spare-api').createSpareApi({ config, keys, spare: ctx.spare, actorLimits: ctx.actorLimits, log }));

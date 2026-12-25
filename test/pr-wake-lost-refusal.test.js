@@ -26,7 +26,8 @@ const ev = (event_type, source, subject, payload) => ({
 });
 const gh = (n, type, payload) => ev(type, 'github', { type: 'pr', id: `${SLUG}#${n}` }, { repo: SLUG, pr_number: n, ...payload });
 const red = (n) => gh(n, 'github.check.completed', { conclusion: 'failure', check_name: 'build' });
-const comment = (n, body) => gh(n, 'github.pr.commented', { author_type: 'User', author: 'fixture', body });
+// A writer's comment, named by GitHub account id (AW-07: only an account GitHub verifies as a writer steers).
+const comment = (n, body) => gh(n, 'github.pr.commented', { author_type: 'User', author: 'fixture', author_id: 4242, body });
 const runEvent = (j, state = j.state) => ev(`run.job.${state === 'running' ? 'started' : state}`, 'run',
     { type: 'job', id: j.id }, { job_id: j.id, requester: j.requester, project_id: j.project_id, state });
 
@@ -63,7 +64,10 @@ const runEvent = (j, state = j.state) => ev(`run.job.${state === 'running' ? 'st
         },
     };
     const notify = { async push(n) { pushes.push(n); return { sent: true }; } };
-    const t = await boot({ run, notify, env: { CODES_EVENTS_SECRET: SECRET, CODES_PR_FOLLOW_ENABLED: '1' } });
+    // GitHub as Codes reads it before a comment steers and before any launch (AW-07): a writer, an open PR.
+    const github = { async writeAccess(repo, { id }) { return id === 4242; },
+        async pullRequestNow(repo, n) { return { state: 'open', head_ref: `fixture-${n}`, head_same_repo: true }; } };
+    const t = await boot({ run, notify, github, env: { CODES_EVENTS_SECRET: SECRET, CODES_PR_FOLLOW_ENABLED: '1' } });
     const db = t.ctx.store.db;
     const ada = t.network.addUser('ada');
     const binding = async (n) => (await t.ctx.prBindings.forPr(SLUG, n))[0];

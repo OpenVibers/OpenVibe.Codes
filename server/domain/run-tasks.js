@@ -10,7 +10,7 @@
  *     applyEvent(row, event)                      → a run.job.* delivery: state, timings, result, event, in one tx
  *     afterEnd(taskId)                            → the engine's decision after an attempt ended
  *     continueTask(row, { note, agent })          → the next attempt now (a switch when an agent is named)
- *     stopTask(row)                               → stop the running attempt; nothing carries it on
+ *     stopTask(row, { confirmCancel })            → stop the running attempt; nothing carries it on
  *     latestProject(subject)                      → the project of the person's latest task, or null
  *     present(row)                                → codes.task@1
  *   TERMINAL, STATE_LABEL, STALE_MS
@@ -1543,14 +1543,19 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
 
     /**
      * Stop the running attempt: the outcome is stopped and nothing carries it on. The task's row is locked, so a stop
-     * and a follow-up never race.
+     * and a follow-up never race. `confirmCancel`: when Run's cancel fails (no answer, an error) and Run may still run
+     * the job, nothing is written and { error, retry: true } is returned, so the caller can try again; Run no longer
+     * having the job (404) or it having ended already (409) counts as cancelled.
      */
-    async function stopTask(row) {
+    async function stopTask(row, { confirmCancel = false } = {}) {
         if (!row || !row.id) return { error: 'no such task' };
         const attempts = await attemptStore.list(row.id);
         const running = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
         if (row.job_id && !TERMINAL.has(row.state)) {
-            try { await run.cancel(row.job_id, who(row)); } catch (e) { log.warn(`[Codes] stop ${row.id}: ${e.message}`); }
+            try { await run.cancel(row.job_id, who(row)); } catch (e) {
+                log.warn(`[Codes] stop ${row.id}: ${e.message}`);
+                if (confirmCancel && ![404, 409].includes(e && e.status)) return { error: 'Run did not confirm the cancel', retry: true };
+            }
         }
         const stopped = await store.tx(async () => {
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
