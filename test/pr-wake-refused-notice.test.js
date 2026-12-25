@@ -39,7 +39,10 @@ const red = (n) => gh(n, 'github.check.completed', { conclusion: 'failure', chec
         async cancel() { return { state: 'cancelled' }; },
     };
     const notify = { async push(n) { pushes.push(n); return { sent: true }; } };
-    const t = await boot({ run, notify, env: { CODES_PR_FOLLOW_ENABLED: '1' } });
+    // GitHub as Codes reads it before a comment steers and before any launch (AW-07): a writer, an open PR.
+    const github = { async writeAccess(repo, { id }) { return id === 4242; },
+        async pullRequestNow(repo, n) { return { state: 'open', head_ref: `fixture-${n}`, head_same_repo: true }; } };
+    const t = await boot({ run, notify, github, env: { CODES_PR_FOLLOW_ENABLED: '1' } });
     const db = t.ctx.store.db;
     const ada = t.network.addUser('ada');
     const bindings = t.ctx.prBindings;
@@ -94,7 +97,7 @@ const red = (n) => gh(n, 'github.check.completed', { conclusion: 'failure', chec
         // during that wait, the end wins as it does at admission: the wake is cancelled and nobody is told.
         for (const [label, n, end] of [
             ['merged', 3103, () => gh(3103, 'github.pr.updated', { action: 'closed', merged: true })],
-            ['stopped by a comment', 3104, () => gh(3104, 'github.pr.commented', { body: 'stop', author_type: 'User' })],
+            ['stopped by a comment', 3104, () => gh(3104, 'github.pr.commented', { body: 'stop', author_type: 'User', author_id: 4242 })],
         ]) {
             await check(`a wake refused before admission after the PR was ${label} tells no one`, async () => {
                 await seed(n);
