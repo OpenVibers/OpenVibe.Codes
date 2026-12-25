@@ -841,7 +841,13 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                     const refused = !sent || (e instanceof RunError && (e.code === 'run.unconfigured'
                         || (e.status >= 400 && e.status < 500 && e.status !== 408
                             && (e.status !== 409 || e.code === 'run.job.node_offline'))));
-                    if (!refused || prWake.uncertain) return { ...current, wakeOutcome: 'unknown' };
+                    // After a lost answer the key may already name a job, so only Run's own no to this very request
+                    // settles it: a 4xx it sent back, never one Codes made up, a timeout, an expired token (401), a
+                    // rate limit (425/429) or any 409 but node_offline (a conflict may name the first job). A job
+                    // Run did accept before saying no is cancelled when its event arrives (pr-bindings recoverRunJob).
+                    const definite = sent && e instanceof RunError && e.status >= 400 && e.status < 500
+                        && ![401, 408, 425, 429].includes(e.status) && (e.status !== 409 || e.code === 'run.job.node_offline');
+                    if (!refused || (prWake.uncertain && !definite)) return { ...current, wakeOutcome: 'unknown' };
                     return { ...current, wakeOutcome: 'refused', wakeError: e instanceof RunError ? `${e.code}: ${e.message}` : e.message };
                 }
             } else {
@@ -898,10 +904,18 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             finished_at = $6::timestamptz, updated_at = $7 WHERE id = $1 AND job_id IS NULL AND state = 'queued' RETURNING *`,
         [taskId, state, error || null, stopped ? 'stopped' : 'unfinished',
             stopped ? 'the pull request binding ended before submission' : `the task could not start: ${error}`, at, store.now()]);
-        if (!row) return;
+        if (!row) return null;
         const first = await db.maybe('SELECT id FROM codes_attempts WHERE task_id = $1 AND n = 1', [taskId]);
         if (first) await attemptStore.end(first.id, { state, reason: stopped ? 'stopped' : 'refused', finished_at: at });
         await taskOutbox.emitTask(row, 'queued');
+        return row;
+    }
+
+    /** After the release commits: a refused wake is a task that could not start, told and learned from like any other. */
+    async function wakeRejected(row) {
+        if (!row || row.state !== 'failed') return row; // a wake that ended before it was sent needs no one
+        if (notices) await notices.needs(row, row.outcome_note);
+        return recordPlacementOutcome(row);
     }
 
     /** A Run job document (run.job-read-result@1) as the task row. */
@@ -1523,7 +1537,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     return {
-        start, attachWakeJob, rejectWake, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
+        start, attachWakeJob, rejectWake, wakeRejected, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
         latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,
