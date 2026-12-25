@@ -48,6 +48,19 @@ const { movedTo } = require('../server/http/moved');
         assert.strictEqual(movedTo({ path: '/auth/login', originalUrl: '/auth/login' }), null, 'sign-in stays');
     });
 
+    await check('a benchmark session\'s read and cancel stay; starting a benchmark moves, whatever its id', async () => {
+        const session = encodeURIComponent('bmk_demo:1766400000000:abc123');
+        for (const p of [`/api/v1/benchmarks/sessions/${session}`, `/api/v1/benchmarks/sessions/${session}/cancel`]) {
+            assert.strictEqual(movedTo({ path: p, originalUrl: p }), null, p);
+        }
+        // `sessions` is a benchmark id like any other here: its run is on Services, as every other /benchmarks/:id/run.
+        for (const p of ['/api/v1/benchmarks/bmk_demo/run', '/api/v1/benchmarks/sessions/run', '/api/v1/benchmarks/sessions/run/', '/api/v1/benchmarks/sessions/RUN']) {
+            const r = await t.get(p, { method: 'POST', json: {} });
+            assert.strictEqual(r.status, 308, `${p}: ${r.status}`);
+            assert.strictEqual(r.headers.get('location'), `https://openvibe.services${p}`, p);
+        }
+    });
+
     await check('/docs/harnesses is the catalog\'s old address: 301 to /harnesses here', async () => {
         const r = await t.get('/docs/harnesses');
         assert.strictEqual(r.status, 301);

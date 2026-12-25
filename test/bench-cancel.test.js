@@ -7,6 +7,7 @@ const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
 const { parseArgs } = require('../harness/job');
 const { createBenchQueue } = require('../server/domain/bench-queue');
+const { createBenchPublisher } = require('../server/domain/bench-publisher');
 
 (async () => {
     const jobs = [];
@@ -136,6 +137,40 @@ const { createBenchQueue } = require('../server/domain/bench-queue');
             assert.deepStrictEqual(counts(r.json()), { total: 4, running: 0, ended: 4, waiting: 0 });
             assert.strictEqual(r.json().cancelled, 1);
             assert.strictEqual(r.json().stopped, 3);
+        });
+
+        await check('a run of a cancelled session is never published, whatever ends after the cancel', async () => {
+            const posts = [];
+            const fetchImpl = async (url, init) => {
+                if (String(url).includes('/oauth/token')) return new Response(JSON.stringify({ access_token: 'test-token', token_type: 'Bearer', expires_in: 300 }), { status: 200, headers: { 'content-type': 'application/json' } });
+                posts.push(JSON.parse(init.body));
+                return new Response('{}', { status: 201, headers: { 'content-type': 'application/json' } });
+            };
+            const publisher = createBenchPublisher({ config: t.config, store, fetchImpl, log: quiet });
+            const ev = t.network.addUser('bench-cancel-ev');
+            const s5 = 'bmk_demo:5:published';
+            // One run of two tasks, both started: the first ends, then the session is cancelled while the second runs.
+            const run = ['t1', 't2'].map((taskId) => ({
+                args: parseArgs(JSON.stringify({ kind: 'bench', prompt: `Task ${taskId}: return ok.`, agent: 'deepseek', model: 'deepseek/a' })),
+                actorRef: { bench: { run_id: 'brn_cancel_published', task_count: 2, session: s5, model: 'deepseek/a', harness: 'deepseek', task_id: taskId, judges: [{ type: 'automatic_grader' }], expected: 'ok' } },
+            }));
+            const admitted = await queue.admit({ subject: ev.subject, project, session: s5, cells: run });
+            assert.strictEqual(admitted.started.length, 2);
+            const first = await t.ctx.tasks.applyJob(admitted.started[0], { id: admitted.started[0].job_id, state: 'succeeded', result: { output: 'ok' } });
+            await publisher.onTaskTerminal(first);
+            assert.strictEqual(posts.length, 0, 'half a run is not published');
+            const r = await t.get(`${path(s5)}/cancel`, { method: 'POST', bearer: t.network.userToken(ev) });
+            assert.strictEqual(r.status, 200, r.text);
+            assert.strictEqual(r.json().stopped, 1);
+            // Run confirms the cancel (or answers late with a finish): the task's end reaches the publisher.
+            const stopped = await db.one('SELECT * FROM run_tasks WHERE id = $1', [admitted.started[1].id]);
+            for (const state of ['cancelled', 'succeeded']) {
+                const after = await t.ctx.tasks.applyJob(stopped, { id: stopped.job_id, state, result: { output: 'ok' } });
+                assert.strictEqual(after.state, 'cancelled');
+                await publisher.onTaskTerminal(after);
+            }
+            await publisher.onTaskTerminal(first);
+            assert.deepStrictEqual(posts, [], 'a cancelled matrix never reaches Bench as a verified result');
         });
     } finally {
         await t.close();

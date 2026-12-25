@@ -36,6 +36,9 @@ function createBenchPublisher({ config, store, fetchImpl = globalThis.fetch, log
             "SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref->'bench'->>'run_id' = $2 ORDER BY created_at, id",
             [row.subject, key]);
         if (rows.some((x) => !['succeeded', 'failed', 'cancelled', 'expired'].includes(x.state))) return;
+        // A task stopped on purpose (its own Stop, or its whole benchmark session cancelled) never finished: a run with
+        // one is not a result, so it is never published, whatever ends after it (Run's own word on the cancel included).
+        if (rows.some((x) => x.outcome === 'stopped')) return;
         // Each task of the run once (the first row of a task id): the run is published when every one of its tasks
         // has ended, never with a task twice or one missing.
         const byTask = new Map();
