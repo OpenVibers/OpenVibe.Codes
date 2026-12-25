@@ -364,6 +364,8 @@ async function createApp(opts = {}) {
     app.use('/api/v1', require('./http/task-bridge-api').createTaskBridgeApi({ config, keys, bridge: taskBridge, actorLimits: ctx.actorLimits, log }));
     // The same bridge as MCP tools for a person's own harness (POST /mcp/tasks, Network OAuth): off with the bridge.
     app.use(require('./http/task-bridge-mcp').createTaskBridgeMcp({ config, keys, bridge: taskBridge, actorLimits: ctx.actorLimits, log }));
+    // Mission Control as JSON (GET /api/v1/me/mission, plan new 189): only with CODES_MISSION_CONTROL on, like the page.
+    if (config.missionControl && config.missionControl.enabled) app.use('/api/v1', require('./http/mission-page').createMissionApi(ctx));
     app.use('/api/v1', require('./http/spare-api').createSpareApi({ config, keys, spare: ctx.spare, actorLimits: ctx.actorLimits, log }));
     app.use('/api/v1', createApi(ctx));
     app.use('/api/v1', createSkillsApi({ config, skills: ctx.skills, actorLimits: ctx.actorLimits, log }));
