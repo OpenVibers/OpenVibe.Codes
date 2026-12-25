@@ -10,7 +10,7 @@
  *     applyEvent(row, event)                      → a run.job.* delivery: state, timings, result, event, in one tx
  *     afterEnd(taskId)                            → the engine's decision after an attempt ended
  *     continueTask(row, { note, agent })          → the next attempt now (a switch when an agent is named)
- *     stopTask(row)                               → stop the running attempt; nothing carries it on
+ *     stopTask(row, { confirmCancel })            → stop the running attempt; nothing carries it on
  *     withdrawBench(row)                          → a stopped benchmark task's matrix lets go of its waiting cells
  *     failUnsent(row, why)                        → a task whose start stopped before Run had its job ends failed
  *     latestProject(subject)                      → the project of the person's latest task, or null
@@ -87,6 +87,38 @@ const presentRoleRuns = (value) => (asArray(value) || []).slice(0, 30).map((run)
     duration_ms: Number.isFinite(Number(run.duration_ms)) ? Math.max(0, Math.round(Number(run.duration_ms))) : 0,
     reason: str(run.reason, 1000),
 }));
+
+/**
+ * What the next attempt of a task needs to pick up the unfinished work its last attempt left (harness/job.js, W1-R01),
+ * as the job's `recovery`, or null when there is none (recovery off on that machine, or the attempt finished).
+ *
+ * - A receipt (names and hashes of a bundle on that machine, never a path): passed back as it is; the job restores it
+ *   or waits.
+ * - Work held in its clone in that machine's recovery store (no receipt could be written): the next attempt is told
+ *   which (`{ state: 'held', clone }`, a name, never a path) and works in that clone or waits; it never starts over in
+ *   a fresh clone while the work is somewhere else.
+ * - Nothing that says where the work is (recovery `off`: no store that outlives the job on that machine, or an old
+ *   result that names neither): recovery is off for the next attempt too, which carries on from the bounded diff as
+ *   it always did, rather than wait for work nothing can find.
+ */
+function recoveryOf(result) {
+    const recovery = result && typeof result.recovery === 'object' && result.recovery && !Array.isArray(result.recovery) ? result.recovery : null;
+    if (!recovery || (recovery.state !== 'saved' && recovery.state !== 'pending')) return null;
+    const receipt = recovery.receipt;
+    if (receipt && typeof receipt === 'object' && !Array.isArray(receipt) && JSON.stringify(receipt).length <= 4096) return receipt;
+    const clone = typeof recovery.held === 'string' && /^codes-held-[A-Za-z0-9._-]{1,200}$/.test(recovery.held) ? recovery.held : null;
+    return clone ? { state: 'held', clone } : null;
+}
+
+/**
+ * The last attempt's diff, when it carries that attempt's work whole (against the branch the task started from), or
+ * null: never one cut to fit the result channel (it would not apply), nor one whose bytes its text could not carry
+ * (harness/job.js `patch_lossy`: it would apply, with U+FFFD where the person's bytes were).
+ */
+function wholePatchOf(result) {
+    const r = result && typeof result === 'object' && !Array.isArray(result) ? result : {};
+    return typeof r.patch === 'string' && r.patch && r.patch_truncated !== true && r.patch_lossy !== true ? r.patch : null;
+}
 
 /** The job's result document (harness/job.js) as codes.task@1's `result`, or undefined. */
 function presentResult(d) {
@@ -844,7 +876,13 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                     const refused = !sent || (e instanceof RunError && (e.code === 'run.unconfigured'
                         || (e.status >= 400 && e.status < 500 && e.status !== 408
                             && (e.status !== 409 || e.code === 'run.job.node_offline'))));
-                    if (!refused || prWake.uncertain) return { ...current, wakeOutcome: 'unknown' };
+                    // After a lost answer the key may already name a job, so only Run's own no to this very request
+                    // settles it: a 4xx it sent back, never one Codes made up, a timeout, an expired token (401), a
+                    // rate limit (425/429) or any 409 but node_offline (a conflict may name the first job). A job
+                    // Run did accept before saying no is cancelled when its event arrives (pr-bindings recoverRunJob).
+                    const definite = sent && e instanceof RunError && e.status >= 400 && e.status < 500
+                        && ![401, 408, 425, 429].includes(e.status) && (e.status !== 409 || e.code === 'run.job.node_offline');
+                    if (!refused || (prWake.uncertain && !definite)) return { ...current, wakeOutcome: 'unknown' };
                     return { ...current, wakeOutcome: 'refused', wakeError: e instanceof RunError ? `${e.code}: ${e.message}` : e.message };
                 }
             } else {
@@ -1349,8 +1387,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         const live = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
         if (live) return { attempt: live, live: true, row };
         const text = note ? String(note).trim().slice(0, 4000) : '';
-        const lastResult = asObject(row.result) || {};
-        const basePatch = typeof lastResult.patch === 'string' && lastResult.patch && !lastResult.patch_truncated ? lastResult.patch : null;
+        // The last turn's diff (basePatch) is set once the row is locked, below.
+        const basePatch = null;
         const soFar = await conversationSoFar(row);
         const plan = agent
             ? {
@@ -1418,11 +1456,16 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             return { row: current };
         });
         if (locked.error) return { error: locked.error, ...(locked.code ? { code: locked.code } : {}) };
+        // The work so far is read from the row as it was locked, never from the caller's earlier read: an attempt that
+        // started and ended in between (another press, a slow upstream above) left newer work, and its receipt, held
+        // clone or diff is what this attempt must pick up. The row is queued now, so nothing changes it before the job.
+        const latest = locked.row;
+        plan.basePatch = wholePatchOf(asObject(latest.result));
         let job;
         try {
             const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left, pin: row.pin || null });
             await attemptStore.bind(attempt.id, { run_mode: funding.mode });
-            const args = followUpArgs(row, plan);
+            const args = followUpArgs(latest, plan);
             job = await run.submit({ subject: row.subject, project: row.project_id, args: await withEnv(row.subject, args, funding.env), key: attempt.id, ...(row.pin ? { node: row.pin } : {}) });
         } catch (e) {
             const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
@@ -1468,35 +1511,68 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     function followUpArgs(row, plan) {
-        return parseArgs(JSON.stringify({
+        const recovery = recoveryOf(asObject(row.result));
+        // The engine's own follow-ups (a continue after a rejected goal, a wrap-up, a restart, a switch) plan no diff of
+        // their own: they carry the last attempt's whole diff, as the owner's Continue does, beside a receipt or a held
+        // clone too. Where nothing else carries the work (a finished turn whose whole patch can rebuild it, or recovery
+        // off on that machine), that diff is the work; beside a recovery it is for a job runner that knows none, and an
+        // attempt that waits for the recovery hands it on in its own result, so it outlives that attempt.
+        const basePatch = plan.basePatch !== undefined ? plan.basePatch : wholePatchOf(asObject(row.result));
+        const args = parseArgs(JSON.stringify({
             repo: row.repo, ref: row.ref || null, prompt: plan.prompt || row.prompt,
             agent: plan.agent || null, permission: 'edit',
             ...(plan.model ? { model: plan.model } : {}),
             ...(plan.effort ? { effort: plan.effort } : {}),
-            // The work so far: the last turn's diff (against the branch the task started from, so it holds every
-            // earlier turn's changes too). A diff cut to fit the result channel would not apply, so it is not sent.
-            ...(plan.basePatch ? { base_patch: plan.basePatch } : {}),
+            // The work so far. An unfinished attempt that saved a recovery receipt (harness/job.js, W1-R01) is picked
+            // up from it whole, binary files and long diffs included; the receipt holds every earlier turn's changes
+            // too. One whose receipt could not be written is picked up from the clone held in the same store, or the
+            // attempt waits. Beside it, the last turn's diff (against the branch the task started from), as before: a job
+            // that knows `recovery` never applies the diff beside it (it would dirty the clone the receipt needs clean),
+            // and a job runner from before W1-R01, which knows no `recovery`, still carries the earlier turns on from it.
+            // A diff cut to fit the result channel would not apply, so it is not sent.
+            ...(recovery ? { recovery } : {}),
+            ...(basePatch ? { base_patch: basePatch } : {}),
             ...(row.push ? { push: { pull_request: !!row.pull_request } } : {}),
             ...(plan.session ? { resume: plan.session } : {}),
             ...(plan.attachments && plan.attachments.length ? { attachments: plan.attachments } : {}),
             // AL1: every turn of a goal task runs the same check in the workspace it worked in.
             ...(asObject(row.goal) ? { goal: asObject(row.goal) } : {}),
         }));
+        // The task this attempt belongs to, as the first attempt names it: the checkpoint refs carry it, and a receipt
+        // is restored only into the task that wrote it.
+        return { ...args, task_id: row.id };
     }
 
     /**
      * Stop the running attempt: the outcome is stopped and nothing carries it on. The task's row is locked, so a stop
-     * and a follow-up never race.
+     * and a follow-up never race. `confirmCancel`: when Run's cancel fails (no answer, an error) and Run may still run
+     * the job, nothing is written and { error, retry: true } is returned, so the caller can try again; Run no longer
+     * having the job (404) or it having ended already (409) counts as cancelled.
      */
-    async function stopTask(row) {
+    async function stopTask(row, { confirmCancel = false } = {}) {
         if (!row || !row.id) return { error: 'no such task' };
         // A benchmark task stopped on purpose stops its matrix: the cells still waiting for a slot are withdrawn first,
-        // so the slot this stop frees never starts another task of it (plan 276).
-        await withdrawBench(row);
+        // so the slot this stop frees never starts another task of it (plan 276). A stop Run must confirm writes nothing
+        // before Run confirms it, so there the cells are withdrawn right after the confirmed cancel instead.
+        if (!confirmCancel) await withdrawBench(row);
+        const benchBefore = confirmCancel ? await benchLive(row) : null;
         const attempts = await attemptStore.list(row.id);
         const running = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
+        let cancelled = false;
         if (row.job_id && !TERMINAL.has(row.state)) {
-            try { await run.cancel(row.job_id, who(row)); } catch (e) { log.warn(`[Codes] stop ${row.id}: ${e.message}`); }
+            try { await run.cancel(row.job_id, who(row)); cancelled = true; } catch (e) {
+                log.warn(`[Codes] stop ${row.id}: ${e.message}`);
+                if (confirmCancel && ![404, 409].includes(e && e.status)) return { error: 'Run did not confirm the cancel', retry: true };
+            }
+        }
+        // Run's cancelled event may have ended the task in the meantime and handed its slot to a cell of the matrix: the
+        // stop Run confirmed still withdraws the matrix, a cell still being handed off included (its worker stops the task
+        // it makes), and a task of it that started during the cancel is stopped too.
+        if (confirmCancel) {
+            await withdrawBench(row, { cancelled });
+            if (cancelled && benchBefore) {
+                for (const late of (await benchLive(row)).values()) if (!benchBefore.has(late.id) && late.job_id) await stopTask(late);
+            }
         }
         const stopped = await store.tx(async () => {
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
@@ -1520,19 +1596,30 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     /**
      * The person stopped or cancelled this benchmark task: the cells of its matrix that have not started are withdrawn
      * (bench-queue slots.withdraw). Nothing for a task that is not a benchmark's, and nothing for one that has already
-     * ended: a Stop or Cancel that stops nothing (answered "already ended") leaves the matrix running. → how many were
-     * withdrawn.
+     * ended: a Stop or Cancel that stops nothing (answered "already ended") leaves the matrix running. `cancelled`: Run
+     * confirmed this stop cancelled the live job, so the matrix is withdrawn even when the task has ended since, and so
+     * are its cells being handed off right now (the slot this stop freed). → how many were withdrawn.
      */
-    async function withdrawBench(row) {
+    async function withdrawBench(row, { cancelled = false } = {}) {
         const ref = asObject(row && row.actor_ref);
         const session = ref && ref.bench && typeof ref.bench === 'object' ? ref.bench.session : null;
         if (!row || !row.subject || session == null || session === '') return 0;
         return store.tx(async () => {
             await benchSlots.lock(db, row.subject);
             const current = await db.maybe('SELECT state FROM run_tasks WHERE id = $1 AND subject = $2', [row.id, row.subject]);
-            if (!current || TERMINAL.has(current.state)) return 0;
-            return benchSlots.withdraw(db, row.subject, session);
+            if (!current || (TERMINAL.has(current.state) && !cancelled)) return 0;
+            return benchSlots.withdraw(db, row.subject, session, { inFlight: cancelled });
         });
+    }
+
+    /** The live tasks of this benchmark task's matrix, by id (an empty map for a task that is not a benchmark's). */
+    async function benchLive(row) {
+        const ref = asObject(row && row.actor_ref);
+        const session = ref && ref.bench && typeof ref.bench === 'object' ? ref.bench.session : null;
+        if (!row || !row.subject || session == null || session === '') return new Map();
+        const rows = await db.many(`SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref->'bench'->>'session' = $2 AND id <> $3`,
+            [row.subject, String(session), row.id]);
+        return new Map(rows.filter((r) => !TERMINAL.has(r.state)).map((r) => [r.id, r]));
     }
 
     /**

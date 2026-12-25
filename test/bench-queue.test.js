@@ -13,6 +13,9 @@ const { createBenchPublisher } = require('../server/domain/bench-publisher');
 
 (async () => {
     const jobs = [];
+    // Run's cancel: `cancelFault` makes it fail (no answer), `onCancel` runs before it answers (Run's cancelled event first).
+    let cancelFault = null;
+    let onCancel = null;
     // A Run that never answers (model hang/model): the start is cut off after its task was written, before Run had it.
     let onHang = () => {};
     const hung = () => new Promise((resolve) => { onHang = resolve; });
@@ -25,7 +28,7 @@ const { createBenchPublisher } = require('../server/domain/bench-publisher');
                 jobs.push(j);
                 return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z${String(jobs.length).padStart(3, '0')}`, state: 'queued' };
             },
-            async cancel() { return { ok: true }; },
+            async cancel(id) { if (cancelFault) throw cancelFault; if (onCancel) await onCancel(id); return { ok: true }; },
         },
         benchAttemptEnded: async () => {},
     });
@@ -332,6 +335,27 @@ const { createBenchPublisher } = require('../server/domain/bench-publisher');
             await queue.drain(e.subject);
             assert.strictEqual(await queue.waiting(e.subject), 0);
             assert.strictEqual((await activeRows(e.subject)).length, 3);
+        });
+
+        await check('stop-confirm: a stop Run must confirm withdraws nothing until Run confirms it, then withdraws even past Run\'s cancelled event', async () => {
+            const u = t.network.addUser('bench-queue-confirm-stop');
+            await queue.admit({ subject: u.subject, project, via: 'service:bench', session: 'c1', cells: [1, 2, 3, 4, 5].map((n) => cell('c1', 'deepseek/a', n)) });
+            const all = await activeRows(u.subject);
+            const [stopping] = all;
+            // Run does not answer the cancel: nothing is written, the caller is told to try again, the matrix is whole.
+            cancelFault = Object.assign(new Error('Run did not answer'), { status: 503 });
+            let out;
+            try { out = await t.ctx.tasks.stopTask(stopping, { confirmCancel: true }); } finally { cancelFault = null; }
+            assert.strictEqual(out.retry, true, JSON.stringify(out));
+            assert.strictEqual(await queue.waiting(u.subject), 2, 'an unconfirmed stop withdraws no waiting cell');
+            assert.strictEqual((await activeRows(u.subject)).length, 3, 'the task is still live');
+            // The retry: Run confirms, and its cancelled event has ended the task before the answer arrives.
+            onCancel = async () => { await t.ctx.tasks.applyJob(await db.one('SELECT * FROM run_tasks WHERE id = $1', [stopping.id]), { id: stopping.job_id, state: 'cancelled' }); };
+            try { await t.ctx.tasks.stopTask(stopping, { confirmCancel: true }); } finally { onCancel = null; }
+            assert.strictEqual(await queue.waiting(u.subject), 0, 'the confirmed stop withdraws the matrix\'s waiting cells');
+            await queue.drain(u.subject); // after the hand-off the cancelled event began (one chain per person)
+            const others = (await activeRows(u.subject)).map((r) => r.id);
+            assert.deepStrictEqual(others, [1, 2].map((i) => all[i].id), 'only the two tasks that ran before the stop still run: a cell its slot went to was stopped');
         });
 
         await check('unsent: a start cut off after its task was written and before Run had the job ends that task, which never holds a slot', async () => {

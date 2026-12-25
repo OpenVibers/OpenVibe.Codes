@@ -10,7 +10,7 @@
  *   counts(subject, session) → { total, running, ended, waiting } of one matrix
  *   drain(subject) → rows started    (also run on every benchmark task's end, and from a sweep for every waiting person)
  *   waiting(subject) → how many cells are waiting
- *   slots.withdraw(db, subject, session) → a stopped or cancelled task's matrix lets go of its cells not yet started
+ *   slots.withdraw(db, subject, session, { inFlight }) → a stopped or cancelled task's matrix lets go of its cells not yet started
  *
  * The slots are one durable reservation shared by every Codes process and every path that makes a benchmark task live:
  * the person's lock (a transaction-scoped advisory lock, slots.lock) is held while the live benchmark tasks and the
@@ -54,11 +54,14 @@ const NOT_STARTED = `w.task_id IS NULL AND NOT EXISTS (SELECT 1 FROM run_tasks r
 /**
  * The person stopped or cancelled a task of this matrix: its cells that have not started are withdrawn, under the
  * person's lock, so none of them takes the slot the stopped task frees. A hand-off in flight whose task does not exist
- * yet loses its row, and its worker stops the task it then makes. → how many cells were withdrawn.
+ * yet loses its row, and its worker stops the task it then makes. `inFlight`: every hand-off still in flight loses its
+ * row, also one whose task exists already (a stop Run confirmed after its cancelled event freed the slot). → how many
+ * cells were withdrawn.
  */
-async function withdraw(db, subject, session) {
+async function withdraw(db, subject, session, { inFlight = false } = {}) {
     await lock(db, subject);
-    return Number(await db.value(`WITH gone AS (DELETE FROM codes_bench_waiting w WHERE w.subject = $1 AND w.session = $2 AND ${NOT_STARTED} RETURNING 1)
+    const which = inFlight ? 'w.task_id IS NULL' : NOT_STARTED;
+    return Number(await db.value(`WITH gone AS (DELETE FROM codes_bench_waiting w WHERE w.subject = $1 AND w.session = $2 AND ${which} RETURNING 1)
         SELECT COUNT(*)::int AS n FROM gone`, [subject, String(session)]));
 }
 
