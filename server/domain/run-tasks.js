@@ -85,6 +85,38 @@ const presentRoleRuns = (value) => (asArray(value) || []).slice(0, 30).map((run)
     reason: str(run.reason, 1000),
 }));
 
+/**
+ * What the next attempt of a task needs to pick up the unfinished work its last attempt left (harness/job.js, W1-R01),
+ * as the job's `recovery`, or null when there is none (recovery off on that machine, or the attempt finished).
+ *
+ * - A receipt (names and hashes of a bundle on that machine, never a path): passed back as it is; the job restores it
+ *   or waits.
+ * - Work held in its clone in that machine's recovery store (no receipt could be written): the next attempt is told
+ *   which (`{ state: 'held', clone }`, a name, never a path) and works in that clone or waits; it never starts over in
+ *   a fresh clone while the work is somewhere else.
+ * - Nothing that says where the work is (recovery `off`: no store that outlives the job on that machine, or an old
+ *   result that names neither): recovery is off for the next attempt too, which carries on from the bounded diff as
+ *   it always did, rather than wait for work nothing can find.
+ */
+function recoveryOf(result) {
+    const recovery = result && typeof result.recovery === 'object' && result.recovery && !Array.isArray(result.recovery) ? result.recovery : null;
+    if (!recovery || (recovery.state !== 'saved' && recovery.state !== 'pending')) return null;
+    const receipt = recovery.receipt;
+    if (receipt && typeof receipt === 'object' && !Array.isArray(receipt) && JSON.stringify(receipt).length <= 4096) return receipt;
+    const clone = typeof recovery.held === 'string' && /^codes-held-[A-Za-z0-9._-]{1,200}$/.test(recovery.held) ? recovery.held : null;
+    return clone ? { state: 'held', clone } : null;
+}
+
+/**
+ * The last attempt's diff, when it carries that attempt's work whole (against the branch the task started from), or
+ * null: never one cut to fit the result channel (it would not apply), nor one whose bytes its text could not carry
+ * (harness/job.js `patch_lossy`: it would apply, with U+FFFD where the person's bytes were).
+ */
+function wholePatchOf(result) {
+    const r = result && typeof result === 'object' && !Array.isArray(result) ? result : {};
+    return typeof r.patch === 'string' && r.patch && r.patch_truncated !== true && r.patch_lossy !== true ? r.patch : null;
+}
+
 /** The job's result document (harness/job.js) as codes.task@1's `result`, or undefined. */
 function presentResult(d) {
     if (!d || typeof d !== 'object' || Array.isArray(d)) return undefined;
@@ -1352,8 +1384,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         const live = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
         if (live) return { attempt: live, live: true, row };
         const text = note ? String(note).trim().slice(0, 4000) : '';
-        const lastResult = asObject(row.result) || {};
-        const basePatch = typeof lastResult.patch === 'string' && lastResult.patch && !lastResult.patch_truncated ? lastResult.patch : null;
+        // The last turn's diff (basePatch) is set once the row is locked, below.
+        const basePatch = null;
         const soFar = await conversationSoFar(row);
         const plan = agent
             ? {
@@ -1412,11 +1444,16 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             return { row: current };
         });
         if (locked.error) return { error: locked.error };
+        // The work so far is read from the row as it was locked, never from the caller's earlier read: an attempt that
+        // started and ended in between (another press, a slow upstream above) left newer work, and its receipt, held
+        // clone or diff is what this attempt must pick up. The row is queued now, so nothing changes it before the job.
+        const latest = locked.row;
+        plan.basePatch = wholePatchOf(asObject(latest.result));
         let job;
         try {
             const funding = await attemptEnv({ subject: row.subject, taskId: row.id, attemptId: attempt.id, agent: plan.agent || null, budget: left.left, pin: row.pin || null });
             await attemptStore.bind(attempt.id, { run_mode: funding.mode });
-            const args = followUpArgs(row, plan);
+            const args = followUpArgs(latest, plan);
             job = await run.submit({ subject: row.subject, project: row.project_id, args: await withEnv(row.subject, args, funding.env), key: attempt.id, ...(row.pin ? { node: row.pin } : {}) });
         } catch (e) {
             const why = e instanceof RunError ? `${e.code}: ${e.message}` : e.message;
@@ -1462,20 +1499,36 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     function followUpArgs(row, plan) {
-        return parseArgs(JSON.stringify({
+        const recovery = recoveryOf(asObject(row.result));
+        // The engine's own follow-ups (a continue after a rejected goal, a wrap-up, a restart, a switch) plan no diff of
+        // their own: they carry the last attempt's whole diff, as the owner's Continue does, beside a receipt or a held
+        // clone too. Where nothing else carries the work (a finished turn whose whole patch can rebuild it, or recovery
+        // off on that machine), that diff is the work; beside a recovery it is for a job runner that knows none, and an
+        // attempt that waits for the recovery hands it on in its own result, so it outlives that attempt.
+        const basePatch = plan.basePatch !== undefined ? plan.basePatch : wholePatchOf(asObject(row.result));
+        const args = parseArgs(JSON.stringify({
             repo: row.repo, ref: row.ref || null, prompt: plan.prompt || row.prompt,
             agent: plan.agent || null, permission: 'edit',
             ...(plan.model ? { model: plan.model } : {}),
             ...(plan.effort ? { effort: plan.effort } : {}),
-            // The work so far: the last turn's diff (against the branch the task started from, so it holds every
-            // earlier turn's changes too). A diff cut to fit the result channel would not apply, so it is not sent.
-            ...(plan.basePatch ? { base_patch: plan.basePatch } : {}),
+            // The work so far. An unfinished attempt that saved a recovery receipt (harness/job.js, W1-R01) is picked
+            // up from it whole, binary files and long diffs included; the receipt holds every earlier turn's changes
+            // too. One whose receipt could not be written is picked up from the clone held in the same store, or the
+            // attempt waits. Beside it, the last turn's diff (against the branch the task started from), as before: a job
+            // that knows `recovery` never applies the diff beside it (it would dirty the clone the receipt needs clean),
+            // and a job runner from before W1-R01, which knows no `recovery`, still carries the earlier turns on from it.
+            // A diff cut to fit the result channel would not apply, so it is not sent.
+            ...(recovery ? { recovery } : {}),
+            ...(basePatch ? { base_patch: basePatch } : {}),
             ...(row.push ? { push: { pull_request: !!row.pull_request } } : {}),
             ...(plan.session ? { resume: plan.session } : {}),
             ...(plan.attachments && plan.attachments.length ? { attachments: plan.attachments } : {}),
             // AL1: every turn of a goal task runs the same check in the workspace it worked in.
             ...(asObject(row.goal) ? { goal: asObject(row.goal) } : {}),
         }));
+        // The task this attempt belongs to, as the first attempt names it: the checkpoint refs carry it, and a receipt
+        // is restored only into the task that wrote it.
+        return { ...args, task_id: row.id };
     }
 
     /**
