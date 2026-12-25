@@ -584,7 +584,9 @@ function createChatRoutes(ctx) {
         let timer;
         const late = new Promise((resolve) => { timer = setTimeout(resolve, 1500, null); if (timer.unref) timer.unref(); });
         const read = Promise.resolve().then(() => machines.compute(token)).catch(() => null);
-        return await Promise.race([read, late]).finally(() => clearTimeout(timer));
+        const out = await Promise.race([read, late]).finally(() => clearTimeout(timer));
+        // An answer with no list of machines in it was not read: the form and the task's receipt say so, never a 500.
+        return out && Array.isArray(out.candidates) ? { ...out, sources: Array.isArray(out.sources) ? out.sources : [] } : null;
     }
     /**
      * What became of the machine a "Run here" link named (?machine=, a device id from openvibe.my or Link's window):

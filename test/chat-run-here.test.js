@@ -93,18 +93,22 @@ const { boot, check, done } = require('./helpers/boot');
             studio.last_seen_at = seen;
         });
 
-        await check('a machine list that fails or answers late is said as unknown, never as "not yours"', async () => {
+        await check('a machine list that fails, answers late or answers something else is said as unknown, never as "not yours"', async () => {
             const made = await t.get('/chat', { as: ada, form: { mode: 'code', repo: REPO, text: 'Name it later', agent: 'codex', machine: STUDIO } });
             const id = made.headers.get('location').split('/').pop();
             const real = t.ctx.machines.compute;
             try {
-                for (const broken of [async () => { throw new Error('Network is down'); }, () => new Promise((r) => setTimeout(r, 2500, { ok: true, sources: [], candidates: [] }))]) {
+                // The last: Link answers 200 with no list of machines in it (a shape this release does not know).
+                for (const broken of [async () => { throw new Error('Network is down'); }, () => new Promise((r) => setTimeout(r, 2500, { ok: true, sources: [], candidates: [] })),
+                    async () => ({ ok: true, sources: 'none', candidates: { items: [] } })]) {
                     t.ctx.machines.compute = broken;
                     const page = await t.get(`/?machine=${STUDIO}`, { as: ada });
+                    assert.strictEqual(page.status, 200, 'the form still opens');
                     assert.doesNotMatch(page.text, /<option value="dev_[^"]*" selected/);
                     assert.match(page.text, /Codes could not check that machine just now, so Auto picks one of your ready machines/);
                     assert.doesNotMatch(page.text, /not one of your Link machines/);
                     const task = await t.get(`/tasks/${id}`, { as: ada });
+                    assert.strictEqual(task.status, 200, 'the conversation still opens');
                     assert.match(receiptOf(task.text) || '', /^Handed to your machine for Codex \u00b7 /, 'the receipt does not guess a name');
                 }
             } finally { t.ctx.machines.compute = real; }
