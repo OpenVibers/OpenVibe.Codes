@@ -12,6 +12,7 @@
  *   patch(token, id, body)              text, kind, scope or status
  *   remove(token, id)                   one note, gone
  *   removeBySource(token, source)       everything from one source, gone
+ *   removeWhere(token, { source, scope }) everything from one source, one scope, or both (OpenVibe.AI #1007)
  *   profile(token, scope)               the summary of one scope
  *   reads(token, limit)                 who read the person's memory (never the text)
  *   split(token, id)                    undo a merge
@@ -112,10 +113,36 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
         return { deleted: Number(doc.deleted) || 0 };
     }
 
+    /**
+     * What a delete took. A 2xx answer without its count may still have deleted: it is never read as "0 deleted".
+     */
+    function deletedOf(doc) {
+        if (!doc || typeof doc.deleted !== 'number' || !Number.isFinite(doc.deleted)) {
+            log.warn('[Codes] the memory store answered a delete without its count');
+            throw Object.assign(new Error('The memory store did not confirm the delete'), { status: 502, code: 'memory.unconfirmed' });
+        }
+        return { deleted: Number(doc.deleted), unlinked: Number(doc.unlinked) || 0 };
+    }
+
     /** Everything from one source, gone: the store's own "delete means gone". */
     async function removeBySource(token, source) {
         const doc = await call(token, 'DELETE', `${MEMORY_PATH}/items?source=${encodeURIComponent(source)}`);
-        return { deleted: Number(doc.deleted) || 0 };
+        // OpenVibe.AI #1007 keeps a note another source holds too, without this one: `unlinked` counts those.
+        return deletedOf(doc);
+    }
+
+    /**
+     * Everything from one source, one scope (`user` or `project:<slug>`), or both. A store before OpenVibe.AI #1007
+     * ignores `scope=` and would delete the source everywhere, so only a caller behind CODES_MEMORY_PRECISE_FILTERS
+     * uses this. Naming neither is refused here, before the store is called.
+     */
+    async function removeWhere(token, { source, scope } = {}) {
+        const query = new URLSearchParams();
+        if (source) query.set('source', String(source));
+        if (scope) query.set('scope', String(scope));
+        if (!query.toString()) throw Object.assign(new Error('Name a source, a scope or both'), { status: 422, code: 'input.invalid' });
+        const doc = await call(token, 'DELETE', `${MEMORY_PATH}/items?${query}`);
+        return deletedOf(doc);
     }
 
     /** The summary of one scope: the profile the store builds from the person's own notes. */
@@ -201,10 +228,13 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
         };
     }
 
-    /** The one portable file, decrypted for the person's own export. */
-    async function exportFile(token, scope) {
-        const query = scope ? `?scope=${encodeURIComponent(scope)}` : '';
-        return await call(token, 'GET', `${MEMORY_PATH}/export${query}`);
+    /** The one portable file, decrypted for the person's own export; `source` needs OpenVibe.AI #1007. */
+    async function exportFile(token, scope, source) {
+        const query = new URLSearchParams();
+        if (scope) query.set('scope', String(scope));
+        if (source) query.set('source', String(source));
+        const suffix = query.toString() ? `?${query}` : '';
+        return await call(token, 'GET', `${MEMORY_PATH}/export${suffix}`);
     }
 
     /**
@@ -248,7 +278,7 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
         return { owner: doc.owner || owner, items: Array.isArray(doc.items) ? doc.items : [], count: Number(doc.count) || 0 };
     }
 
-    return { items, patch, remove, removeBySource, profile, reads, split, settle, providers, preview, commit, discard,
+    return { items, patch, remove, removeBySource, removeWhere, profile, reads, split, settle, providers, preview, commit, discard,
         services, connect, disconnect, syncService, exportFile, importFile, previewFile, shared, sharedStore };
 }
 
