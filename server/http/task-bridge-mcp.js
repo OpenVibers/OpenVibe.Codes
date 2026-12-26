@@ -7,6 +7,9 @@
  *   get_task         { id, claim }         → { id, kind, revision, role, instruction, allowed_paths }   never the claim
  *   report_progress  { id, claim, revision, note?, request_id }      renews the lease
  *   submit_result    { id, claim, revision, status, summary?, evidence: { model, effort?, run_ref }, request_id }
+ *   announce_harness { request_id, instance, harness: { kind, name?, version? }, features?: { resume?, cancel?, subagents? },
+ *                      scheduler? }   what this harness supports, on connecting (server/domain/bridge-harnesses.js);
+ *                    the transport and MCP version recorded are the ones this request used
  *
  * Sign-in is Network OAuth with PKCE, the MCP way: a call without a token answers 401 with
  * WWW-Authenticate: Bearer resource_metadata="…/.well-known/oauth-protected-resource/mcp/tasks" (RFC 9728), whose
@@ -19,14 +22,14 @@ const express = require('express');
 const mcp = require('openvibe-sdk/mcp');
 const { http } = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
-const { bearerSubject } = require('./task-bridge-api');
+const { bearerSubject, bridgeState } = require('./task-bridge-api');
 
 const PATH = '/mcp/tasks';
 const METADATA = `/.well-known/oauth-protected-resource${PATH}`;
 const BRT = /^brt_[0-9A-HJKMNP-TV-Z]{26}$/;
 const VERSIONS = new Set([...mcp.MODERN_VERSIONS, ...mcp.LEGACY_VERSIONS]);
 const SERVER = { name: 'openvibe-codes-tasks', title: 'OpenVibe.Codes tasks', version: require('../../package.json').version };
-const INSTRUCTIONS = 'Tasks your owner queued on OpenVibe.Codes. Claim up to 6, read each with get_task, report progress '
+const INSTRUCTIONS = 'Tasks your owner queued on OpenVibe.Codes. When you connect, say what you support with announce_harness. Claim up to 6, read each with get_task, report progress '
     + 'before the 10 minute lease runs out, and submit completed, unverified or blocked with the model and run you used. '
     + 'Keep each claim to yourself: hand a subagent get_task\'s answer, never the claim.';
 
@@ -52,11 +55,36 @@ const TOOLS = Object.freeze([
             summary: str('What was done, or what blocks it', { maxLength: 2000 }),
             evidence: input({ model: str('The model that ran', { maxLength: 120 }), effort: str('Its effort level', { maxLength: 20 }), run_ref: str('Your run, commit or log reference', { maxLength: 300 }) }, ['model', 'run_ref']),
         }, ['id', 'claim', 'revision', 'status', 'evidence', 'request_id']), annotations: { idempotentHint: true, openWorldHint: false } },
+    { name: 'announce_harness', title: 'Say what you support',
+        description: 'Call when you connect: what you are, whether the same run can resume, whether you can cancel, and who runs the schedule. '
+            + 'Anything you leave out counts as unsupported. scheduler self asks to run your owner\'s schedule; only one harness holds it.',
+        inputSchema: input({
+            request_id: held.request_id,
+            instance: str('Your own lasting id for this harness on this machine', { pattern: '^[A-Za-z0-9._-]{1,64}$' }),
+            harness: input({ kind: { type: 'string', enum: ['hermes', 'openclaw', 'other'] }, name: str('Its name', { maxLength: 80 }), version: str('Its version', { maxLength: 40 }) }, ['kind']),
+            features: {
+                type: 'object', description: 'What you support; a feature you leave out is unsupported',
+                properties: { resume: { type: 'string', enum: ['same_run', 'none'] }, cancel: { type: 'boolean' }, subagents: { type: 'boolean' } },
+            },
+            scheduler: { type: 'string', enum: ['codes', 'self'], description: 'codes (default): you work the queue and run no schedule of your own; self: you run your owner\'s schedule' },
+        }, ['request_id', 'instance', 'harness']), annotations: { idempotentHint: true, openWorldHint: false } },
 ]);
 
-function createTaskBridgeMcp({ config, keys, bridge, actorLimits, log = console }) {
+/**
+ * The site's agent descriptor (server/agent-descriptor.js) with this endpoint as Codes' own MCP server, so a harness finds
+ * it in /.well-known/mcp.json (before the network's), /.well-known/agent.json and every Markdown twin's "For AI agents".
+ * Only while the bridge serves: off, or on without its secret (a 503), the descriptor is returned unchanged.
+ */
+function advertise(descriptor, config) {
+    if (bridgeState(config) !== 'on') return descriptor;
+    return { ...descriptor, mcp: { transport: 'streamable-http', url: PATH, auth: {
+        type: 'oauth2', pkce: true, bearer: 'the person\'s own Network token',
+        resource_metadata: new URL(METADATA, descriptor.home).href,
+    } } };
+}
+
+function createTaskBridgeMcp({ config, keys, bridge, harnesses, actorLimits, log = console }) {
     const r = asyncRouter();
-    const tb = config.taskBridge || {};
     const resource = `${config.baseUrl}${PATH}`;
     const problem = (req, res, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
     const rpc = (id, result) => ({ jsonrpc: '2.0', id, result });
@@ -64,8 +92,9 @@ function createTaskBridgeMcp({ config, keys, bridge, actorLimits, log = console 
     const writes = actorLimits ? actorLimits.budget('codes.bridge.write') : (req, res, next) => next();
 
     r.use([PATH, METADATA], (req, res, next) => {
-        if (!tb.enabled) return problem(req, res, 404, 'not_found', 'no such page');
-        if (typeof tb.secret !== 'string' || tb.secret.length < 32) return problem(req, res, 503, 'bridge.unconfigured', 'the task bridge is switched on without its secret');
+        const state = bridgeState(config);
+        if (state === 'off') return problem(req, res, 404, 'not_found', 'no such page');
+        if (state === 'unconfigured') return problem(req, res, 503, 'bridge.unconfigured', 'the task bridge is switched on without its secret');
         res.set('Cache-Control', 'no-store');
         return next();
     });
@@ -109,7 +138,8 @@ function createTaskBridgeMcp({ config, keys, bridge, actorLimits, log = console 
             case 'server/discover': if (modern) return res.json(rpc(id, mcp.discoverResult({ serverInfo: SERVER, capabilities: { tools: { listChanged: false } }, instructions: INSTRUCTIONS }))); break;
             case 'ping': return done({});
             case 'tools/list': return res.json(rpc(id, modern ? mcp.listResult('tools', TOOLS, { cacheScope: 'public', ttlMs: 3600000 }) : { tools: TOOLS }));
-            case 'tools/call': return done(await call(req.principal.subject, params));
+            // The MCP version this request used: its own _meta in 2026-07-28, else the header (null when none was sent).
+            case 'tools/call': return done(await call(req.principal.subject, params, { transport: 'streamable-http', protocol_version: modern || req.get('mcp-protocol-version') || null }));
             default: break;
         }
         if (modern) { const nf = mcp.methodNotFound(msg.method); return res.status(nf.status).json({ jsonrpc: '2.0', id, error: nf.error }); }
@@ -128,15 +158,17 @@ function createTaskBridgeMcp({ config, keys, bridge, actorLimits, log = console 
     const fail = (code, message) => ({ content: [{ type: 'text', text: `${code}: ${message}` }], structuredContent: { error: { code, message } }, isError: true });
 
     /** One tool call for the verified owner: a bridge refusal is the tool's own error, anything else a plain one. */
-    async function call(subject, params) {
+    async function call(subject, params, via) {
         const a = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments : {};
         if (!TOOLS.some((t) => t.name === params.name)) return fail('bridge.unknown_tool', 'no such tool');
-        if (params.name !== 'claim_tasks' && !BRT.test(String(a.id || ''))) return fail('bridge.not_found', 'no such task of yours');
+        if (!['claim_tasks', 'announce_harness'].includes(params.name) && !BRT.test(String(a.id || ''))) return fail('bridge.not_found', 'no such task of yours');
+        if (params.name === 'announce_harness' && !harnesses) return fail('bridge.unknown_tool', 'no such tool');
         try {
             switch (params.name) {
                 case 'claim_tasks': return ok(await bridge.claim(subject, { max: a.max, request_id: a.request_id }));
                 case 'get_task': return ok(await bridge.body(subject, a.id, a.claim));
                 case 'report_progress': return ok(await bridge.progress(subject, a.id, a));
+                case 'announce_harness': return ok(await harnesses.announce(subject, a, via));
                 default: {
                     const out = await bridge.submit(subject, a.id, a);
                     if (log.info) log.info(`[Codes] bridge mcp: ${a.id} ${out.state} at revision ${out.revision}`);
@@ -152,4 +184,4 @@ function createTaskBridgeMcp({ config, keys, bridge, actorLimits, log = console 
     return r;
 }
 
-module.exports = { createTaskBridgeMcp, TOOLS, PATH, METADATA };
+module.exports = { createTaskBridgeMcp, advertise, TOOLS, PATH, METADATA };

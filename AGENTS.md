@@ -40,7 +40,9 @@ catalog), identity/grants (Network/Services), and the console that moved to Serv
   `X-OV-Project`) to act for a person; the CLI `openvibe-codes task` with the person's own token.
 - Depends on: **Network** (SSO client `codes`, PKCE, JWKS); **AI** (`ai.openvibe.services` — the
   model catalog and completion); **Run** (`server/domain/run-client.js` — jobs in class `code`,
-  artifact `openvibe-codes@1.0.0`, `trust: user-owned`, placed only on the person's machines);
+  artifact `openvibe-codes@1.0.0`, `trust: user-owned`, placed only on the person's machines; with
+  `CODES_SHARED_PLACEMENT=1` and the daily free minutes set, a person with no machine is pinned to a node in
+  `CODES_SHARED_NODES` with `first-party` trust too, `server/domain/shared-nodes.js`, off by default);
   **Link** (`openvibe-codes job` in the machine's job sandbox); **Network projects** for delegation;
   **Git** (`git.openvibe.codes` — branch push and pull request with Codes' service token acting for
   the person); PostgreSQL and Valkey; Events for the outbox.
@@ -110,6 +112,11 @@ never UPDATE a version body.
 - The task bridge's MCP endpoint (`POST /mcp/tasks`, off unless `CODES_TASK_BRIDGE_ENABLED=1`) takes only the
   person's own Network token as a Bearer; a 401 names `/.well-known/oauth-protected-resource/mcp/tasks` (RFC 9728),
   which names Network as the authorization server.
+  While it serves (switched on and with its secret), `/.well-known/mcp.json`, `agent.json`, llms.txt and every
+  Markdown twin name it as Codes' own MCP server, before the network's (`advertise()` in `task-bridge-mcp.js`).
+- A harness says what it supports with `announce_harness` there (`server/domain/bridge-harnesses.js`): anything it
+  leaves out is unsupported (resume included), and one harness per person holds the schedule until it or the owner
+  lets go, never by time. What it announces is a record, not a grant.
 
 ## Frontend loading model
 
