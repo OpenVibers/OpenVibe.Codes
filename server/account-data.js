@@ -28,7 +28,8 @@
  * Run's to answer for.
  *
  * test/account-data.test.js asserts uncovered() is empty, so a new table with a person column fails CI until it is
- * added to TABLES or TASK_KEYED, or exempted there with a reason.
+ * added to TABLES or TASK_KEYED, or exempted there with a reason. A TASK_KEYED entry with key and parent must be a
+ * real cascading foreign key (the same test checks the schema); one without them is covered by extraExport/extraErase.
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
 
@@ -134,8 +135,9 @@ const TASK_KEYED = [
     // The approvals the person decided, and the ones still waiting when their account is erased.
     { table: 'codes_approvals', file: 'approvals.json', columns: 'l.id, l.task_id, l.tool, l.summary, l.decision, l.message, l.created_at, l.decided_at', order: 'l.created_at ASC', kind: 'approvals', max: TASK_ROWS_MAX },
     // A message sent while an attempt ran (ask 354): what the person said, taken by the next attempt.
+    // Its task_id is a foreign key to run_tasks with ON DELETE CASCADE (0039): a task child the schema proves.
     {
-        table: 'codes_task_messages', file: 'task-messages.json',
+        table: 'codes_task_messages', key: 'task_id', parent: 'run_tasks', file: 'task-messages.json',
         columns: 'l.id, l.task_id, l.n, l.text, l.state, l.created_at',
         order: 'l.n ASC', kind: 'task_messages', max: TASK_ROWS_MAX,
     },
@@ -143,6 +145,16 @@ const TASK_KEYED = [
     // The one notice sent per task and state (Codes C9c): no content of its own, erased with the task, not exported.
     { table: 'codes_notices', file: null, kind: 'notices' },
 ];
+
+// What uncovered() is told about these rows (plan W3-RIGHTS-01). A table counts as a task child only where the
+// schema proves it: an entry with key and parent names a foreign key to an owned table declared ON DELETE CASCADE.
+// The others have no such key (task_id is a plain column), so what covers them is this module's own extraExport and
+// extraErase, which find their rows through run_tasks.subject: they are named in `tables` as rows the service
+// handles, never as task-keyed by name alone (the stricter openvibe-sdk uncovered() refuses a bare taskKeyed name).
+const COVERAGE = Object.freeze({
+    tables: [...TABLES, ...TASK_KEYED.filter((k) => !k.parent).map((k) => k.table)],
+    taskKeyed: TASK_KEYED.filter((k) => k.parent).map(({ table, key, parent }) => ({ table, key, parent })),
+});
 
 async function exists(q, table) {
     return Boolean(await q.maybe('SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1', [table]));
@@ -224,4 +236,4 @@ const EXEMPT = {
     'repo_picker_sources.updated_by': 'the owner who last saved the repository sources setting, not a person\'s account data',
 };
 
-module.exports = { create, TABLES, TASK_KEYED, TOPICS, EXEMPT };
+module.exports = { create, TABLES, TASK_KEYED, COVERAGE, TOPICS, EXEMPT };
