@@ -1032,20 +1032,45 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
     });
 
     /**
-     * Rename (plan §AD.8, the session's ⋯ menu): the person names their task; an empty or null title gives it back the
-     * brief's first line. Only the person themself (their own token).
-     *   PATCH /api/v1/tasks/:id { title } → codes.task@1
+     * Rename (plan §AD.8, the session's ⋯ menu), pin and archive (plan 273): the person's own choices for their task,
+     * through the API so other programs make them too, not only the pages. Only the person themself (their own token):
+     * a service acting for them never renames, pins or archives. Send any of:
+     *   title     a string; empty or null gives it back the brief's first line
+     *   pinned    true puts it at the top of the list (and out of the archive); false unpins it
+     *   archived  true takes it out of the list (and off the pins); false brings it back. Nothing is deleted.
+     *   PATCH /api/v1/tasks/:id { title?, pinned?, archived? } → { task: codes.task@1, kept: { pinned_at, archived_at } }
+     * codes.task@1 has no field for pin or archive, so `kept` says them beside it. Neither changes updated_at: pinning
+     * an old task does not make it one that just moved.
      */
     r.patch('/tasks/:id', guardAny('codes.task.read'), actorLimits.budget('codes.task.start'), json, async (req, res) => {
-        if (!req.principal.owner) return problem(req, res, 403, 'codes.rename_owner_required', 'only the person themself renames a task');
+        if (!req.principal.owner) return problem(req, res, 403, 'codes.rename_owner_required', 'only the person themself renames, pins or archives a task');
         const row = await mine(req);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of yours');
-        const raw = req.body && Object.prototype.hasOwnProperty.call(req.body, 'title') ? req.body.title : undefined;
-        if (raw !== null && typeof raw !== 'string') return problem(req, res, 422, 'codes.title_needed', 'send the new name ({ title })');
-        const title = raw == null ? null : (String(raw).replace(/\s+/g, ' ').trim().slice(0, 200) || null);
-        const updated = await db.maybe('UPDATE run_tasks SET title = $1, updated_at = $2 WHERE id = $3 AND subject = $4 RETURNING *', [title, store.now(), row.id, req.principal.subject]);
+        const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+        const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
+        if (!has('title') && !has('pinned') && !has('archived')) return problem(req, res, 422, 'codes.title_needed', 'send what to change ({ title }, { pinned } or { archived })');
+        if (has('title') && b.title !== null && typeof b.title !== 'string') return problem(req, res, 422, 'codes.title_needed', 'send the new name ({ title })');
+        for (const k of ['pinned', 'archived']) {
+            if (has(k) && typeof b[k] !== 'boolean') return problem(req, res, 422, 'codes.keep_invalid', `${k} is true or false`);
+        }
+        if (b.pinned === true && b.archived === true) return problem(req, res, 422, 'codes.keep_invalid', 'a task is pinned or archived, not both');
+        // Pinning takes it out of the archive and archiving takes off its pin: the latest press wins (the panel's rule).
+        const at = store.iso();
+        const pinnedAt = b.pinned === true ? at : (b.pinned === false || b.archived === true) ? null : undefined;
+        const archivedAt = b.archived === true ? at : (b.archived === false || b.pinned === true) ? null : undefined;
+        const sets = [];
+        const args = [row.id, req.principal.subject];
+        const set = (column, value, cast = '') => { args.push(value); sets.push(`${column} = $${args.length}${cast}`); };
+        if (has('title')) {
+            set('title', b.title == null ? null : (String(b.title).replace(/\s+/g, ' ').trim().slice(0, 200) || null));
+            set('updated_at', store.now());
+        }
+        if (pinnedAt !== undefined) set('pinned_at', pinnedAt, '::timestamptz');
+        if (archivedAt !== undefined) set('archived_at', archivedAt, '::timestamptz');
+        const updated = await db.maybe(`UPDATE run_tasks SET ${sets.join(', ')} WHERE id = $1 AND subject = $2 RETURNING *`, args);
         if (!updated) return problem(req, res, 404, 'codes.task_not_found', 'no such task of yours');
-        return res.json({ task: taskStore.present(updated) });
+        const stamp = (v) => (v ? new Date(v).toISOString() : null);
+        return res.json({ task: taskStore.present(updated), kept: { pinned_at: stamp(updated.pinned_at), archived_at: stamp(updated.archived_at) } });
     });
 
     r.post('/tasks/:id/stop', guardAny('codes.task.cancel'), actorLimits.budget('codes.task.start'), async (req, res) => {

@@ -214,6 +214,9 @@ const EXEMPT = {
     // A check row names the person (subject) but hangs under its race (race_id, ON DELETE CASCADE): it is exported
     // and erased with codes_races, never on its own.
     codes_race_checks: 'the check jobs of a race: they hang under codes_races and leave with it (ON DELETE CASCADE)',
+    // The owner's repository sources (ask 348): updated_by names the owner who last saved the setting (owner rank
+    // only), not a person's account data; the rows are site configuration and stay.
+    'repo_picker_sources.updated_by': 'the owner who last saved the repository sources setting, not a person\'s account data',
 };
 
 module.exports = { create, TABLES, TASK_KEYED, TOPICS, EXEMPT };
