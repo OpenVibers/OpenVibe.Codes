@@ -34,7 +34,8 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
                                        beside the newest linux-x64 release (--offline: GitHub is not asked)
       --options                        also check that each installed agent still takes the options Codes starts it
                                        with (its own --help; no model call, nothing spent)
-  openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root)
+  openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root),
+                                       beside any copy a running job uses
   openvibe-codes upgrade <agent…> [--to <version>]   a new version beside the old one, checked with no keys, then
                                        switched in one step: jobs already running keep the version they started on
   openvibe-codes upgrade-build opencode|codex [--to <version>] [--check]   the newest release with a linux-x64 build,

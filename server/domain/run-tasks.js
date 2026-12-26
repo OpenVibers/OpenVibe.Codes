@@ -227,6 +227,7 @@ function usageOf(result) {
 function createRunTasks({ store, run, config, log = console, userSettings = null, sessions = null, outbox = null, runTokens = null, connections = null, attempts = null, proof = null, benchAttemptEnded = null, conductor = null, fleet = null, notices = null, placementContext = null, harnesses = null, knowledge = null, report = null, sharing = null, attachments: filesStore = null, modelPlans = null, goalVerifier = null, raceSideEnded = null, freeMinutes = null }) {
     const db = store.db;
     const who = (row) => ({ subject: row.subject, project: row.project_id });
+    const sharedNodes = require('./shared-nodes').createSharedNodes({ config });
     // Lazily, so a caller that only reads tasks does not need the session/outbox modules (and there is no cycle).
     const sessionLines = sessions || require('./session-lines').createSessionLines({ store, config, log, media: require('../media').createMedia({ config, log }) });
     const taskOutbox = outbox || require('../events/outbox').createOutbox({ store, log, baseUrl: config && config.baseUrl });
@@ -274,6 +275,19 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             if (!name) name = row.name || row.machine || null;
         }
         return agents.size ? { name, agents: [...agents] } : null;
+    }
+
+    /**
+     * The shared node for a person's task (plan new 269, domain/shared-nodes.js): only while shared placement is on, and
+     * only when Bot was read now and lists no machine of theirs. The stored fleet alone is not enough: it has no row of
+     * a machine whose Link has not reported yet. Machines that cannot be read place nothing there.
+     */
+    async function sharedPin(subject) {
+        if (!sharedNodes.enabled || !fleet || typeof fleet.hasMachines !== 'function') return null;
+        const f = await fleetFor(subject);
+        if (!f || typeof f !== 'object' || Object.keys(f).length) return null;
+        if (await fleet.hasMachines(subject) !== false) return null;
+        return sharedNodes.pick(subject);
     }
 
     /**
@@ -830,6 +844,11 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const id = prWake ? prWake.id : store.newId('tsk');
         const existing = prWake ? await db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND subject = $2 AND project_id = $3', [id, subject, project]) : null;
         if (existing?.job_id) return existing;
+        // OpenVibe's shared nodes (plan new 269, off by default): no machine named and none of their own, so the task is
+        // pinned to a shared node; its retries and next turns follow the pin there. A benchmark run never goes there.
+        // A PR wake sent again (its reply was lost) is the same Run job: it keeps the node its row was written with.
+        if (existing) pin = existing.pin || null;
+        else if (!pin && !(args && args.kind === 'bench')) pin = await sharedPin(subject);
         const at = store.now();
         const claims = await claimFiles(subject, attachmentIds);
         const turnId = claims.length ? (messageId || store.newId('msg')) : null;
