@@ -228,5 +228,26 @@ ln -sf "$UV_TOOL_DIR/aider-chat/bin/aider" "$UV_TOOL_BIN_DIR/aider"
         assert.deepEqual([line.id, line.ok, line.from, line.to], ['aider', true, '0.86.1', '0.87.0']);
         w.done();
     });
+
+    await check('doctor --prune (npm versions only) leaves every kept Aider version and its build alone', () => {
+        const w = world();
+        w.set('latest', '0.86.1');
+        assert.equal(provision.install('aider', w.env).ok, true);
+        w.set('latest', '0.87.0');
+        assert.equal(provision.install('aider', w.env).ok, true);
+        const builds = w.builds();
+        // An empty /proc: no running process, so an npm version nobody links would go. A published Aider version is a
+        // link to the folder it was built in, and prune's rename-and-delete would leave that folder behind: it is not prune's.
+        const procRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ovc-proc-'));
+        const r = provision.prune(w.env, { procRoot });
+        fs.rmSync(procRoot, { recursive: true, force: true });
+        assert.equal(r.ok, true, JSON.stringify(r));
+        assert.ok(!r.agents.some((a) => a.id === 'aider'), JSON.stringify(r));
+        assert.deepEqual(w.published(), ['0.86.1', '0.87.0']);
+        assert.deepEqual(w.builds(), builds);
+        assert.equal(w.runs(), 'aider 0.87.0');
+        assert.equal(provision.versions('aider', w.env), null, 'doctor lists npm versions only');
+        w.done();
+    });
     done();
 })();
