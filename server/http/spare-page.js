@@ -31,7 +31,15 @@ function meter(a, now) {
         return `<div class="sp-window${tone}"><div class="sp-wline"><span>${esc(w.name)}</span><span>${used == null ? 'unknown' : `${100 - Math.round(used)}% left`}${w.resets_at ? ` · resets ${esc(inWords(w.resets_at, now))}` : ''}</span></div>`
             + `<div class="sp-bar" role="meter" aria-label="${esc(`${a.name || a.agent} ${w.name}`)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${used == null ? 0 : Math.round(used)}"><span style="width:${used == null ? 0 : used}%"></span></div></div>`;
     }).join('');
-    return `<li class="sp-agent${a.take ? ' is-taking' : ''}"><div class="sp-ahead"><strong>${esc(a.name || a.agent)}</strong>${a.take ? '<span class="sp-chip">Takes the next task</span>' : ''}</div>${bars || '<p class="c4-hint">No window reported yet: its computer reports with the next heartbeat.</p>'}${a.why ? `<p class="c4-hint">${esc(a.why)}</p>` : ''}</li>`;
+    // Credit that expires is not a plan: no bar and no reset, only what is left and when it is gone.
+    const credits = (a.credit_expiry || []).map((c) => {
+        // A balance too large to write out (a 1e308 grant would be 411 digits) is written as 1E308, so the line still fits.
+        const amount = Number(c.balance);
+        const left = c.balance == null ? '' : `${amount.toLocaleString('en', { maximumFractionDigits: 2, ...(amount >= 1e15 ? { notation: 'scientific' } : {}) })}${c.currency ? ` ${c.currency}` : ''} left · `;
+        return `<li class="sp-wline"><span>${esc(c.name)}</span><span>${esc(left)}expires ${esc(inWords(c.expires_at, now))}</span></li>`;
+    }).join('');
+    const creditList = credits ? `<div class="sp-credits"><p class="c4-hint">Credit, not a plan: it does not reset.</p><ul class="sp-credit-list" aria-label="${esc(`${a.name || a.agent} credit`)}">${credits}</ul></div>` : '';
+    return `<li class="sp-agent${a.take ? ' is-taking' : ''}"><div class="sp-ahead"><strong>${esc(a.name || a.agent)}</strong>${a.take ? '<span class="sp-chip">Takes the next task</span>' : ''}</div>${bars || '<p class="c4-hint">No window reported yet: its computer reports with the next heartbeat.</p>'}${creditList}${a.why ? `<p class="c4-hint">${esc(a.why)}</p>` : ''}</li>`;
 }
 
 function createSparePage(ctx, { page, wrap, header, flash, sameOrigin, viewer, form, signIn }) {
