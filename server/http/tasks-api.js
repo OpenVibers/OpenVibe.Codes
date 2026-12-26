@@ -163,6 +163,11 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         if (req.principal.owner) return db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND subject = $2', [req.params.id, req.principal.subject]);
         return db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND subject = $2 AND via = $3', [req.params.id, req.principal.subject, req.principal.via]);
     };
+    /**
+     * When the owner sent a write, on the app's clock (plan 273): an archived conversation comes back when the write is
+     * taken, unless they archived it after sending. A service writing for the person never reopens it (null).
+     */
+    const ownerAsked = (req) => (req.principal && req.principal.owner ? store.iso() : null);
     const byKey = (p, key) => db.maybe('SELECT * FROM run_tasks WHERE subject = $1 AND via IS NOT DISTINCT FROM $2 AND idempotency_key = $3', [p.subject, p.via, key]);
 
     /**
@@ -806,6 +811,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
      */
     const runMessages = new Map();
     r.post('/runs/:id/messages', guardAny('codes.task.start'), actorLimits.budget('codes.task.start'), json, async (req, res) => {
+        const askedAt = ownerAsked(req);
         const id = runTaskId(req.params.id);
         if (id) req.params.id = id;
         const row = id && await mine(req);
@@ -822,8 +828,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const memo = key ? `${row.id}|${key}` : null;
         if (memo && runMessages.has(memo)) { const seen = runMessages.get(memo); return res.status(seen.status).json(seen.body); }
         const out = use
-            ? await taskStore.continueTask(row, { note: text, agent: use.harness || null, model: use.model || null, effort: use.effort || null })
-            : await taskStore.messageTask(row, { note: text });
+            ? await taskStore.continueTask(row, { note: text, agent: use.harness || null, model: use.model || null, effort: use.effort || null, askedAt })
+            : await taskStore.messageTask(row, { note: text, askedAt });
         if (out.error) {
             if (out.code === 'codes.free_minutes_used') return problem(req, res, 429, out.code, out.error);
             if (out.error === 'no such task') return problem(req, res, 404, 'codes.task_not_found', out.error);
@@ -859,6 +865,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
 
     /** The next attempt now: the owner carries the task on, or hands it to another agent. */
     r.post('/tasks/:id/continue', guardAny('codes.task.start'), actorLimits.budget('codes.task.start'), json, async (req, res) => {
+        const askedAt = ownerAsked(req);
         const row = await mine(req);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
         const b = req.body || {};
@@ -868,7 +875,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const EFFORTS = ['auto', 'low', 'medium', 'high', 'xhigh', 'max'];
         const model = typeof b.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:\/#-]{0,99}$/.test(b.model) ? b.model : null;
         const effort = EFFORTS.includes(b.effort) ? b.effort : null;
-        const out = await taskStore.continueTask(row, { note: note || (typeof b.text === 'string' ? b.text.slice(0, 4000) : null), agent, model, effort });
+        const out = await taskStore.continueTask(row, { note: note || (typeof b.text === 'string' ? b.text.slice(0, 4000) : null), agent, model, effort, askedAt });
         if (out.error) return problem(req, res, out.code === 'codes.free_minutes_used' ? 429 : 409, out.code === 'codes.free_minutes_used' ? out.code : 'codes.task_conflict', out.error);
         // One continuation at a time: an attempt that is already live answers this press, and no second one starts.
         if (!out.live) log.info(`[Codes] task ${row.id} carried on (${agent ? `with ${agent}` : 'by the owner'})`);
@@ -881,11 +888,12 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
      * task on at once, like a continue with a note.
      */
     r.post('/tasks/:id/message', guardAny('codes.task.start'), actorLimits.budget('codes.task.start'), json, async (req, res) => {
+        const askedAt = ownerAsked(req);
         const row = await mine(req);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
         const b = req.body || {};
         const text = typeof b.text === 'string' ? b.text : (typeof b.note === 'string' ? b.note : null);
-        const out = await taskStore.messageTask(row, { note: text });
+        const out = await taskStore.messageTask(row, { note: text, askedAt });
         if (out.error) {
             if (out.code === 'codes.free_minutes_used') return problem(req, res, 429, out.code, out.error);
             const status = out.error === 'no such task' ? 404 : /needs words|at most/.test(out.error) ? 422 : 409;
@@ -958,20 +966,45 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
     });
 
     /**
-     * Rename (plan §AD.8, the session's ⋯ menu): the person names their task; an empty or null title gives it back the
-     * brief's first line. Only the person themself (their own token).
-     *   PATCH /api/v1/tasks/:id { title } → codes.task@1
+     * Rename (plan §AD.8, the session's ⋯ menu), pin and archive (plan 273): the person's own choices for their task,
+     * through the API so other programs make them too, not only the pages. Only the person themself (their own token):
+     * a service acting for them never renames, pins or archives. Send any of:
+     *   title     a string; empty or null gives it back the brief's first line
+     *   pinned    true puts it at the top of the list (and out of the archive); false unpins it
+     *   archived  true takes it out of the list (and off the pins); false brings it back. Nothing is deleted.
+     *   PATCH /api/v1/tasks/:id { title?, pinned?, archived? } → { task: codes.task@1, kept: { pinned_at, archived_at } }
+     * codes.task@1 has no field for pin or archive, so `kept` says them beside it. Neither changes updated_at: pinning
+     * an old task does not make it one that just moved.
      */
     r.patch('/tasks/:id', guardAny('codes.task.read'), actorLimits.budget('codes.task.start'), json, async (req, res) => {
-        if (!req.principal.owner) return problem(req, res, 403, 'codes.rename_owner_required', 'only the person themself renames a task');
+        if (!req.principal.owner) return problem(req, res, 403, 'codes.rename_owner_required', 'only the person themself renames, pins or archives a task');
         const row = await mine(req);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of yours');
-        const raw = req.body && Object.prototype.hasOwnProperty.call(req.body, 'title') ? req.body.title : undefined;
-        if (raw !== null && typeof raw !== 'string') return problem(req, res, 422, 'codes.title_needed', 'send the new name ({ title })');
-        const title = raw == null ? null : (String(raw).replace(/\s+/g, ' ').trim().slice(0, 200) || null);
-        const updated = await db.maybe('UPDATE run_tasks SET title = $1, updated_at = $2 WHERE id = $3 AND subject = $4 RETURNING *', [title, store.now(), row.id, req.principal.subject]);
+        const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+        const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
+        if (!has('title') && !has('pinned') && !has('archived')) return problem(req, res, 422, 'codes.title_needed', 'send what to change ({ title }, { pinned } or { archived })');
+        if (has('title') && b.title !== null && typeof b.title !== 'string') return problem(req, res, 422, 'codes.title_needed', 'send the new name ({ title })');
+        for (const k of ['pinned', 'archived']) {
+            if (has(k) && typeof b[k] !== 'boolean') return problem(req, res, 422, 'codes.keep_invalid', `${k} is true or false`);
+        }
+        if (b.pinned === true && b.archived === true) return problem(req, res, 422, 'codes.keep_invalid', 'a task is pinned or archived, not both');
+        // Pinning takes it out of the archive and archiving takes off its pin: the latest press wins (the panel's rule).
+        const at = store.iso();
+        const pinnedAt = b.pinned === true ? at : (b.pinned === false || b.archived === true) ? null : undefined;
+        const archivedAt = b.archived === true ? at : (b.archived === false || b.pinned === true) ? null : undefined;
+        const sets = [];
+        const args = [row.id, req.principal.subject];
+        const set = (column, value, cast = '') => { args.push(value); sets.push(`${column} = $${args.length}${cast}`); };
+        if (has('title')) {
+            set('title', b.title == null ? null : (String(b.title).replace(/\s+/g, ' ').trim().slice(0, 200) || null));
+            set('updated_at', store.now());
+        }
+        if (pinnedAt !== undefined) set('pinned_at', pinnedAt, '::timestamptz');
+        if (archivedAt !== undefined) set('archived_at', archivedAt, '::timestamptz');
+        const updated = await db.maybe(`UPDATE run_tasks SET ${sets.join(', ')} WHERE id = $1 AND subject = $2 RETURNING *`, args);
         if (!updated) return problem(req, res, 404, 'codes.task_not_found', 'no such task of yours');
-        return res.json({ task: taskStore.present(updated) });
+        const stamp = (v) => (v ? new Date(v).toISOString() : null);
+        return res.json({ task: taskStore.present(updated), kept: { pinned_at: stamp(updated.pinned_at), archived_at: stamp(updated.archived_at) } });
     });
 
     r.post('/tasks/:id/stop', guardAny('codes.task.cancel'), actorLimits.budget('codes.task.start'), async (req, res) => {

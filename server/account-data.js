@@ -36,7 +36,7 @@ const TASK_ROWS_MAX = 20000;
 const TABLES = [
     {
         table: 'run_tasks', subject: 'subject', file: 'run-tasks.json', order: 'created_at',
-        columns: ['id', 'project_id', 'job_id', 'repo', 'ref', 'prompt', 'agent', 'push', 'pull_request', 'state', 'result', 'error', 'started_at', 'finished_at', 'created_at', 'updated_at', 'machine', 'pin', 'model_plan', 'plan_source', 'preset', 'role_runs'],
+        columns: ['id', 'project_id', 'job_id', 'repo', 'ref', 'prompt', 'agent', 'push', 'pull_request', 'state', 'result', 'error', 'started_at', 'finished_at', 'created_at', 'updated_at', 'machine', 'pin', 'model_plan', 'plan_source', 'preset', 'role_runs', 'pinned_at', 'archived_at'],
         // Erased by extraErase below, after the rows that point at these task ids (the SDK deletes the table's rows
         // before calling it, so a default delete here would lose the ids first).
         erase: { keep: 'erased with its task-keyed rows by the service extraErase' },
@@ -210,6 +210,9 @@ const EXEMPT = {
     // A check row names the person (subject) but hangs under its race (race_id, ON DELETE CASCADE): it is exported
     // and erased with codes_races, never on its own.
     codes_race_checks: 'the check jobs of a race: they hang under codes_races and leave with it (ON DELETE CASCADE)',
+    // The owner's repository sources (ask 348): updated_by names the owner who last saved the setting (owner rank
+    // only), not a person's account data; the rows are site configuration and stay.
+    'repo_picker_sources.updated_by': 'the owner who last saved the repository sources setting, not a person\'s account data',
 };
 
 module.exports = { create, TABLES, TASK_KEYED, TOPICS, EXEMPT };
