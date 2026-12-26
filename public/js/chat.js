@@ -128,6 +128,21 @@
         }
         if (text) text.addEventListener('input', pick);
         if (projectSel) projectSel.addEventListener('change', pick);
+
+        // Runs on (plan new 49): only the chosen agent's machines show, each Ready or why not; Auto or an agent with no
+        // rows of its own shows Link's own list. A machine picked for another agent goes back to Auto.
+        const whoSel = $('[data-ch-who]', form);
+        const machineSel = $('[data-ch-machine]', form);
+        function machinesForWho() {
+            if (!whoSel || !machineSel) return;
+            const agent = String(whoSel.value || '').split('|')[0];
+            const own = (machineSel.dataset.chAgents || '').split(' ').includes(agent) ? agent : '';
+            Array.from(machineSel.options).forEach((o) => { if (o.dataset.chFor != null) o.hidden = o.dataset.chFor !== own; });
+            const cur = machineSel.selectedOptions[0];
+            if (cur && cur.hidden) machineSel.value = '';
+        }
+        if (whoSel) whoSel.addEventListener('change', machinesForWho);
+        machinesForWho();
         const current = modes.find((r) => r.checked);
         if (rail && current) rail.dataset.chShown = current.value;
         pace();
