@@ -22,7 +22,19 @@ async function publish(rows) {
         posted.push(JSON.parse(init.body));
         return new Response('{}', { status: 201, headers: { 'Content-Type': 'application/json' } });
     };
-    const store = { now: () => Date.now(), db: { many: async () => rows } };
+    // The publisher reads the run's rows, then marks them all published in one UPDATE … RETURNING id (only the call
+    // that marked every row posts). Any other statement is a publisher this stub no longer describes: fail loudly.
+    const store = {
+        now: () => 1767000000000,
+        db: {
+            many: async (sql) => {
+                if (/^\s*SELECT \* FROM run_tasks/.test(sql)) return rows;
+                if (/^\s*UPDATE run_tasks SET actor_ref = jsonb_set\(.*RETURNING id\s*$/s.test(sql)) return rows.map((r) => ({ id: r.id }));
+                throw new Error(`bench-receipts stub: unexpected query ${sql.slice(0, 80)}`);
+            },
+            exec: async (sql) => { throw new Error(`bench-receipts stub: unexpected unmark ${sql.slice(0, 80)}`); },
+        },
+    };
     const publisher = createBenchPublisher({ config, store, fetchImpl, log: { warn: (m) => warnings.push(m) } });
     await publisher.onTaskTerminal(rows[0]);
     return { posted, warnings };
