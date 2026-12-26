@@ -154,6 +154,46 @@ chmod +x "$prefix/bin/claude"
         fs.rmSync(root, { recursive: true, force: true });
     });
 
+    await check('a hold does not outweigh a process prune cannot look into: every old version stays', () => {
+        const { root, env, up, store } = setup();
+        const on = provision.startOn('claude', env);
+        assert.equal(on.version, '1.9.0');
+        up('2.0.0');
+        // A /proc with this job (its real start time, so its hold counts) and one process whose mapped files are closed.
+        const proc = path.join(root, 'proc');
+        const uid = process.getuid();
+        const fake = (pid, { exe, cmdline, closed = false }) => {
+            const dir = path.join(proc, String(pid));
+            fs.mkdirSync(dir, { recursive: true });
+            fs.symlinkSync(exe, path.join(dir, 'exe'));
+            fs.symlinkSync('/srv', path.join(dir, 'cwd'));
+            fs.writeFileSync(path.join(dir, 'cmdline'), `${cmdline.join('\0')}\0`);
+            fs.writeFileSync(path.join(dir, 'maps'), '');
+            fs.writeFileSync(path.join(dir, 'status'), `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+            fs.copyFileSync(`/proc/${process.pid}/stat`, path.join(dir, 'stat'));
+            if (closed) fs.chmodSync(path.join(dir, 'maps'), 0o000);
+            return dir;
+        };
+        fake(process.pid, { exe: process.execPath, cmdline: ['node', 'job'] });
+        const closed = fake(4242, { exe: '/usr/bin/node', cmdline: ['node'], closed: true });
+        assert.throws(() => fs.readFileSync(path.join(closed, 'maps')), { code: 'EACCES' }, 'maps must be closed to this test');
+        try {
+            const r = provision.prune(env, { procRoot: proc }).agents.find((a) => a.id === 'claude-code');
+            assert.deepEqual([r.removed, r.kept.map((k) => k.version)], [[], ['1.10.0', '1.9.0', '1.0.0']], JSON.stringify(r));
+            assert.ok(r.kept.every((k) => /cannot be looked into \(pid 4242: EACCES\)/.test(k.why)), JSON.stringify(r));
+            assert.deepEqual(fs.readdirSync(store).filter((n) => !n.startsWith('.')).sort(), ['1.0.0', '1.10.0', '1.9.0', '2.0.0']);
+            // Once that process is gone, the hold keeps only its own version.
+            fs.chmodSync(path.join(closed, 'maps'), 0o644);
+            fs.rmSync(closed, { recursive: true });
+            const after = provision.prune(env, { procRoot: proc }).agents.find((a) => a.id === 'claude-code');
+            assert.deepEqual([after.removed, after.kept.map((k) => k.version)], [['1.10.0', '1.0.0'], ['1.9.0']], JSON.stringify(after));
+        } finally {
+            on.release();
+            try { fs.chmodSync(path.join(closed, 'maps'), 0o644); } catch { /* already removed */ }
+        }
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
     await check('an ACP agent run from its link starts the same way: from its version, held while it runs', async () => {
         const { acpAgent } = require('../harness/adapters/acp');
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ovc-jobver-'));

@@ -200,8 +200,9 @@ globalThis.fetch = async (url) => {
         const cli = (...args) => spawnSync(process.execPath, ['--require', preload, path.join(__dirname, '..', 'bin', 'openvibe-codes.js'), 'doctor', ...args], { env: { ...w.env, OPENVIBE_CODES_NPM: npm, NO_COLOR: '1' }, encoding: 'utf8', timeout: 60_000 });
         const text = cli();
         const out = text.stdout + text.stderr;
-        assert.match(text.stdout, /\n\s+version 0\.46\.0 · older on disk: 0\.45\.0 \(openvibe-codes doctor --prune\)\n/, out);
-        assert.match(text.stdout, /\n\s+runs the linux-x64 build 1\.0\.5 · older on disk: 0\.9\.0 \(openvibe-codes doctor --prune\)\n/, out);
+        // The release line names the version in use; the npm line under it says only what is older on disk.
+        assert.match(text.stdout, /\n\s+older on disk: 0\.45\.0 \(openvibe-codes doctor --prune\)\n/, out);
+        assert.match(text.stdout, /\n\s+older on disk: 0\.9\.0 \(openvibe-codes doctor --prune\)\n/, out);
         assert.doesNotMatch(text.stdout, /no version linked/, out);
         assert.doesNotMatch(text.stdout, /openvibe-codes upgrade (codex|opencode)|newest 9\.9\.9/, 'npm\'s upgrade is not named beside upgrade-build');
         if (process.platform === 'linux' && process.arch === 'x64') {

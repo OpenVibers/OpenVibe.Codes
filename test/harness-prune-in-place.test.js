@@ -131,6 +131,28 @@ function fakeProc(root, { exe = '/usr/bin/node', cwd = '/srv', cmdline = [] }) {
         fs.rmSync(other.root, { recursive: true, force: true });
     });
 
+    await check('it stays for a process prune cannot look into, and for a job that sees it at another path (/sandbox)', () => {
+        const s = setup();
+        upgraded(s);
+        const uid = process.getuid();
+        const at = fakeProc(s.root, {});
+        fs.writeFileSync(path.join(at, '4242', 'status'), `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+        fs.chmodSync(path.join(at, '4242', 'maps'), 0o000);
+        assert.throws(() => fs.readFileSync(path.join(at, '4242', 'maps')), { code: 'EACCES' }, 'maps must be closed to this test');
+        let closed;
+        try { closed = row(provision.prune(s.env, { procRoot: at })); } finally { fs.chmodSync(path.join(at, '4242', 'maps'), 0o644); }
+        assert.equal(closed.in_place.removed, false);
+        assert.match(closed.in_place.why, /cannot be looked into \(pid 4242: EACCES\), so it may be using it: try again when it ends/);
+        // A Link job sees the runner's folder at /sandbox: its program is the copy, by that path.
+        const sandboxed = row(provision.prune(s.env, { procRoot: fakeProc(s.root, { exe: '/sandbox/codes/tools/lib/node_modules/@anthropic-ai/claude-code/cli.js', cwd: '/sandbox/work' }) }));
+        assert.deepEqual(sandboxed.in_place, { version: '0.9.0', removed: false, why: 'a job is using it (pid 4242)' });
+        const relative = row(provision.prune(s.env, { procRoot: fakeProc(s.root, { cwd: '/sandbox/codes/tools/lib/node_modules/@anthropic-ai', cmdline: ['node', './claude-code/cli.js'] }) }));
+        assert.equal(relative.in_place.why, 'a job is using it (pid 4242)', 'named from its own folder');
+        assert.equal(runs(path.join(s.copy, 'cli.js')), '0.9.0 (Claude Code)', 'the copy is whole');
+        assert.deepEqual(row(provision.prune(s.env, { procRoot: fakeProc(s.root, {}) })).in_place, { version: '0.9.0', removed: true });
+        fs.rmSync(s.root, { recursive: true, force: true });
+    });
+
     await check('the link moved while it was being removed: the copy is put back; two prunes at once remove it once', async () => {
         const s = setup();
         upgraded(s);

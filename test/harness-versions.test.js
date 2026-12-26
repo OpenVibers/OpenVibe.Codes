@@ -124,6 +124,50 @@ function fakeProc(root, { exe, cwd, cmdline }) {
         fs.rmSync(root, { recursive: true, force: true });
     });
 
+    await check('a process that cannot be looked into keeps every old version, unless /proc says why it is closed', () => {
+        const { root, env, store } = setup();
+        const uid = process.getuid();
+        const proc = (opts, { closed = [], status = null } = {}) => {
+            fs.rmSync(path.join(root, 'proc'), { recursive: true, force: true });
+            const at = fakeProc(root, opts);
+            if (status) fs.writeFileSync(path.join(at, '4242', 'status'), status);
+            for (const f of closed) fs.chmodSync(path.join(at, '4242', f), 0o000);
+            for (const f of closed) assert.throws(() => fs.readFileSync(path.join(at, '4242', f)), { code: 'EACCES' }, `${f} must be closed to this test`);
+            return at;
+        };
+        const kept = (r) => { const row = r.agents.find((a) => a.id === 'claude-code'); return [r.ok, row.removed, row.kept.map((k) => k.version)]; };
+        // The runner's own process whose mapped files cannot be read (EACCES): it may be running 1.0.0 from them.
+        const mine = provision.prune(env, { procRoot: proc({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['node'] }, { closed: ['maps'], status: `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n` }) });
+        assert.deepEqual(kept(mine), [true, [], ['1.10.0', '1.0.0']]);
+        assert.match(mine.agents[0].kept[1].why, /cannot be looked into \(pid 4242: EACCES\), so it may be using it: try again when it ends/);
+        // No status to say whose it is: the same.
+        assert.deepEqual(kept(provision.prune(env, { procRoot: proc({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['node'] }, { closed: ['maps'] }) })), [true, [], ['1.10.0', '1.0.0']]);
+        // Another user's process (its details closed, its command line open): judged by its command line.
+        const other = `Uid:\t${uid + 1}\t${uid + 1}\t${uid + 1}\t${uid + 1}\n`;
+        assert.deepEqual(kept(provision.prune(env, { procRoot: proc({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['node', '/sandbox/codes/tools/bin/claude'] }, { closed: ['maps'], status: other }) })),
+            [true, [], ['1.10.0', '1.0.0']], 'its command line runs the agent through the link');
+        assert.deepEqual(kept(provision.prune(env, { procRoot: proc({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['node'] }, { closed: ['maps', 'cmdline'], status: other }) })),
+            [true, [], ['1.10.0', '1.0.0']], 'and one whose command line is closed too may be running anything');
+        assert.deepEqual(fs.readdirSync(store).sort(), ['1.0.0', '1.10.0', '1.9.0'], 'nothing was removed');
+        const unrelated = provision.prune(env, { procRoot: proc({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['/usr/bin/ssh-agent'] }, { closed: ['maps'], status: other }) });
+        assert.deepEqual(kept(unrelated), [true, ['1.10.0', '1.0.0'], []], 'another user\'s unrelated process does not hold the versions');
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    await check('a job that sees the runner\'s folder at another path (a Link job\'s /sandbox) still counts', () => {
+        const { root, env, store } = setup();
+        const at = (opts) => { fs.rmSync(path.join(root, 'proc'), { recursive: true, force: true }); return fakeProc(root, opts); };
+        const viaLink = provision.prune(env, { procRoot: at({ exe: '/usr/bin/node', cwd: '/sandbox/work', cmdline: ['node', '/sandbox/codes/tools/bin/claude', '-p', 'fix it'] }) });
+        assert.deepEqual([viaLink.agents[0].removed, viaLink.agents[0].kept.map((k) => k.version)], [[], ['1.10.0', '1.0.0']]);
+        assert.match(viaLink.agents[0].kept[0].why, /started through claude is still running \(pid 4242\)/);
+        const relative = provision.prune(env, { procRoot: at({ exe: '/usr/bin/node', cwd: '/sandbox/codes/tools/bin', cmdline: ['node', './claude'] }) });
+        assert.deepEqual(relative.agents[0].removed, [], 'started as ./claude from tools/bin');
+        const fromCopy = provision.prune(env, { procRoot: at({ exe: '/sandbox/codes/tools/versions/@anthropic-ai+claude-code/1.0.0/bin/claude', cwd: '/sandbox/work' }) });
+        assert.deepEqual([fromCopy.agents[0].removed, fromCopy.agents[0].kept.map((k) => k.version)], [['1.10.0'], ['1.0.0']], 'a program in the sandbox\'s 1.0.0 keeps 1.0.0');
+        assert.deepEqual(fs.readdirSync(store).sort(), ['1.0.0', '1.9.0']);
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
     await check('the CLI: doctor shows the versions and the next step, and doctor --prune removes and says so', () => {
         const { root, dumps, env, store } = setup();
         fs.writeFileSync(path.join(root, 'latest'), '2.0.0');
@@ -141,6 +185,84 @@ function fakeProc(root, { exe, cwd, cmdline }) {
         assert.deepEqual(fs.readdirSync(store), ['1.9.0']);
         const again = spawnSync(process.execPath, [CLI, 'doctor', '--prune', '--offline'], { env, encoding: 'utf8', timeout: 60_000 });
         assert.match(again.stdout, /no older versions to remove/);
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    await check('doctor --prune --options: the older versions go and every agent\'s options are still checked, in one run', () => {
+        const { root, env, store } = setup();
+        // The stand-in claude answers its version to everything, so its help lists no option at all: --options reads that
+        // as a help it could not read, never a pass, and doctor exits 1; the prune it was asked for still happens.
+        const json = spawnSync(process.execPath, [CLI, 'doctor', '--prune', '--options', '--offline', '--json'], { env, encoding: 'utf8', timeout: 60_000 });
+        const doc = JSON.parse(json.stdout);
+        assert.deepEqual(doc.pruned.agents.find((a) => a.id === 'claude-code').removed, ['1.10.0', '1.0.0']);
+        const row = doc.options.find((r) => r.id === 'claude-code');
+        assert.deepEqual([row.ok, row.version], [null, '1.9.0 (Claude Code)'], 'the linked 1.9.0 was asked, and an unreadable help is not a pass');
+        assert.equal(json.status, 1, 'an agent whose options could not be checked still fails doctor');
+        assert.deepEqual(fs.readdirSync(store), ['1.9.0']);
+        const text = spawnSync(process.execPath, [CLI, 'doctor', '--prune', '--options', '--offline'], { env, encoding: 'utf8', timeout: 60_000 });
+        assert.match(text.stdout, /no older versions to remove\noptions Codes starts each agent with:\n/);
+        assert.match(text.stdout, /\? claude-code\s+.*not checked: `claude --help` could not be read/);
+        assert.equal(text.status, 1);
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    await check('an upgrade back to a kept version while prune removes it never leaves the link on a missing folder', () => {
+        const { root, env, store, link } = setup();
+        // `upgrade claude-code --to 1.0.0` (going back) and `doctor --prune` at once: prune saw 1.9.0 linked, so 1.0.0
+        // is old to it, and it takes 1.0.0 away while the upgrade is proving that copy, before the link moves.
+        const emptyProc = path.join(root, 'empty-proc');
+        fs.mkdirSync(emptyProc);
+        let pruned = null;
+        const spawnDuringProof = (cmd, args, opts) => {
+            const res = spawnSync(cmd, args, opts);
+            if (!pruned && args[0] === '--version' && String(cmd).startsWith(path.join(store, '1.0.0') + path.sep)) pruned = provision.prune(env, { procRoot: emptyProc });
+            return res;
+        };
+        const up = provision.upgrade('claude-code', env, { to: '1.0.0', spawn: spawnDuringProof });
+        assert.ok(pruned && pruned.agents[0].removed.includes('1.0.0'), 'prune removed 1.0.0 in the middle of the upgrade');
+        const runs = spawnSync(link, ['--version'], { encoding: 'utf8' });
+        assert.equal(runs.status, 0, `tools/bin/claude points at ${fs.readlinkSync(link)}, which is not there (upgrade said ${JSON.stringify(up)})`);
+        if (up.ok) assert.equal(runs.stdout.trim(), '1.0.0 (Claude Code)');
+        else {
+            assert.equal(runs.stdout.trim(), '1.9.0 (Claude Code)', 'a refused upgrade leaves the link where it was');
+            assert.match(up.error, /1\.9\.0 stays/);
+        }
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    await check('OpenCode and Codex: doctor names their newest linux-x64 release, not npm\'s, and still lists their older npm versions', () => {
+        const { root, dumps, env } = setup();
+        // Codex installed side by side by an older install/upgrade: 0.46.0 linked, 0.45.0 kept beside it.
+        const codexStore = path.join(root, 'tools', 'versions', '@openai+codex');
+        for (const v of ['0.45.0', '0.46.0']) {
+            fs.mkdirSync(path.join(codexStore, v, 'bin'), { recursive: true });
+            fs.writeFileSync(path.join(codexStore, v, 'bin', 'codex'), `#!/bin/sh\necho "codex-cli ${v}"\n`, { mode: 0o755 });
+        }
+        fs.symlinkSync(path.join(codexStore, '0.46.0', 'bin', 'codex'), path.join(root, 'tools', 'bin', 'codex'));
+        // A stand-in GitHub for the CLI's own process (doctor asks it for OpenCode and Codex's releases).
+        const preload = path.join(root, 'fake-github.js');
+        const asset = (tag) => ({ name: 'codex-x86_64-unknown-linux-musl.tar.gz', browser_download_url: `https://github.com/openai/codex/releases/download/${tag}/codex-x86_64-unknown-linux-musl.tar.gz`, digest: `sha256:${'b'.repeat(64)}`, size: 10 });
+        const listing = [{ tag_name: 'rust-v0.47.0', draft: false, prerelease: false, assets: [asset('rust-v0.47.0')] }];
+        fs.writeFileSync(preload, `globalThis.fetch = async (url) => {
+    if (!String(url).includes('/repos/openai/codex/')) throw new Error('not here: ' + url);
+    return { ok: true, status: 200, json: async () => ${JSON.stringify(listing)} };
+};\n`);
+        const cli = (...args) => spawnSync(process.execPath, ['--require', preload, CLI, 'doctor', ...args], { env: { ...env, NO_COLOR: '1' }, encoding: 'utf8', timeout: 60_000 });
+        const text = cli();
+        const codexViews = () => views(dumps).filter((t) => /^ARGS: view @openai\/codex@/.test(t));
+        assert.deepEqual(codexViews(), [], 'npm is not asked for Codex: its newest is the linux-x64 release');
+        assert.doesNotMatch(text.stdout, /openvibe-codes upgrade codex/, 'no npm upgrade named for Codex');
+        assert.equal((text.stdout.match(/version 0\.46\.0/g) || []).length, 1, `one version line for Codex\n${text.stdout}`);
+        if (process.platform === 'linux' && process.arch === 'x64') {
+            assert.match(text.stdout, /version 0\.46\.0 · newest linux-x64 build 0\.47\.0: openvibe-codes upgrade-build codex\n/, text.stdout);
+        }
+        assert.match(text.stdout, /\n\s+older on disk: 0\.45\.0 \(openvibe-codes doctor --prune\)\n/, text.stdout);
+        assert.match(text.stdout, /version 1\.9\.0 · newest 2\.0\.0: openvibe-codes upgrade claude-code/, 'claude-code keeps npm\'s newest');
+        const doc = JSON.parse(cli('--json').stdout);
+        const row = doc.agents.find((a) => a.id === 'codex');
+        assert.deepEqual([row.versions.current, row.versions.newest, row.versions.upgrade, row.versions.older], ['0.46.0', null, null, ['0.45.0']]);
+        assert.equal(row.release.in_use, '0.46.0');
+        const offline = cli('--offline');
+        assert.match(offline.stdout, /version 0\.46\.0 · older on disk: 0\.45\.0/, 'offline, the npm folders still say which version runs');
+        assert.doesNotMatch(offline.stdout, /linux-x64/);
+        assert.deepEqual(codexViews(), [], 'npm never asked for Codex');
         fs.rmSync(root, { recursive: true, force: true });
     });
     done();

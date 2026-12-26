@@ -278,13 +278,25 @@ function upgrade(id, env = process.env, { to = null, spawn = spawnSync, log = ()
         // The switch: one rename, so a job starting now gets the old or the new one whole, and one running keeps its files.
         const link = path.join(tools, 'bin', r.bin);
         fs.mkdirSync(path.dirname(link), { recursive: true });
-        const tmpLink = `${link}.next-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-        try {
-            // Relative, as npm's own links are: the same folder seen at another path (a Link job sees the person's
-            // sandbox at /sandbox, the host at its own path; a moved home) still leads to the version.
-            fs.symlinkSync(path.relative(path.dirname(link), bin), tmpLink);
-            fs.renameSync(tmpLink, link);
-        } finally { fs.rmSync(tmpLink, { force: true }); }
+        const point = (target) => {
+            const tmpLink = `${link}.next-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+            try {
+                fs.symlinkSync(target, tmpLink);
+                fs.renameSync(tmpLink, link);
+            } finally { fs.rmSync(tmpLink, { force: true }); }
+        };
+        let before = null;
+        try { before = fs.readlinkSync(link); } catch { /* no link yet */ }
+        // Relative, as npm's own links are: the same folder seen at another path (a Link job sees the person's
+        // sandbox at /sandbox, the host at its own path; a moved home) still leads to the version.
+        point(path.relative(path.dirname(link), bin));
+        // prune() renames an old version out of the store and then looks at the link; this side moves the link and then
+        // looks at the version. Whichever goes second sees the other, so a version prune took away while it was being
+        // proven here is never left linked: the link goes back to what it named, and nothing else changes.
+        if (!fs.existsSync(bin)) {
+            if (before !== null) point(before); else fs.rmSync(link, { force: true });
+            return { ok: false, error: `${r.pkg}@${version} was removed (doctor --prune) while it was being switched to; ${stays}: run the upgrade again` };
+        }
         log(`${id} now runs ${version}${from && from !== version ? ` (was ${from}, kept for the jobs still on it)` : ''}`);
         return { ok: true, id, from, to: version, where: link, said: proof.said };
     } finally {
@@ -384,7 +396,19 @@ function versions(id, env = process.env, { latest = false, spawn = spawnSync, ca
  * line or mapped files lie in tools/versions/<package>/<version> uses that version. One started through the link
  * (tools/bin/<bin>, as a job's agent is) runs whichever version the link named when it began, which cannot be told
  * afterwards, so it counts as using them all. `placed` lists the processes with a path inside `inPlace` (an older
- * runner's in-place copy). Null where there is no /proc to read.
+ * runner's in-place copy, tools/lib/node_modules/<pkg>). `held`, `stale` and `unreadable` are the versions jobs recorded
+ * they started on (heldVersions). Null where there is no /proc to read.
+ *
+ * A path is the process's own: a Link job sees the person's sandbox at /sandbox, so its agent runs as
+ * /sandbox/…/tools/bin/<bin>, not by the host path doctor sees. So a path counts by the layout this runner makes
+ * (…/tools/bin/<bin>, …/tools/versions/<package>/<version>/…, …/tools/lib/node_modules/<pkg>/…) wherever it is mounted;
+ * one more kept version is the cost of a match that turns out to be another home's.
+ *
+ * A process whose details cannot be read (EACCES and the like) might be running any version, so it is `unknown` and
+ * prune removes nothing while it runs. Except where /proc itself (status and file owners, readable by everyone) says
+ * why they are closed: the process is another user's, holds capabilities the caller lacks, or is not dumpable. A job's
+ * agent is none of those (an exec of node or of the agent resets them), so such a process is judged by its command line,
+ * which /proc always shows; one whose command line cannot be read either is unknown.
  */
 function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
     let pids;
@@ -394,35 +418,85 @@ function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
     const binDir = path.join(absTools(env), 'bin');
     const links = new Set([path.join(binDir, r.bin)]);
     try { links.add(path.join(fs.realpathSync(binDir), r.bin)); } catch { /* not there yet */ }
+    const linkTail = path.sep + path.join('tools', 'bin', r.bin);
+    const storeMark = path.sep + path.join('tools', 'versions', storeOf(r)) + path.sep;
     const placedDirs = [];
     if (inPlace) {
         placedDirs.push(inPlace);
         try { placedDirs.push(fs.realpathSync(inPlace)); } catch { /* gone */ }
     }
+    const placeMark = path.sep + path.join('tools', 'lib', 'node_modules', ...String(r.pkg).split('/'));
+    const inCopy = (p) => placedDirs.some((d) => p === d || p.startsWith(d + path.sep)) || p.endsWith(placeMark) || p.includes(placeMark + path.sep);
     const used = new Map();
     const viaLink = [];
     const placed = [];
-    const read = (fn) => { try { return fn(); } catch { return null; } };
+    const unknown = [];
+    const gone = (e) => e && (e.code === 'ENOENT' || e.code === 'ESRCH');
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const ownCaps = capsOf(read(() => fs.readFileSync(path.join(procRoot, 'self', 'status'), 'utf8')));
     for (const pid of pids) {
         const dir = path.join(procRoot, pid);
-        const paths = [read(() => fs.readlinkSync(path.join(dir, 'exe'))), read(() => fs.readlinkSync(path.join(dir, 'cwd')))];
-        for (const arg of String(read(() => fs.readFileSync(path.join(dir, 'cmdline'), 'utf8')) || '').split('\0')) paths.push(arg);
-        for (const line of String(read(() => fs.readFileSync(path.join(dir, 'maps'), 'utf8')) || '').split('\n')) {
+        const failed = [];
+        // A detail that cannot be read is noted (never taken as "uses nothing"); one that is gone with its process is not.
+        const take = (fn) => { try { return fn(); } catch (e) { if (!gone(e)) failed.push(e.code || 'error'); return null; } };
+        const exe = take(() => fs.readlinkSync(path.join(dir, 'exe')));
+        const cwd = take(() => fs.readlinkSync(path.join(dir, 'cwd')));
+        const cmdline = take(() => fs.readFileSync(path.join(dir, 'cmdline'), 'utf8'));
+        const maps = take(() => fs.readFileSync(path.join(dir, 'maps'), 'utf8'));
+        if (failed.length && !fs.existsSync(dir)) continue;
+        if (failed.length && (cmdline === null || !closedForAReason(dir, uid, ownCaps))) {
+            unknown.push({ pid, why: [...new Set(failed)].join(', ') });
+            continue;
+        }
+        const paths = [exe, cwd];
+        for (const arg of String(cmdline || '').split('\0')) {
+            paths.push(arg);
+            // ./claude started from tools/bin, or a script named from its own folder.
+            if (arg && !path.isAbsolute(arg) && cwd && arg.includes(path.sep)) paths.push(path.resolve(cwd, arg));
+        }
+        for (const line of String(maps || '').split('\n')) {
             const at = line.indexOf('/');
             if (at >= 0) paths.push(line.slice(at).replace(/ \(deleted\)$/, ''));
         }
         for (const p of paths) {
             if (!p || !path.isAbsolute(p)) continue;
-            if (links.has(p)) { if (!viaLink.includes(pid)) viaLink.push(pid); continue; }
-            if (placedDirs.some((d) => p === d || p.startsWith(d + path.sep)) && !placed.includes(pid)) placed.push(pid);
-            for (const store of stores) {
-                if (!p.startsWith(store + path.sep)) continue;
-                const v = p.slice(store.length + 1).split(path.sep)[0];
+            if (links.has(p) || p.endsWith(linkTail)) { if (!viaLink.includes(pid)) viaLink.push(pid); continue; }
+            if (inPlace && inCopy(p) && !placed.includes(pid)) placed.push(pid);
+            const versionsAt = [];
+            for (const store of stores) if (p.startsWith(store + path.sep)) versionsAt.push(p.slice(store.length + 1));
+            const mark = p.lastIndexOf(storeMark);
+            if (mark >= 0) versionsAt.push(p.slice(mark + storeMark.length));
+            for (const rest of versionsAt) {
+                const v = rest.split(path.sep)[0];
                 if (VERSION_RE.test(v)) used.set(v, [...new Set([...(used.get(v) || []), pid])]);
             }
         }
     }
-    return { used, viaLink, placed, ...heldVersions(stores[0], procRoot) };
+    return { used, viaLink, placed, unknown, ...heldVersions(stores[0], procRoot) };
+}
+
+function read(fn) { try { return fn(); } catch { return null; } }
+
+/** The permitted capabilities in a /proc status text, as a BigInt (null when not there). */
+function capsOf(status) {
+    const m = /^CapPrm:\s*([0-9a-f]+)$/m.exec(String(status || ''));
+    return m ? BigInt(`0x${m[1]}`) : null;
+}
+
+/**
+ * Whether /proc says why a process's details are closed to the caller, in a way no job of this runner can be: it runs
+ * as another user, it is not dumpable (its /proc files belong to someone other than the process), or it holds
+ * capabilities the caller lacks. False whenever that cannot be told.
+ */
+function closedForAReason(dir, uid, ownCaps) {
+    const status = read(() => fs.readFileSync(path.join(dir, 'status'), 'utf8'));
+    const ids = /^Uid:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/m.exec(String(status || ''));
+    if (!ids || uid === null) return false;
+    if (ids.slice(1).some((x) => Number(x) !== uid)) return true;
+    const owner = read(() => fs.statSync(path.join(dir, 'maps')).uid);
+    if (owner !== null && owner !== uid) return true;
+    const caps = capsOf(status);
+    return caps !== null && ownCaps !== null && (caps & ~ownCaps) !== 0n;
 }
 
 // ── A job records the version its agent started on, so prune can tell it apart from the ones nobody runs ──
@@ -513,9 +587,10 @@ function startOn(cmd, env = process.env, { procRoot = '/proc' } = {}) {
 
 /**
  * Removes the older versions of each npm harness (or of `ids`) that no running process uses. The version the link
- * points at always stays, and so does every version while a process started through the link is still running. A job
- * that recorded the version its agent started on (startOn) keeps only that one, so the rest go while it runs; a record
- * that cannot be read keeps them all, and one made while a version is being removed puts that version back.
+ * points at always stays, and so does every version while a process started through the link, or one that cannot be
+ * looked into, is still running. A job that recorded the version its agent started on (startOn) keeps only that one,
+ * so the rest go while it runs; a record that cannot be read keeps them all, and one made while a version is being
+ * removed puts that version back.
  * A version leaves in one rename out of the store before it is deleted; if the link was switched back to it meanwhile,
  * it is put back. An older runner's in-place copy the link has moved off goes the same way (pruneInPlace).
  * Returns { ok, agents: [{ id, removed, kept: [{ version, why }], in_place? }] }, or { ok: false, error }
@@ -537,7 +612,9 @@ function prune(env = process.env, { ids = null, procRoot = '/proc', log = () => 
         // A hold of an ended job counts for nothing whether or not it can be cleared (a .held this user cannot write).
         for (const f of inUse.stale) { try { fs.rmSync(f, { force: true }); } catch { /* cleared by a later prune */ } }
         const row = { id, removed: [], kept: [] };
+        const unknown = inUse.unknown.length ? `a running process cannot be looked into (${inUse.unknown.map((u) => `pid ${u.pid}: ${u.why}`).join('; ')}), so it may be using it: try again when it ends` : null;
         for (const v of old) {
+            if (unknown) { row.kept.push({ version: v, why: unknown }); continue; }
             if (inUse.viaLink.length) { row.kept.push({ version: v, why: `a job started through ${r.bin} is still running (pid ${inUse.viaLink.join(', ')}): try again when it ends` }); continue; }
             if (inUse.unreadable) { row.kept.push({ version: v, why: 'the versions running jobs started on could not be read: try again' }); continue; }
             if (inUse.held.has(v)) { row.kept.push({ version: v, why: `a job started on it is still running (pid ${inUse.held.get(v).join(', ')})` }); continue; }
@@ -561,7 +638,7 @@ function prune(env = process.env, { ids = null, procRoot = '/proc', log = () => 
             log(`removed ${id} ${v}`);
             row.removed.push(v);
         }
-        if (left) row.in_place = pruneInPlace(r, env, id, left, inUse, log);
+        if (left) row.in_place = pruneInPlace(r, env, id, left, inUse, log, unknown);
         agents.push(row);
     }
     return { ok: true, agents };
@@ -569,11 +646,12 @@ function prune(env = process.env, { ids = null, procRoot = '/proc', log = () => 
 
 /**
  * Removes an older runner's in-place copy once the link has moved off it, no other command in tools/bin runs from it
- * and no running process uses it (nor one started through the link, which may have begun on it). It leaves in one
+ * and no running process uses it (nor one started through the link, which may have begun on it, nor one that cannot be
+ * looked into). It leaves in one
  * rename and is deleted only if the link still runs a side-by-side version; otherwise it is put back.
  * Returns { version, removed, why? }.
  */
-function pruneInPlace(r, env, id, left, inUse, log) {
+function pruneInPlace(r, env, id, left, inUse, log, unknown) {
     const out = { version: left.version, removed: false };
     const binDir = path.join(absTools(env), 'bin');
     let real;
@@ -591,6 +669,7 @@ function pruneInPlace(r, env, id, left, inUse, log) {
         }
         if (to === real || to.startsWith(real + path.sep)) return { ...out, why: `tools/bin/${n} still runs it` };
     }
+    if (unknown) return { ...out, why: unknown };
     if (inUse.viaLink.length) return { ...out, why: `a job started through ${r.bin} is still running (pid ${inUse.viaLink.join(', ')}): try again when it ends` };
     if (inUse.placed.length) return { ...out, why: `a job is using it (pid ${inUse.placed.join(', ')})` };
     const away = path.join(path.dirname(left.dir), `.removing-${path.basename(left.dir)}-${crypto.randomBytes(6).toString('hex')}`);
