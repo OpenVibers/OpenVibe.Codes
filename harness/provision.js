@@ -378,6 +378,17 @@ function versions(id, env = process.env, { latest = false, spawn = spawnSync, ca
  * line or mapped files lie in tools/versions/<package>/<version> uses that version. One started through the link
  * (tools/bin/<bin>, as a job's agent is) runs whichever version the link named when it began, which cannot be told
  * afterwards, so it counts as using them all. Null where there is no /proc to read.
+ *
+ * A path is the process's own: a Link job sees the person's sandbox at /sandbox, so its agent runs as
+ * /sandbox/…/tools/bin/<bin>, not by the host path doctor sees. So a path counts by the layout this runner makes
+ * (…/tools/bin/<bin>, …/tools/versions/<package>/<version>/…) wherever it is mounted; one more kept version is the cost
+ * of a match that turns out to be another home's.
+ *
+ * A process whose details cannot be read (EACCES and the like) might be running any version, so it is `unknown` and
+ * prune removes nothing while it runs. Except where /proc itself (status and file owners, readable by everyone) says
+ * why they are closed: the process is another user's, holds capabilities the caller lacks, or is not dumpable. A job's
+ * agent is none of those (an exec of node or of the agent resets them), so such a process is judged by its command line,
+ * which /proc always shows; one whose command line cannot be read either is unknown.
  */
 function versionsInUse(r, env, { procRoot = '/proc' } = {}) {
     let pids;
@@ -387,33 +398,82 @@ function versionsInUse(r, env, { procRoot = '/proc' } = {}) {
     const binDir = path.join(absTools(env), 'bin');
     const links = new Set([path.join(binDir, r.bin)]);
     try { links.add(path.join(fs.realpathSync(binDir), r.bin)); } catch { /* not there yet */ }
+    const linkTail = path.sep + path.join('tools', 'bin', r.bin);
+    const storeMark = path.sep + path.join('tools', 'versions', storeOf(r)) + path.sep;
     const used = new Map();
     const viaLink = [];
-    const read = (fn) => { try { return fn(); } catch { return null; } };
+    const unknown = [];
+    const gone = (e) => e && (e.code === 'ENOENT' || e.code === 'ESRCH');
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const ownCaps = capsOf(read(() => fs.readFileSync(path.join(procRoot, 'self', 'status'), 'utf8')));
     for (const pid of pids) {
         const dir = path.join(procRoot, pid);
-        const paths = [read(() => fs.readlinkSync(path.join(dir, 'exe'))), read(() => fs.readlinkSync(path.join(dir, 'cwd')))];
-        for (const arg of String(read(() => fs.readFileSync(path.join(dir, 'cmdline'), 'utf8')) || '').split('\0')) paths.push(arg);
-        for (const line of String(read(() => fs.readFileSync(path.join(dir, 'maps'), 'utf8')) || '').split('\n')) {
+        const failed = [];
+        // A detail that cannot be read is noted (never taken as "uses nothing"); one that is gone with its process is not.
+        const take = (fn) => { try { return fn(); } catch (e) { if (!gone(e)) failed.push(e.code || 'error'); return null; } };
+        const exe = take(() => fs.readlinkSync(path.join(dir, 'exe')));
+        const cwd = take(() => fs.readlinkSync(path.join(dir, 'cwd')));
+        const cmdline = take(() => fs.readFileSync(path.join(dir, 'cmdline'), 'utf8'));
+        const maps = take(() => fs.readFileSync(path.join(dir, 'maps'), 'utf8'));
+        if (failed.length && !fs.existsSync(dir)) continue;
+        if (failed.length && (cmdline === null || !closedForAReason(dir, uid, ownCaps))) {
+            unknown.push({ pid, why: [...new Set(failed)].join(', ') });
+            continue;
+        }
+        const paths = [exe, cwd];
+        for (const arg of String(cmdline || '').split('\0')) {
+            paths.push(arg);
+            // ./claude started from tools/bin, or a script named from its own folder.
+            if (arg && !path.isAbsolute(arg) && cwd && arg.includes(path.sep)) paths.push(path.resolve(cwd, arg));
+        }
+        for (const line of String(maps || '').split('\n')) {
             const at = line.indexOf('/');
             if (at >= 0) paths.push(line.slice(at).replace(/ \(deleted\)$/, ''));
         }
         for (const p of paths) {
             if (!p || !path.isAbsolute(p)) continue;
-            if (links.has(p)) { if (!viaLink.includes(pid)) viaLink.push(pid); continue; }
-            for (const store of stores) {
-                if (!p.startsWith(store + path.sep)) continue;
-                const v = p.slice(store.length + 1).split(path.sep)[0];
+            if (links.has(p) || p.endsWith(linkTail)) { if (!viaLink.includes(pid)) viaLink.push(pid); continue; }
+            const versionsAt = [];
+            for (const store of stores) if (p.startsWith(store + path.sep)) versionsAt.push(p.slice(store.length + 1));
+            const mark = p.lastIndexOf(storeMark);
+            if (mark >= 0) versionsAt.push(p.slice(mark + storeMark.length));
+            for (const rest of versionsAt) {
+                const v = rest.split(path.sep)[0];
                 if (VERSION_RE.test(v)) used.set(v, [...new Set([...(used.get(v) || []), pid])]);
             }
         }
     }
-    return { used, viaLink };
+    return { used, viaLink, unknown };
+}
+
+function read(fn) { try { return fn(); } catch { return null; } }
+
+/** The permitted capabilities in a /proc status text, as a BigInt (null when not there). */
+function capsOf(status) {
+    const m = /^CapPrm:\s*([0-9a-f]+)$/m.exec(String(status || ''));
+    return m ? BigInt(`0x${m[1]}`) : null;
+}
+
+/**
+ * Whether /proc says why a process's details are closed to the caller, in a way no job of this runner can be: it runs
+ * as another user, it is not dumpable (its /proc files belong to someone other than the process), or it holds
+ * capabilities the caller lacks. False whenever that cannot be told.
+ */
+function closedForAReason(dir, uid, ownCaps) {
+    const status = read(() => fs.readFileSync(path.join(dir, 'status'), 'utf8'));
+    const ids = /^Uid:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/m.exec(String(status || ''));
+    if (!ids || uid === null) return false;
+    if (ids.slice(1).some((x) => Number(x) !== uid)) return true;
+    const owner = read(() => fs.statSync(path.join(dir, 'maps')).uid);
+    if (owner !== null && owner !== uid) return true;
+    const caps = capsOf(status);
+    return caps !== null && ownCaps !== null && (caps & ~ownCaps) !== 0n;
 }
 
 /**
  * Removes the older versions of each npm harness (or of `ids`) that no running process uses. The version the link
- * points at always stays, and so does every version while a process started through the link is still running.
+ * points at always stays, and so does every version while a process started through the link, or one that cannot be
+ * looked into, is still running.
  * A version leaves in one rename out of the store before it is deleted; if the link was switched back to it meanwhile,
  * it is put back. Returns { ok, agents: [{ id, removed, kept: [{ version, why }] }] }, or { ok: false, error }
  * where running processes cannot be seen (then nothing is removed).
@@ -432,6 +492,7 @@ function prune(env = process.env, { ids = null, procRoot = '/proc', log = () => 
         if (!inUse) return { ok: false, error: 'the running jobs cannot be seen here (no /proc): nothing was removed' };
         const row = { id, removed: [], kept: [] };
         for (const v of old) {
+            if (inUse.unknown.length) { row.kept.push({ version: v, why: `a running process cannot be looked into (${inUse.unknown.map((u) => `pid ${u.pid}: ${u.why}`).join('; ')}), so it may be using it: try again when it ends` }); continue; }
             if (inUse.viaLink.length) { row.kept.push({ version: v, why: `a job started through ${r.bin} is still running (pid ${inUse.viaLink.join(', ')}): try again when it ends` }); continue; }
             if (inUse.used.has(v)) { row.kept.push({ version: v, why: `a job is using it (pid ${inUse.used.get(v).join(', ')})` }); continue; }
             const dir = path.join(versionsDir(r, env), v);

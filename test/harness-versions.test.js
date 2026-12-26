@@ -124,6 +124,50 @@ function fakeProc(root, { exe, cwd, cmdline }) {
         fs.rmSync(root, { recursive: true, force: true });
     });
 
+    await check('a process that cannot be looked into keeps every old version, unless /proc says why it is closed', () => {
+        const { root, env, store } = setup();
+        const uid = process.getuid();
+        const proc = (opts, { closed = [], status = null } = {}) => {
+            fs.rmSync(path.join(root, 'proc'), { recursive: true, force: true });
+            const at = fakeProc(root, opts);
+            if (status) fs.writeFileSync(path.join(at, '4242', 'status'), status);
+            for (const f of closed) fs.chmodSync(path.join(at, '4242', f), 0o000);
+            for (const f of closed) assert.throws(() => fs.readFileSync(path.join(at, '4242', f)), { code: 'EACCES' }, `${f} must be closed to this test`);
+            return at;
+        };
+        const kept = (r) => { const row = r.agents.find((a) => a.id === 'claude-code'); return [r.ok, row.removed, row.kept.map((k) => k.version)]; };
+        // The runner's own process whose mapped files cannot be read (EACCES): it may be running 1.0.0 from them.
+        const mine = provision.prune(env, { procRoot: proc({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['node'] }, { closed: ['maps'], status: `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n` }) });
+        assert.deepEqual(kept(mine), [true, [], ['1.10.0', '1.0.0']]);
+        assert.match(mine.agents[0].kept[1].why, /cannot be looked into \(pid 4242: EACCES\), so it may be using it: try again when it ends/);
+        // No status to say whose it is: the same.
+        assert.deepEqual(kept(provision.prune(env, { procRoot: proc({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['node'] }, { closed: ['maps'] }) })), [true, [], ['1.10.0', '1.0.0']]);
+        // Another user's process (its details closed, its command line open): judged by its command line.
+        const other = `Uid:\t${uid + 1}\t${uid + 1}\t${uid + 1}\t${uid + 1}\n`;
+        assert.deepEqual(kept(provision.prune(env, { procRoot: proc({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['node', '/sandbox/codes/tools/bin/claude'] }, { closed: ['maps'], status: other }) })),
+            [true, [], ['1.10.0', '1.0.0']], 'its command line runs the agent through the link');
+        assert.deepEqual(kept(provision.prune(env, { procRoot: proc({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['node'] }, { closed: ['maps', 'cmdline'], status: other }) })),
+            [true, [], ['1.10.0', '1.0.0']], 'and one whose command line is closed too may be running anything');
+        assert.deepEqual(fs.readdirSync(store).sort(), ['1.0.0', '1.10.0', '1.9.0'], 'nothing was removed');
+        const unrelated = provision.prune(env, { procRoot: proc({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['/usr/bin/ssh-agent'] }, { closed: ['maps'], status: other }) });
+        assert.deepEqual(kept(unrelated), [true, ['1.10.0', '1.0.0'], []], 'another user\'s unrelated process does not hold the versions');
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    await check('a job that sees the runner\'s folder at another path (a Link job\'s /sandbox) still counts', () => {
+        const { root, env, store } = setup();
+        const at = (opts) => { fs.rmSync(path.join(root, 'proc'), { recursive: true, force: true }); return fakeProc(root, opts); };
+        const viaLink = provision.prune(env, { procRoot: at({ exe: '/usr/bin/node', cwd: '/sandbox/work', cmdline: ['node', '/sandbox/codes/tools/bin/claude', '-p', 'fix it'] }) });
+        assert.deepEqual([viaLink.agents[0].removed, viaLink.agents[0].kept.map((k) => k.version)], [[], ['1.10.0', '1.0.0']]);
+        assert.match(viaLink.agents[0].kept[0].why, /started through claude is still running \(pid 4242\)/);
+        const relative = provision.prune(env, { procRoot: at({ exe: '/usr/bin/node', cwd: '/sandbox/codes/tools/bin', cmdline: ['node', './claude'] }) });
+        assert.deepEqual(relative.agents[0].removed, [], 'started as ./claude from tools/bin');
+        const fromCopy = provision.prune(env, { procRoot: at({ exe: '/sandbox/codes/tools/versions/@anthropic-ai+claude-code/1.0.0/bin/claude', cwd: '/sandbox/work' }) });
+        assert.deepEqual([fromCopy.agents[0].removed, fromCopy.agents[0].kept.map((k) => k.version)], [['1.10.0'], ['1.0.0']], 'a program in the sandbox\'s 1.0.0 keeps 1.0.0');
+        assert.deepEqual(fs.readdirSync(store).sort(), ['1.0.0', '1.9.0']);
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
     await check('the CLI: doctor shows the versions and the next step, and doctor --prune removes and says so', () => {
         const { root, dumps, env, store } = setup();
         fs.writeFileSync(path.join(root, 'latest'), '2.0.0');
