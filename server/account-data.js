@@ -14,6 +14,7 @@
  * - the placement counts learned about their tasks (placement_outcomes, A1): option keys and weights, never text;
  * - their conductor's turns (codes_conductor_messages, C9b) and the approvals it asked them (codes_approvals);
  * - the events Codes sent about them (codes_outbox);
+ * - the benchmark tasks still waiting for a slot (codes_bench_waiting, plan 276);
  * - the free minutes they used on OpenVibe's shared nodes (codes_free_minute_holds, plan new 269): per UTC day, what
  *   each job held and used, and the one lock row per person that keeps two starts from taking the last minute;
  * - the tasks they queued for their own worker and what it reported (codes_bridge_tasks, plan new 268), with the
@@ -55,6 +56,9 @@ const TABLES = [
     // Spare usage (plan §AD.37): the person's list and when it may run; they leave with them and are erased with them.
     { table: 'codes_spare_settings', subject: 'subject', file: 'spare-settings.json', order: 'updated_at', columns: ['enabled', 'reset_within_hours', 'min_left_pct', 'keep_pct', 'max_running', 'agents', 'updated_at'] },
     { table: 'codes_spare_tasks', subject: 'subject', file: 'spare-tasks.json', order: 'created_at', columns: ['id', 'title', 'prompt', 'repo', 'agent', 'priority', 'repeat', 'state', 'task_id', 'last_agent', 'last_window', 'note', 'runs', 'created_at', 'updated_at', 'started_at', 'ended_at'] },
+    // Benchmark tasks waiting for one of the person's three slots (plan 276): the prompt and model of each, which
+    // matrix it belongs to. They leave with the person and are erased with them, so nothing starts after deletion.
+    { table: 'codes_bench_waiting', subject: 'subject', file: 'bench-waiting.json', order: 'created_at', columns: ['id', 'session', 'project_id', 'request_key', 'args', 'actor_ref', 'n', 'task_id', 'cancelled_at', 'created_at'] },
     // The repositories a person watches for issues to work on (plan §AD.6 (2)): erased with them.
     { table: 'codes_issue_watches', subject: 'subject', file: 'issue-watches.json', order: 'created_at', columns: ['id', 'repo', 'label', 'created_at', 'checked_at', 'tickets'] },
     // The files a person attached to a message (owner 2026-11-07): what they are and which turn they belong to. The

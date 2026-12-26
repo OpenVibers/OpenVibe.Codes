@@ -34,6 +34,8 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
                                        (npm's; for OpenCode and Codex, the newest linux-x64 release), never asked with
                                        --offline, and the older npm versions kept on disk; --prune removes the older
                                        ones no running job uses
+      --options                        also check that each installed agent still takes the options Codes starts it
+                                       with (its own --help; no model call, nothing spent)
   openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root),
                                        beside any copy a running job uses
   openvibe-codes upgrade <agent…> [--to <version>]   a new version beside the old one, checked with no keys, then
@@ -112,6 +114,7 @@ function parse(argv) {
         else if (a === '--no-install') opts.install = false;
         else if (a === '--all') opts.all = true;
         else if (a === '--prune') opts.prune = true;
+        else if (a === '--options') opts.options = true;
         else if (a === '--check') opts.check = true;
         else if (a === '--offline') opts.offline = true;
         else if (a === '--help' || a === '-h') opts.help = true;
@@ -388,7 +391,11 @@ async function main() {
             }));
         }
         const failed = !!(pruned && !pruned.ok);
-        if (o.json) { out(JSON.stringify({ profile: env.OPENVIBE_CODES_PROFILE || null, agents: rows, ...(pruned ? { pruned } : {}) }, null, 2)); return failed ? 1 : 0; }
+        // --options: each installed agent against the arguments Codes really starts it with. Not a pass unless every
+        // option is in its help: one it no longer lists, or a help that cannot be read, makes doctor exit 1.
+        const options = cmd === 'doctor' && o.options ? await require('../harness/invocation').checkOptions(adaptersFor(env), env) : null;
+        const optionsOk = !options || options.every((r) => r.ok === true);
+        if (o.json) { out(JSON.stringify({ profile: env.OPENVIBE_CODES_PROFILE || null, agents: rows, ...(pruned ? { pruned } : {}), ...(options ? { options } : {}) }, null, 2)); return failed || !optionsOk ? 1 : 0; }
         if (env.OPENVIBE_CODES_PROFILE) out(dim(`actor ${env.OPENVIBE_CODES_PROFILE} · ${env.OPENVIBE_CODES_PROFILE_DIR}`));
         for (const r of rows) {
             out(`${r.ready ? '✔' : r.installed ? '◐' : '·'} ${r.id.padEnd(16)} ${r.ready ? dim(`ready · ${r.login} login`) : dim(r.fix || '')}`);
@@ -416,7 +423,17 @@ async function main() {
             for (const k of a.kept) out(`kept ${a.id} ${k.version}: ${k.why}`);
         }
         if (pruned && pruned.ok && !pruned.agents.some((a) => a.removed.length || a.kept.length)) out(dim('no older versions to remove'));
-        return failed || !rows.some((r) => r.ready) ? 1 : 0;
+        if (options) {
+            out('options Codes starts each agent with:');
+            if (!options.length) out(dim('  no agent installed here to check'));
+            for (const r of options) {
+                const v = r.version ? ` ${r.version}` : '';
+                if (r.ok) out(`✔ ${r.id.padEnd(16)} ${dim(`all ${r.checked.length} options known to ${r.bin}${v}`)}`);
+                else if (r.ok === false) out(`✗ ${r.id.padEnd(16)} not in ${r.bin}${v}'s help: ${r.missing.join(' ')} ${dim(`· update it (openvibe-codes install ${r.id}) or tell OpenVibe`)}`);
+                else out(`? ${r.id.padEnd(16)} ${dim(`not checked: ${r.reason}`)}`);
+            }
+        }
+        return failed || !optionsOk || !rows.some((r) => r.ready) ? 1 : 0;
     }
 
     if (cmd === 'agents') {

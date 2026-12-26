@@ -143,6 +143,23 @@ function fakeProc(root, { exe, cwd, cmdline }) {
         assert.match(again.stdout, /no older versions to remove/);
         fs.rmSync(root, { recursive: true, force: true });
     });
+    await check('doctor --prune --options: the older versions go and every agent\'s options are still checked, in one run', () => {
+        const { root, env, store } = setup();
+        // The stand-in claude answers its version to everything, so its help lists no option at all: --options reads that
+        // as a help it could not read, never a pass, and doctor exits 1; the prune it was asked for still happens.
+        const json = spawnSync(process.execPath, [CLI, 'doctor', '--prune', '--options', '--offline', '--json'], { env, encoding: 'utf8', timeout: 60_000 });
+        const doc = JSON.parse(json.stdout);
+        assert.deepEqual(doc.pruned.agents.find((a) => a.id === 'claude-code').removed, ['1.10.0', '1.0.0']);
+        const row = doc.options.find((r) => r.id === 'claude-code');
+        assert.deepEqual([row.ok, row.version], [null, '1.9.0 (Claude Code)'], 'the linked 1.9.0 was asked, and an unreadable help is not a pass');
+        assert.equal(json.status, 1, 'an agent whose options could not be checked still fails doctor');
+        assert.deepEqual(fs.readdirSync(store), ['1.9.0']);
+        const text = spawnSync(process.execPath, [CLI, 'doctor', '--prune', '--options', '--offline'], { env, encoding: 'utf8', timeout: 60_000 });
+        assert.match(text.stdout, /no older versions to remove\noptions Codes starts each agent with:\n/);
+        assert.match(text.stdout, /\? claude-code\s+.*not checked: `claude --help` could not be read/);
+        assert.equal(text.status, 1);
+        fs.rmSync(root, { recursive: true, force: true });
+    });
     await check('an upgrade back to a kept version while prune removes it never leaves the link on a missing folder', () => {
         const { root, env, store, link } = setup();
         // `upgrade claude-code --to 1.0.0` (going back) and `doctor --prune` at once: prune saw 1.9.0 linked, so 1.0.0
