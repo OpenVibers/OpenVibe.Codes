@@ -1720,7 +1720,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         const basePatch = plan.basePatch !== undefined ? plan.basePatch : wholePatchOf(asObject(row.result));
         const args = parseArgs(JSON.stringify({
             repo: row.repo, ref: row.ref || null, prompt: plan.prompt || row.prompt,
-            // The task's own permission (migration 0065): a restart, a switch or a continue never widens or narrows
+            // The task's own permission (migration 0066): a restart, a switch or a continue never widens or narrows
             // it. A task written before the column keeps the old edit.
             agent: plan.agent || null, permission: PERMISSIONS.has(row.permission) ? row.permission : 'edit',
             ...(plan.model ? { model: plan.model } : {}),

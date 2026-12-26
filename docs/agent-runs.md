@@ -48,7 +48,7 @@ without `codes:` before it or `~N` after it.
 
 A job whose worker lost it (Run's `run.job.worker_failed` after the job started, with no result) is an `interrupted`
 attempt, not the agent failing. The next attempt keeps the agent, its model and effort, the task's permission
-(`review` stays read-only, `full` stays full; migration 0065) and what is left of the task's budget. It resumes the
+(`review` stays read-only, `full` stays full; migration 0066) and what is left of the task's budget. It resumes the
 conversation when its session is known, else starts again on the same agent. After the third restart in one task, or
 when OpenVibe.AI cannot say what the lost job spent, nothing more starts and the task waits for the person. A
 conductor's pending approval keeps waiting through the restart. `test/restart-keeps-choices.test.js` covers this.
