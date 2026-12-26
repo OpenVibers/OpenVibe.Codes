@@ -11,6 +11,8 @@
  *     afterEnd(taskId)                            → the engine's decision after an attempt ended
  *     continueTask(row, { note, agent })          → the next attempt now (a switch when an agent is named)
  *     stopTask(row, { confirmCancel })            → stop the running attempt; nothing carries it on
+ *     withdrawBench(row)                          → a stopped benchmark task's matrix lets go of its waiting cells
+ *     failUnsent(row, why)                        → a task whose start stopped before Run had its job ends failed
  *     latestProject(subject)                      → the project of the person's latest task, or null
  *     present(row)                                → codes.task@1
  *   TERMINAL, STATE_LABEL, STALE_MS
@@ -1707,12 +1709,27 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
      */
     async function stopTask(row, { confirmCancel = false } = {}) {
         if (!row || !row.id) return { error: 'no such task' };
+        // A benchmark task stopped on purpose stops its matrix: the cells still waiting for a slot are withdrawn first,
+        // so the slot this stop frees never starts another task of it (plan 276). A stop Run must confirm writes nothing
+        // before Run confirms it, so there the cells are withdrawn right after the confirmed cancel instead.
+        if (!confirmCancel) await withdrawBench(row);
+        const benchBefore = confirmCancel ? await benchLive(row) : null;
         const attempts = await attemptStore.list(row.id);
         const running = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
+        let cancelled = false;
         if (row.job_id && !TERMINAL.has(row.state)) {
-            try { await run.cancel(row.job_id, who(row)); } catch (e) {
+            try { await run.cancel(row.job_id, who(row)); cancelled = true; } catch (e) {
                 log.warn(`[Codes] stop ${row.id}: ${e.message}`);
                 if (confirmCancel && ![404, 409].includes(e && e.status)) return { error: 'Run did not confirm the cancel', retry: true };
+            }
+        }
+        // Run's cancelled event may have ended the task in the meantime and handed its slot to a cell of the matrix: the
+        // stop Run confirmed still withdraws the matrix, a cell still being handed off included (its worker stops the task
+        // it makes), and a task of it that started during the cancel is stopped too.
+        if (confirmCancel) {
+            await withdrawBench(row, { cancelled });
+            if (cancelled && benchBefore) {
+                for (const late of (await benchLive(row)).values()) if (!benchBefore.has(late.id) && late.job_id) await stopTask(late);
             }
         }
         const stopped = await store.tx(async () => {
@@ -1732,6 +1749,58 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         if (prBindings?.stopWake) await prBindings.stopWake(row.id);
         if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
         return { row: stopped.row, attempt: running || null };
+    }
+
+    /**
+     * The person stopped or cancelled this benchmark task: the cells of its matrix that have not started are withdrawn
+     * (bench-queue slots.withdraw). Nothing for a task that is not a benchmark's, and nothing for one that has already
+     * ended: a Stop or Cancel that stops nothing (answered "already ended") leaves the matrix running. `cancelled`: Run
+     * confirmed this stop cancelled the live job, so the matrix is withdrawn even when the task has ended since, and so
+     * are its cells being handed off right now (the slot this stop freed). → how many were withdrawn.
+     */
+    async function withdrawBench(row, { cancelled = false } = {}) {
+        const ref = asObject(row && row.actor_ref);
+        const session = ref && ref.bench && typeof ref.bench === 'object' ? ref.bench.session : null;
+        if (!row || !row.subject || session == null || session === '') return 0;
+        return store.tx(async () => {
+            await benchSlots.lock(db, row.subject);
+            const current = await db.maybe('SELECT state FROM run_tasks WHERE id = $1 AND subject = $2', [row.id, row.subject]);
+            if (!current || (TERMINAL.has(current.state) && !cancelled)) return 0;
+            return benchSlots.withdraw(db, row.subject, session, { inFlight: cancelled, now: store.now() });
+        });
+    }
+
+    /** The live tasks of this benchmark task's matrix, by id (an empty map for a task that is not a benchmark's). */
+    async function benchLive(row) {
+        const ref = asObject(row && row.actor_ref);
+        const session = ref && ref.bench && typeof ref.bench === 'object' ? ref.bench.session : null;
+        if (!row || !row.subject || session == null || session === '') return new Map();
+        const rows = await db.many(`SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref->'bench'->>'session' = $2 AND id <> $3`,
+            [row.subject, String(session), row.id]);
+        return new Map(rows.filter((r) => !TERMINAL.has(r.state)).map((r) => [r.id, r]));
+    }
+
+    /**
+     * A task whose start stopped after its row was written and before Run had its job (the process stopped, or the
+     * start threw): it ends as could not start, as start() ends one Run refused, so nothing counts it as live. Only a
+     * row still queued without a job is changed. → the row as it is now.
+     */
+    async function failUnsent(row, why) {
+        const at = store.iso();
+        const failed = await store.tx(async () => {
+            const updated = await db.maybe(`UPDATE run_tasks SET state = 'failed', error = $2, outcome = 'unfinished', outcome_note = $3, end_state = CASE WHEN goal IS NOT NULL THEN 'failed' ELSE end_state END, finished_at = $4::timestamptz, updated_at = $5
+                WHERE id = $1 AND job_id IS NULL AND state = 'queued' RETURNING *`, [row.id, why, `the task could not start: ${why}`, at, store.now()]);
+            if (updated) await taskOutbox.emitTask(updated, 'queued');
+            return updated;
+        });
+        if (!failed) return db.maybe('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
+        const first = await db.maybe('SELECT id FROM codes_attempts WHERE task_id = $1 AND n = 1', [row.id]);
+        if (first) await attemptStore.end(first.id, { state: 'failed', reason: 'error', finished_at: at });
+        const ref = asObject(failed.actor_ref);
+        if (benchAttemptEnded && ref && ref.bench) {
+            await benchAttemptEnded(failed).catch((e) => log.warn(`[Codes] benchmark publish failed for task ${failed.id}: ${String(e && e.message).slice(0, 200)}`));
+        }
+        return failed;
     }
 
     async function latestProject(subject) {
@@ -1763,7 +1832,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     return {
-        start, attachWakeJob, rejectWake, wakeRejected, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, proof: taskProof,
+        start, attachWakeJob, rejectWake, wakeRejected, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, stopTask, withdrawBench, failUnsent, proof: taskProof,
         latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, fundTurn, freePlacement, freeRelease, freeAfterFailedSubmit, freeAttach, freeAttachKey, freeJobEvent,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
         messageTask, pendingMessages,
