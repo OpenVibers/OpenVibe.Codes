@@ -7,7 +7,8 @@
  *
  * Where things live (never global, never root):
  *   <home>                    OPENVIBE_CODES_HOME, or ~/.openvibe-codes
- *   <home>/tools              the harnesses this runner installed (npm -g --prefix, uv tool); tools/bin goes first on PATH
+ *   <home>/tools              the harnesses this runner installed (npm ones side by side in tools/versions/<package>/
+ *                             <version>, uv tool); tools/bin goes first on PATH
  *   <home>/profiles/<actor>   one actor's own homes for every harness (CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_*), so two
  *                             actors or two people on one machine never share a login, a history or a setting
  *   <home>/profiles/<actor>/locker-keys.json   the actor's Locker keys (0600); its public half is what a person shares
@@ -22,7 +23,7 @@
  *
  *   recipes / recipeOf(id)                         how each harness installs
  *   home(env) / withTools(env) / profileEnv(env, actor)
- *   install(id, env, { spawn }) / ensure(adapter, env, opts)
+ *   install(id, env, { spawn }) / ensure(adapter, env, opts)   an npm harness lands side by side, as an upgrade does
  *   upgrade(id, env, { to })                       a new version beside the old, proven without keys, switched in one rename
  *   lockerKeys(env, actor) / lockerLogin(id, env, { fetch, item }) / exchangeLogin(id, env)
  *   doctor(adapters, env)                          every harness: installed, signed in, ready, and the one command that fixes it
@@ -97,24 +98,28 @@ function profileEnv(env = process.env, actor) {
     };
 }
 
-/** Installs a harness into this runner's tools. Returns { ok, version?, error? }. */
+/**
+ * Installs a harness into this runner's tools. Returns { ok, where?, version?, error? }.
+ *
+ * An npm harness goes through the same side-by-side folders as an upgrade (tools/versions/<package>/<version>, then one
+ * rename of tools/bin/<bin>): `npm i -g --prefix tools` over a live copy would replace files a running job may still load
+ * (harness-updates.md), and `install`, `--all` and a run's auto-install are exactly what a person runs while other jobs
+ * are going. So nothing is ever installed over the copy in tools/ itself; the version is the pin
+ * (OPENVIBE_CODES_PIN_<ID>) or npm's latest stable release, published with a tarball and proven without keys.
+ */
 function install(id, env = process.env, { spawn = spawnSync, log = () => {} } = {}) {
     const r = recipeOf(id);
     if (!r) return { ok: false, error: `${id} has no install recipe: install it by hand` };
     const tools = toolsDir(env);
     fs.mkdirSync(tools, { recursive: true });
     const pin = env[`OPENVIBE_CODES_PIN_${envKey(id)}`];
-    // An upgrade made this harness's link (tools/bin/<bin> → tools/versions/…): npm refuses to write over it (EEXIST), and
-    // writing over the files in place is what upgrades avoid. Install side by side instead: the pin, else npm's latest.
-    if (r.via === 'npm' && activeVersion(id, env)) {
-        const u = upgrade(id, env, { to: pin || null, spawn, log });
-        return u.ok ? { ok: true, where: u.where, version: u.said || u.to } : { ok: false, error: u.error };
-    }
     let res;
     if (r.via === 'npm') {
-        const npm = env.OPENVIBE_CODES_NPM || 'npm';
-        log(`installing ${r.pkg}${pin ? `@${pin}` : ''} into ${tools}`);
-        res = spawn(npm, ['install', '-g', '--prefix', tools, '--no-fund', '--no-audit', '--loglevel=error', pin ? `${r.pkg}@${pin}` : r.pkg], { env, encoding: 'utf8', timeout: 300_000 });
+        // Side by side, whether an upgrade already made this harness's link (tools/bin/<bin> → tools/versions/…, which npm
+        // will not write over: EEXIST) or not: the pin, else npm's latest.
+        const up = upgrade(id, env, { to: pin || null, spawn, log });
+        if (!up.ok) return { ok: false, error: up.error };
+        return { ok: true, where: up.where, version: up.said || up.to, from: up.from, to: up.to };
     } else if (r.via === 'npx') {
         // An ACP agent: fetch its pinned package into npm's cache, where npx finds it on the first run.
         const npm = env.OPENVIBE_CODES_NPM || 'npm';
