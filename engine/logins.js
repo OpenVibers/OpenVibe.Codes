@@ -10,6 +10,8 @@
  *   installed   the CLI is on PATH
  *   signed in   its login file is there and holds a usable session (the file's content never leaves this machine)
  *   windows     the limit windows the login file itself carries (what the provider told it)
+ *   credit_expiry  promotional API credit that runs out on a date (engine/credit-expiry.js): its own reading, never a
+ *                  window, so nothing downstream takes an expiry for a plan reset
  *
  * Nothing else is reported: no key, no token, no account name. A probe that fails says "unknown", never a value.
  */
@@ -17,6 +19,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { isCreditExpiry, creditExpiryOf, budgetOf } = require('./credit-expiry');
 
 /** The CLIs and where their login lives, relative to the home folder. */
 const CLIS = [
@@ -55,15 +58,42 @@ function windowsOf(login) {
     };
     // The shapes the providers use: a list of windows, or one window with a reset time.
     const list = login.windows || login.rate_limits || login.limits || login.usage_windows;
+    const credits = [];
     if (Array.isArray(list)) {
         for (const w of list.slice(0, 10)) {
             if (!w || typeof w !== 'object') continue;
+            if (isCreditExpiry(w)) { credits.push(w); continue; }
             push(w.name || w.id || w.window || 'window', w.used ?? w.used_percent ?? w.percent_used, w.limit ?? w.total ?? w.max, w.resets_at || w.reset_at || w.resets);
         }
     }
     const single = login.window || login.plan_window;
-    if (single && typeof single === 'object') push(single.name || 'window', single.used, single.limit, single.resets_at || single.reset_at);
+    if (single && typeof single === 'object') {
+        if (isCreditExpiry(single)) credits.push(single);
+        else push(single.name || 'window', single.used, single.limit, single.resets_at || single.reset_at);
+    }
+    // With no plan window, the credits are the agent's whole budget: each stays a window of what it has used, with no
+    // reset (Codes reads only name, used, limit and resets_at, so a spent credit dropped here would read as room).
+    if (!out.length) {
+        for (const b of credits.map(budgetOf).filter(Boolean)) push(b.name, b.used, b.limit, null);
+        if (out.length) Object.defineProperty(out, 'credits_only', { value: true });
+    }
     return out;
+}
+
+/** The credit grants with an expiry a login file carries: from the windows' lists and its own credit_grants list. */
+function creditsOf(login) {
+    if (!login || typeof login !== 'object') return [];
+    const mixed = [login.windows, login.rate_limits, login.limits, login.usage_windows].filter(Array.isArray);
+    // The one-window shape windowsOf reads too: a credit there is a credit reading, never lost between the two.
+    const single = login.window || login.plan_window;
+    if (single && typeof single === 'object' && !Array.isArray(single)) mixed.push([single]);
+    // A window list is read item by item; credit_grants holds only grants, so each one there is a credit even with no
+    // kind and a reset field beside its expiry.
+    const declared = Array.isArray(login.credit_grants) ? login.credit_grants.slice(0, 10) : [];
+    return [
+        ...mixed.flatMap((l) => l.slice(0, 10)).map((item) => creditExpiryOf(item)),
+        ...declared.map((item) => creditExpiryOf(item, { declared: true })),
+    ].filter(Boolean).slice(0, 5);
 }
 
 /** Is a login file a usable session? (the file's content is never reported). */
@@ -110,12 +140,14 @@ function rowsWithFiles({ home, env = process.env } = {}) {
         const file = c.dirEnv && env[c.dirEnv] ? path.join(env[c.dirEnv], c.inDir) : path.join(h, c.login);
         let login = null;
         try { login = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { login = null; }
+        const credits = creditsOf(login);
         return {
             id: c.id,
             provider: c.provider,
             installed: !!where,
             signed_in: signedIn(login),
             windows: windowsOf(login),
+            ...(credits.length ? { credit_expiry: credits } : {}),
             file,
         };
     });
@@ -134,9 +166,11 @@ async function probeWithUsage({ home, env = process.env, fetchImpl, now, cacheFi
         const u = usage[row.id];
         if (!u) return row;
         const names = new Set((u.windows || []).map((w) => w.name));
+        // The provider's plan windows are a plan: a credit kept only because the file had no plan window gives way.
+        const own = (u.windows || []).length && row.windows.credits_only ? [] : row.windows;
         return {
             ...row,
-            windows: [...(u.windows || []), ...row.windows.filter((w) => !names.has(w.name))],
+            windows: [...(u.windows || []), ...own.filter((w) => !names.has(w.name))],
             ...(u.plan ? { plan: u.plan } : {}),
             ...(u.credits ? { credits: u.credits } : {}),
             ...(u.error || u.note ? { usage_note: u.error || u.note } : {}),
@@ -150,4 +184,4 @@ function probeOne(id, opts = {}) {
     return probe(opts).find((r) => r.id === id) || null;
 }
 
-module.exports = { CLIS, probe, probeWithUsage, probeOne, windowsOf, signedIn, onPath };
+module.exports = { CLIS, probe, probeWithUsage, probeOne, windowsOf, creditsOf, signedIn, onPath };
