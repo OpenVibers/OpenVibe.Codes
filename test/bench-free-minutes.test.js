@@ -19,7 +19,8 @@ const SHARED = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2SH';
                 return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z${String(jobs.length).padStart(3, '0')}`, state: 'queued' };
             },
             async read(jobId) { return { id: jobId, state: 'queued' }; },
-            async cancel() { return { ok: true }; },
+            // Run answers a cancel with the job (run.job-read-result@1); a queued job, sent to no node, is cancelled at once.
+            async cancel(id) { return { id, state: 'cancelled' }; },
         },
         benchAttemptEnded: async () => {},
         env: { CODES_FREE_MINUTES_DAILY: '600', CODES_SHARED_NODES: SHARED },
@@ -41,7 +42,7 @@ const SHARED = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2SH';
             // One ends and the waiting cell takes its slot: three are live again, and the ended one carried on would be
             // a fourth. It is put in a repository so a Continue let through would really start a job.
             const [ended] = await activeRows(p.subject);
-            await t.ctx.tasks.applyJob(ended, { id: ended.job_id, state: 'succeeded', result: { output: 'ok' } });
+            await t.ctx.tasks.applyJob(ended, { id: ended.job_id, state: 'succeeded', result: { ok: true, summary: 'ok', output: 'ok' } });
             await db.exec("UPDATE run_tasks SET repo = 'https://git.openvibe.codes/bench/fixture.git' WHERE id = $1", [ended.id]);
             await queue.drain(p.subject);
             assert.strictEqual((await activeRows(p.subject)).length, 3);
@@ -63,7 +64,7 @@ const SHARED = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2SH';
             const p = t.network.addUser('bench-archived');
             await queue.admit({ subject: p.subject, project, session: 'a1', cells: [1, 2, 3, 4].map((n) => cell('a1', n)) });
             const [ended] = await activeRows(p.subject);
-            await t.ctx.tasks.applyJob(ended, { id: ended.job_id, state: 'succeeded', result: { output: 'ok' } });
+            await t.ctx.tasks.applyJob(ended, { id: ended.job_id, state: 'succeeded', result: { ok: true, summary: 'ok', output: 'ok' } });
             await db.exec("UPDATE run_tasks SET repo = 'https://git.openvibe.codes/bench/fixture.git' WHERE id = $1", [ended.id]);
             await queue.drain(p.subject);
             assert.strictEqual((await activeRows(p.subject)).length, 3);
@@ -80,7 +81,7 @@ const SHARED = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2SH';
 
             // A slot frees (no cell waits any more): the same Continue is taken, and the conversation comes back.
             const [other] = await activeRows(p.subject);
-            await t.ctx.tasks.applyJob(other, { id: other.job_id, state: 'succeeded', result: { output: 'ok' } });
+            await t.ctx.tasks.applyJob(other, { id: other.job_id, state: 'succeeded', result: { ok: true, summary: 'ok', output: 'ok' } });
             await queue.drain(p.subject);
             const taken = await t.get(`/api/v1/tasks/${ended.id}/continue`, { method: 'POST', bearer: t.network.userToken(p), json: { note: 'once more' } });
             assert.ok(taken.status < 300, `${taken.status} ${taken.text}`);
