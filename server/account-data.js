@@ -14,6 +14,8 @@
  * - the placement counts learned about their tasks (placement_outcomes, A1): option keys and weights, never text;
  * - their conductor's turns (codes_conductor_messages, C9b) and the approvals it asked them (codes_approvals);
  * - the events Codes sent about them (codes_outbox);
+ * - the free minutes they used on OpenVibe's shared nodes (codes_free_minute_holds, plan new 269): per UTC day, what
+ *   each job held and used, and the one lock row per person that keeps two starts from taking the last minute;
  * - the tasks they queued for their own worker and what it reported (codes_bridge_tasks, plan new 268), with the
  *   answers kept for the worker's retries (codes_bridge_requests): never a claim;
  * - telemetry samples that name them: the SDK covers telemetry_samples itself (telemetry.json, then subject NULL).
@@ -34,7 +36,7 @@ const TASK_ROWS_MAX = 20000;
 const TABLES = [
     {
         table: 'run_tasks', subject: 'subject', file: 'run-tasks.json', order: 'created_at',
-        columns: ['id', 'project_id', 'job_id', 'repo', 'ref', 'prompt', 'agent', 'push', 'pull_request', 'state', 'result', 'error', 'started_at', 'finished_at', 'created_at', 'updated_at', 'machine', 'pin', 'model_plan', 'plan_source', 'preset', 'role_runs'],
+        columns: ['id', 'project_id', 'job_id', 'repo', 'ref', 'prompt', 'agent', 'push', 'pull_request', 'state', 'result', 'error', 'started_at', 'finished_at', 'created_at', 'updated_at', 'machine', 'pin', 'model_plan', 'plan_source', 'preset', 'role_runs', 'pinned_at', 'archived_at'],
         // Erased by extraErase below, after the rows that point at these task ids (the SDK deletes the table's rows
         // before calling it, so a default delete here would lose the ids first).
         erase: { keep: 'erased with its task-keyed rows by the service extraErase' },
@@ -73,6 +75,8 @@ const TABLES = [
     { table: 'codes_machine_fleet', subject: 'subject', file: 'fleet.json', order: 'machine', columns: ['machine', 'node_id', 'name', 'agent', 'installed', 'signed_in', 'windows', 'online', 'reported_at', 'updated_at'] },
     // The token itself is never stored; its jti is an internal handle and stays out of the export.
     { table: 'codes_run_tokens', subject: 'subject', file: 'run-tokens.json', order: 'created_at', columns: ['id', 'task_id', 'attempt_id', 'provider', 'expires_at', 'created_at'] },
+    // Hosted coding jobs (plan 271): the budget, where it ran and what was billed. The jtis (tokens) stay out, as above.
+    { table: 'codes_hosted_jobs', subject: 'subject', file: 'hosted-jobs.json', order: 'created_at', columns: ['id', 'project_id', 'job_id', 'agent', 'budget_usd', 'budget_minutes', 'state', 'hosted', 'stop_requested_at', 'spent_usd', 'spent_tokens', 'run_seconds', 'verdict', 'final', 'receipt_version', 'created_at', 'settled_at'] },
     { table: 'codes_outbox', subject: 'subject', file: 'events-sent.json', order: 'created_at', columns: ['event_id', 'topic', 'created_at', 'published_at'] },
     // The OpenVibe Git link: which forge account, and since when. The sealed tokens never leave; erased with the rest.
     { table: 'codes_forge_links', subject: 'subject', file: 'openvibe-git-link.json', order: 'created_at', columns: ['forge_user', 'expires_at', 'created_at', 'updated_at'] },
@@ -89,6 +93,13 @@ const TABLES = [
         erase: { keep: 'deleted in extraErase with its versions, assignments and share rows' },
     },
     { table: 'codes_skill_assignments', subject: 'subject', file: 'skill-assignments.json', order: 'created_at', columns: ['skill_id', 'project', 'created_at'] },
+    // Free minutes on shared nodes (plan new 269, domain/free-minutes.js): per UTC day, what each of the person's jobs
+    // held and used. Theirs to take and to erase; the Run idempotency key, the job id and the shared node's device id
+    // are internal handles and stay out of the export. A hold still open when the account is erased goes with it.
+    { table: 'codes_free_minute_holds', subject: 'subject', file: 'free-minutes.json', order: 'created_at', columns: ['id', 'day', 'task_id', 'held_ms', 'used_ms', 'state', 'created_at', 'started_at', 'settled_at'] },
+    // The one row per person a hold locks so two starts never both take the last minute: nothing but the id, so it is
+    // not exported, and it is erased with them.
+    { table: 'codes_free_minute_people', subject: 'subject', file: null },
     // The task bridge (plan new 268): the tasks a person queued for their own worker, with what the worker reported,
     // and the answers kept for the worker's retries (never a claim: only its hash is on the task, and it stays out).
     // Both leave with the person and are erased with them.
