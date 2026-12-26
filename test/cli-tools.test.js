@@ -120,6 +120,103 @@ function fake() {
         delete process.env.OPENVIBE_TOOLS_TOKEN;
     });
 
+    await check('run mtl_…: straight at POST /api/v1/made-tools/:id/run as you, sent once, never MCP; no answer is not done', async () => {
+        const ID = 'mtl_01JCZ3NDEKTSV4RRFFQ69G5FA1';
+        const calls = [];
+        let answer = null;
+        const reply = (status, body, type = 'application/json') => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': type } });
+        const fetchImpl = async (url, init = {}) => {
+            const u = new URL(url);
+            calls.push({ path: u.pathname, method: init.method, auth: (init.headers || {}).Authorization || null, body: init.body ? JSON.parse(init.body) : null });
+            // A server that never answers; the open timer stands in for the socket that keeps a real request alive.
+            if (answer === 'hang') return new Promise((_, reject) => { const alive = setInterval(() => {}, 1000); init.signal.addEventListener('abort', () => { clearInterval(alive); reject(init.signal.reason); }); });
+            return answer();
+        };
+        const run = async (args, extra = {}) => { const lines = []; const code = await tools(['run', ...args], { out: (s) => lines.push(s), fetchImpl, ...extra }); return { code, text: lines.join('\n') }; };
+        delete process.env.OPENVIBE_TOOLS_TOKEN; delete process.env.OPENVIBE_TOKEN;
+
+        answer = () => reply(200, { state: 'succeeded', tool: ID, result: { data: { actions: ['send notes'] } }, model: 'deepseek-v4', took_ms: 812 });
+        let r = await run([ID, 'note=hi']);
+        assert.deepStrictEqual([r.code, calls.length], [1, 0], 'signed out: refused here, nothing sent (no MCP fallback)');
+        assert.match(r.text, /Sign in first/);
+
+        process.env.OPENVIBE_TOOLS_TOKEN = 'tok-ada';
+        r = await run([ID, 'note=hi', 'people=2']);
+        assert.strictEqual(r.code, 0);
+        assert.deepStrictEqual(calls, [{ path: `/api/v1/made-tools/${ID}/run`, method: 'POST', auth: 'Bearer tok-ada', body: { input: { note: 'hi', people: 2 } } }], 'one POST to its own address, as you');
+        assert.match(r.text, /"actions": \[\n\s+"send notes"/, 'the data, pretty');
+        r = await run([ID, '--json']);
+        assert.deepStrictEqual(JSON.parse(r.text), { ok: true, result: { actions: ['send notes'] }, model: 'deepseek-v4', took_ms: 812 });
+        answer = () => reply(200, { state: 'succeeded', tool: ID, result: { text: 'Done.' } });
+        assert.strictEqual((await run([ID])).text, 'Done.');
+
+        answer = () => reply(200, { state: 'failed', tool: ID, error: { code: 'tools.made.bad_answer', detail: 'The model\'s answer did not match the tool\'s output schema' } });
+        r = await run([ID, '--json']);
+        assert.deepStrictEqual([r.code, JSON.parse(r.text).ok, JSON.parse(r.text).error.code], [1, false, 'tools.made.bad_answer'], 'a failed run exits 1 with Tools\' code');
+
+        answer = () => reply(422, { code: 'tools.input.invalid', detail: 'The input does not match the tool\'s input schema', errors: [{ pointer: '/people', message: 'must be number' }] }, 'application/problem+json');
+        r = await run([ID, 'people=two']);
+        assert.strictEqual(r.code, 1);
+        assert.match(r.text, /does not match the tool's input schema\n {4}\/people must be number/, 'which field, in Tools\' words');
+        r = await run([ID, 'people=two', '--json']);
+        assert.deepStrictEqual(JSON.parse(r.text).error, { code: 'tools.input.invalid', message: 'The input does not match the tool\'s input schema', errors: [{ pointer: '/people', message: 'must be number' }] });
+
+        for (const odd of [() => reply(200, '<html>gateway</html>', 'text/html'), () => reply(200, {}), () => reply(200, { state: 'cancelled' })]) {
+            answer = odd;
+            r = await run([ID]);
+            assert.strictEqual(r.code, 1, 'an answer that is not a run result is not a success');
+            assert.match(r.text, /^failed: openvibe\.tools answered without a run result$/);
+        }
+
+        calls.length = 0;
+        answer = 'hang';
+        r = await run([ID, 'note=hi'], { timeoutMs: 50 });
+        assert.deepStrictEqual([r.code, calls.length], [1, 1], 'no answer in time: sent once, not again');
+        assert.match(r.text, /did not answer in time; the run may still have gone ahead \(and been paid\), so check before you run it again/);
+
+        calls.length = 0;
+        answer = () => reply(404, {});
+        await run(['mtl_lowercase', 'x=1']);
+        assert.strictEqual(calls[0].path, '/mcp', 'only a real mtl_ id leaves the MCP path');
+        delete process.env.OPENVIBE_TOOLS_TOKEN;
+    });
+
+    await check('run mtl_…: a 5xx (the proxy\'s 504, a 502 in a restart) warns the run may have gone ahead; a read-only delegated key stays on /mcp, where its scope is read', async () => {
+        const ID = 'mtl_01JCZ3NDEKTSV4RRFFQ69G5FA1';
+        const calls = [];
+        let answer = null;
+        const fetchImpl = async (url, init = {}) => { calls.push(new URL(url).pathname); return answer(); };
+        const run = async (args) => { const lines = []; const code = await tools(['run', ...args], { out: (s) => lines.push(s), fetchImpl }); return { code, text: lines.join('\n') }; };
+        process.env.OPENVIBE_TOOLS_TOKEN = 'tok-ada';
+
+        // nginx's /api/ location gives up at 60 s, the model may take 75: its page, not Tools' words.
+        answer = () => new Response('<html><center>504 Gateway Time-out</center></html>', { status: 504, headers: { 'content-type': 'text/html' } });
+        let r = await run([ID, 'note=hi']);
+        assert.deepStrictEqual([r.code, calls.length], [1, 1], 'sent once');
+        assert.match(r.text, /answered 504; the run may still have gone ahead \(and been paid\), so check before you run it again/);
+        answer = () => new Response('<html>502 Bad Gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } });
+        r = await run([ID, '--json']);
+        assert.strictEqual(JSON.parse(r.text).error.code, 'tools.run.unknown', 'not a plain tools.failed');
+        assert.match(JSON.parse(r.text).error.message, /may still have gone ahead/);
+        answer = () => new Response(JSON.stringify({ code: 'tools.made.failed', detail: 'Something went wrong with that tool' }), { status: 500, headers: { 'content-type': 'application/problem+json' } });
+        r = await run([ID, '--json']);
+        assert.deepStrictEqual([JSON.parse(r.text).error.code, /may still have gone ahead/.test(JSON.parse(r.text).error.message)], ['tools.made.failed', true], 'Tools\' own 5xx keeps its code, with the warning');
+        answer = () => new Response(JSON.stringify({ code: 'tools.made.not_found', detail: 'No tool has that id' }), { status: 404, headers: { 'content-type': 'application/problem+json' } });
+        r = await run([ID]);
+        assert.strictEqual(r.text, 'openvibe-codes tools: No tool has that id', 'a refusal before any run stays plain');
+
+        // An Apps-page key Connect turned into a delegated token (openvibe-sdk auth/delegated.js), granted reading only:
+        // Tools' made-tool run route does not read its scope, /mcp does, so the run goes there and is refused.
+        const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+        process.env.OPENVIBE_TOOLS_TOKEN = `${b64({ alg: 'RS256', typ: 'JWT' })}.${b64({ subject_id: 'usr_01JCZ3NDEKTSV4RRFFQ69G5FA1', typ: 'delegated', svc: ['tools'], act: { sub: 'ck_abc' }, scope: 'read', aud: ['openvibe.tools'] })}.sig`;
+        calls.length = 0;
+        answer = () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { isError: true, content: [{ type: 'text', text: 'This key may only read in OpenVibe Tools' }] } }), { status: 200 });
+        r = await run([ID, 'note=hi']);
+        assert.deepStrictEqual(calls, ['/mcp'], 'never the made-tool run route');
+        assert.deepStrictEqual([r.code, r.text], [1, 'failed: This key may only read in OpenVibe Tools']);
+        delete process.env.OPENVIBE_TOOLS_TOKEN;
+    });
+
     await check('help and an unknown command', async () => {
         const lines = [];
         assert.strictEqual(await tools([], { out: (s) => lines.push(s) }), 0);
