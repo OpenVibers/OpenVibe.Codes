@@ -25,6 +25,7 @@ const kit = require('openvibe-shared/kit');
 const thread = require('openvibe-shared/thread');
 const { readiness, optionAttrs } = require('../domain/readiness');
 const start = require('./start');
+const machineChoice = require('../domain/machine-choice');
 const { formBody } = require('./upload');
 const { bridgePageOn } = require('./bridge-page');
 
@@ -639,10 +640,11 @@ function createChatRoutes(ctx) {
     r.get('/', async (req, res, next) => {
         if (!viewer(req)) return next();
         const settings = await userSettings.get(req.viewer.subject).catch(() => ({}));
-        const [repos, mine, compute] = await Promise.all([
+        const [repos, mine, compute, reported] = await Promise.all([
             github ? github.recent(req.viewer.subject, 6).catch(() => []) : [],
             machinesFor(req),
             computeFor(req),
+            fleet ? fleet.latest(req.viewer.subject).catch(() => null) : null,
         ]);
         const asked = String(req.query.repo || '');
         // A repository shows by its name (owner/name), not a cut-off URL; the server reads either.
@@ -679,9 +681,17 @@ function createChatRoutes(ctx) {
         const repoPick = `<label class="ch-pick ch-pick-repo ch-for-code" title="Repository"><span class="ch-sr">Repository: owner/name or any Git URL</span>${ico('repo')}<input name="repo" type="text" inputmode="url" spellcheck="false" autocapitalize="off" value="${esc(repo)}" placeholder="owner/name or any Git URL" autocomplete="off" data-ch-repo data-ov-combo="/api/v1/me/repos" data-ov-combo-create="/api/v1/repos"></label>`;
         const ready = await readyFor(req);
         const catalog = await aiModels();
-        const choices = (compute?.candidates || []).map((m) => `<option value="${esc(m.id)}"${m.status !== 'ready' ? ' disabled' : ''}${optionAttrs({ state: m.status === 'ready' ? 'ok' : 'off', badge: m.status === 'ready' ? 'Ready' : 'Unavailable', desc: m.reason || (m.price ? `$${m.price.amount_usd}/${m.price.unit}` : 'No rental fee') })}>${esc(m.name)} · ${m.status === 'ready' ? 'Ready' : esc(m.reason || 'Unavailable')}</option>`).join('');
-        const otherSources = (compute?.sources || []).filter((s) => s.kind !== 'personal').map((s) => `<option value="" disabled>${esc(s.name)} · ${s.status === 'coming_soon' ? 'Coming soon' : esc(s.reason || 'Unavailable')}${s.price ? ` · $${esc(s.price.amount_usd)}/${esc(s.price.unit)}` : ''}</option>`).join('');
-        const runsOnPicker = `<label class="ch-pick ch-for-agents" title="Runs on"><span class="ch-sr">Runs on</span>${ico('machines')}<select name="machine" data-ov-select="bare" data-ov-title="Runs on"><option value="">Auto · your ready Link machine</option>${choices}${otherSources}</select>${ico('chevron', 'ch-caret')}</label>`;
+        // Runs on (plan new 49): with Auto or an agent that does not sign in on a machine, Link's word on each machine;
+        // for an agent that does, each machine says whether it is installed AND signed in there, or why not. OpenVibe's
+        // and shared machines are listed with Link's status and price, never picked. public/js/chat.js shows the
+        // chosen agent's rows; without it every row shows, and POST /chat checks the pair again.
+        const machineOpt = (m, attrs) => `<option value="${esc(m.id)}"${m.ready ? '' : ' disabled'}${attrs}${optionAttrs({ state: m.ready ? 'ok' : 'off', badge: m.ready ? 'Ready' : 'Not ready', desc: m.price || 'No rental fee' })}>${esc(m.name)} · ${m.ready ? 'Ready' : esc(m.reason)}</option>`;
+        const anyAgent = (compute?.candidates || []).map((m) => machineOpt({ id: m.id, name: m.name || m.id, ready: m.status === 'ready', reason: m.reason || 'Unavailable', price: machineChoice.priceWord(m.price) }, ' data-ch-for=""')).join('');
+        const agentList = models.list(harnesses, { cap: 24 }).map((a) => ({ id: a.agent, name: a.name }));
+        const own = machineChoice.ownChoices({ agents: agentList, compute, machines: (reported && reported.machines) || [] });
+        const perAgent = agentList.filter((a) => own.some((m) => m.agent === a.id)).map((a) => `<optgroup label="${esc(`${a.name} · your machines`)}">${own.filter((m) => m.agent === a.id).map((m) => machineOpt(m, ` data-ch-for="${esc(a.id)}"`)).join('')}</optgroup>`).join('');
+        const placeGroup = (place, label) => { const rows = machineChoice.places(compute).filter((x) => x.place === place); return rows.length ? `<optgroup label="${esc(label)}">${rows.map((x) => `<option value="" disabled${optionAttrs({ state: 'off', badge: 'Not ready' })}>${esc(x.name)} · ${esc(x.reason)}${x.price ? ` · ${esc(x.price)}` : ''}</option>`).join('')}</optgroup>` : ''; };
+        const runsOnPicker = `<label class="ch-pick ch-for-agents" title="Runs on"><span class="ch-sr">Runs on</span>${ico('machines')}<select name="machine" data-ch-machine data-ch-agents="${esc(own.map((m) => m.agent).filter((v, k, all) => all.indexOf(v) === k).join(' '))}" data-ov-select="bare" data-ov-title="Runs on"><option value="">Auto · a ready machine of yours</option>${anyAgent ? `<optgroup label="Your Link machines">${anyAgent}</optgroup>` : ''}${perAgent}${placeGroup('openvibe', 'OpenVibe\u2019s machines')}${placeGroup('shared', 'Shared machines')}</select>${ico('chevron', 'ch-caret')}</label>`;
 
         // In the bar: the clip and, for your own code, the repository (the one choice that cannot be guessed). Everything
         // else is behind Options (11-09, the owner: "too many options… hidden under a cog"), and a changed one shows as a chip.
@@ -794,6 +804,9 @@ function createChatRoutes(ctx) {
             const chosen = await machines.pick(token, String(b.machine)).catch(() => null);
             if (!chosen?.ok || !chosen.choice?.id) return back((chosen?.problem && chosen.problem.detail) || 'Link could not check that machine.');
             pin = chosen.choice.id;
+            // The agent must be signed in there now, not only installed (plan new 49): read again right before the start.
+            const ok = await machineChoice.check({ fleet, subject: req.viewer.subject, token, pin, agent, name: agentNames().get(agent) || agent });
+            if (!ok.ok) return back(ok.detail);
         }
         if (targets && targets.length > 1) {
             // One request across several projects: a task for each, each told what the others are, so the parts agree.
