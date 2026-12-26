@@ -167,9 +167,14 @@ async function createSandbox(opts = {}) {
     }
     if (handle) handle.attach(child.pid);
     // The sandbox's pid namespace, from its init (bubblewrap's child): the wipe waits until nothing is left in it.
-    const init = firstChild(child.pid);
-    const ns = init ? nsOf(init) : null;
-    if (ns && ns !== nsOf(process.pid)) sbx._pidns = ns;
+    // The wipe finds it by its number, and the kernel gives a freed number to the next namespace made: an open
+    // descriptor keeps the namespace, so its number, until the wipe is done, and the wipe never finds another sandbox.
+    const init = sbx.state === 'running' ? firstChild(child.pid) : null;
+    let nsFd = null;
+    if (init) { try { nsFd = fs.openSync(`/proc/${init}/ns/pid`, 'r'); } catch { /* gone already */ } }
+    let ns = null;
+    if (nsFd != null) { try { ns = fs.readlinkSync(`/proc/self/fd/${nsFd}`); } catch { /* unknown: no straggler search */ } }
+    if (ns && ns !== nsOf(process.pid)) { sbx._pidns = ns; sbx._pidnsFd = nsFd; } else if (nsFd != null) fs.closeSync(nsFd);
     return sbx;
 }
 
@@ -325,6 +330,7 @@ class Sandbox {
                 }
                 if (leftover.length) this.log.error(`[sandbox] ${this.id}: ${leftover.length} process(es) outlived the wipe`);
             }
+            if (this._pidnsFd != null) { try { fs.closeSync(this._pidnsFd); } catch { /* closed */ } this._pidnsFd = null; }
             for (const p of this._pending.values()) p.reject(new Error(`the sandbox was wiped (${reason})`));
             this._pending.clear();
             try { await this._cleanup(); } catch (err) { this.log.error('[sandbox] cleanup:', err.message); }
