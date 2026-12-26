@@ -102,6 +102,12 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, errors
         }
         return parts.join('\n').trim();
     }
+    /** What the person typed: the text blocks only. An attached resource's contents and a link's address are the
+     *  agent's material, not the person's words, so they never select a repository skill. */
+    function spokenText(blocks) {
+        return (Array.isArray(blocks) ? blocks : []).filter((b) => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string')
+            .map((b) => b.text).join('\n').trim();
+    }
 
     async function prompt(s, params) {
         const text = promptText(params.prompt);
@@ -118,7 +124,9 @@ function acp({ argv = [], input = process.stdin, output = process.stdout, errors
         let run;
         try {
             run = harness.run({
-                prompt: `${earlier}${text}`, task: same ? 'resume' : 'edit', agent: same ? prev.agent : s.agent, model: s.model,
+                // The skills brief is matched against the person's typed words only: not the transcript of earlier turns,
+                // not an attached file or link; a hand-off to the next agent carries the brief made from them, unchanged.
+                prompt: `${earlier}${text}`, briefText: spokenText(params.prompt), task: same ? 'resume' : 'edit', agent: same ? prev.agent : s.agent, model: s.model,
                 cwd: s.cwd, resume: same ? prev.session_id : null, permission: s.permission, handoff: !same && !s.agent, signal: controller.signal,
             });
         } catch (err) { s.controller = null; throw err; }

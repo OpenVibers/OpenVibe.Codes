@@ -25,6 +25,7 @@ const cli = require('./adapters/cli');
 const { apiAgent } = require('./adapters/api');
 const acp = require('./adapters/acp');
 const ev = require('./events');
+const skillsLib = require('../engine/skills');
 const { createStore } = require('./sessions');
 const { onIteratorClose, within, cleanupError, CLEANUP_TIMEOUT_MS } = require('./process');
 
@@ -293,7 +294,7 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
         return decision;
     }
 
-    function run({ prompt, task = 'edit', agent = null, model = null, effort = null, advisor = null, cwd = process.cwd(), permission = 'edit', resume = null, handoff = true, maxAttempts = 3, stallMs = 10 * 60_000, timeoutMs, maxTurns, requirements = {}, signal, adapterOptions = null, sandboxed = false } = {}) {
+    function run({ prompt, task = 'edit', agent = null, model = null, effort = null, advisor = null, cwd = process.cwd(), permission = 'edit', resume = null, handoff = true, maxAttempts = 3, stallMs = 10 * 60_000, timeoutMs, maxTurns, requirements = {}, signal, adapterOptions = null, sandboxed = false, skills = null, briefApplied = false, briefText = null } = {}) {
         if (!prompt || !String(prompt).trim()) throw new Error('a run needs a prompt');
         if (!['read', 'edit', 'full'].includes(permission)) throw new Error('permission is read, edit or full');
         const runId = store.newRunId();
@@ -307,10 +308,25 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
         let final = null;
         const summary = () => ({ run_id: runId, prompt: ev.clip(prompt, 500), cwd, task, permission, attempts, result: final, started_at: attempts[0] ? attempts[0].started_at : null });
 
+        // The repository's own skills (the server job path's agentPrompt, harness/job.js): metadata always in
+        // the prompt, a triggered body in full — for local runs too, so a harness gets the same brief either way.
+        // Off unless the run asks (skills: true) or CODES_SKILLS_LOADER is on; an unreadable folder never fails the run.
+        // Structured skills state, never inferred from prompt text: explicit skills:false always wins over the
+        // environment; briefApplied marks a prompt a caller already briefed (the server job path); briefText is
+        // the person's original words to match against when the prompt also carries generated text (transcripts,
+        // handoffs). Applied once here, then carried in firstPrompt across attempts and fallbacks.
+        const skillsOn = !briefApplied && (skills === true || (skills == null && /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || ''))));
+        let firstPrompt = String(prompt);
+        if (skillsOn) {
+            try {
+                const loaded = skillsLib.brief(skillsLib.index(cwd).skills, { prompt: briefText != null ? String(briefText) : firstPrompt, root: cwd });
+                if (loaded.block) firstPrompt = `${firstPrompt}\n\n${loaded.block}`;
+            } catch { /* an unreadable skills folder never fails the task */ }
+        }
         const iterator = (async function* events() {
             try {
                 const tried = [];
-                let nextPrompt = String(prompt);
+                let nextPrompt = firstPrompt;
                 for (let attempt = 1; attempt <= Math.max(1, maxAttempts); attempt++) {
                     if (controller.signal.aborted) { final = stopResult(); yield final; break; }
                     let harnessId;
@@ -417,7 +433,8 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
                     store.appendEvent(runId, final);
                     if (rec.ok || !handoff || controller.signal.aborted || final.tree_stopped === false || attempt >= maxAttempts) { yield final; break; }
                     const why = rec.error || 'it failed';
-                    nextPrompt = handoffNote({ prompt, from: adapter.name, why, tally: t, cwd });
+                    // The handoff carries the briefed first prompt, so a fallback keeps the skills block (once).
+                    nextPrompt = handoffNote({ prompt: firstPrompt, from: adapter.name, why, tally: t, cwd });
                     const note = { type: 'system', subtype: 'handoff', from: harnessId, reason: why, attempt: attempt + 1 };
                     store.appendEvent(runId, note);
                     yield note;

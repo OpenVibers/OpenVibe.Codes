@@ -60,7 +60,7 @@
  *   await bindings.maybeBind(taskRow);            // after a task ends with a PR: idempotent, in-tx safe
  *   await bindings.handleGithubEvent(envelope);   // → { outcome, task_ids, followed_up }
  */
-const { TERMINAL } = require('./run-tasks');
+const { TERMINAL, personWords } = require('./run-tasks');
 const { parseArgs } = require('../../harness/job');
 const { githubRepo } = require('./github');
 
@@ -358,7 +358,11 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         const resume = last && typeof last.session === 'string' && last.session ? last.session : null;
         return parseArgs(JSON.stringify({
             repo: parent.repo, ref: binding.branch,
-            prompt: followupPrompt({ binding, parent, evidence, fixN, automatic }), agent, permission: 'edit',
+            prompt: followupPrompt({ binding, parent, evidence, fixN, automatic }), agent,
+            // The PR's evidence (comments, checks) is not the person's: only the original task's own words select
+            // the repository's skills on the machine.
+            ...(personWords(parent).trim() ? { brief_text: personWords(parent) } : {}),
+            permission: 'edit',
             push: { branch: binding.branch, pull_request: false, update: true }, ...(resume ? { resume } : {}),
         }));
     }

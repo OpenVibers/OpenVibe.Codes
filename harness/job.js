@@ -304,9 +304,13 @@ function parseArgs(raw, env = process.env) {
             no_progress_limit: Number.isInteger(rawGoal.no_progress_limit) ? rawGoal.no_progress_limit : 3,
         } : null;
     const plan = a.plan == null ? null : validatePlan(a.plan);
+    // The person's own words, when the server's prompt also carries text it wrote (a hand-over, the conversation so
+    // far, a goal line, the attached files' paths): the skills brief is matched against these alone.
+    const briefText = typeof a.brief_text === 'string' && a.brief_text.trim() ? a.brief_text.trim().slice(0, MAX_PROMPT) : null;
     const planSource = ['task', 'project', 'account'].includes(a.plan_source) ? a.plan_source : 'task';
     return {
         kind, repo: repo ? repo.toString() : null, ref, prompt, permission, push,
+        ...(briefText ? { brief_text: briefText } : {}),
         // Code mode (2026-11-18, harness/code-mode.js): the agent may run one script for many steps.
         ...(codeModeArg(a) ? { codeMode: codeModeArg(a) } : {}),
         // The task this job is an attempt of, when the server names it: the checkpoint refs carry it.
@@ -324,7 +328,7 @@ function parseArgs(raw, env = process.env) {
         ...(typeof a.knowledge === 'string' && a.knowledge.trim() ? { knowledge: a.knowledge.trim().slice(0, 4000) } : {}),
         // The repository's own skills (Release 2, feat 9): metadata in the prompt, a body only when the task matches.
         // Off unless the job asks (or CODES_SKILLS_LOADER=1): an existing prompt must not grow silently.
-        ...(a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {}),
+        ...(a.skills === false ? { skills: false } : (a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {})),
         // The conversation's work so far (Codes L31 CH4): applied to the clone before the agent starts.
         ...(typeof a.base_patch === 'string' && a.base_patch.trim() && a.base_patch.length <= MAX_PATCH ? { base_patch: a.base_patch } : {}),
         // W1-R01: the receipt an earlier, unfinished attempt of the same task left (restored only if it verifies).
@@ -975,20 +979,28 @@ async function pushBranch(dir, job, { env, fetchImpl, base }) {
     return out;
 }
 
+/** The text a job's skills are matched against: the person's own words, never what was appended to them. */
+function personText(job) {
+    return typeof job.brief_text === 'string' && job.brief_text ? job.brief_text : String(job.prompt || '');
+}
+
 /**
  * The prompt the agent gets: the knowledge block the server recalled (when there is one), the person's brief, and — for
  * a code task — the one line that lets the next run learn from this one. Every adapter takes the prompt as its brief,
  * so this is the same for a CLI harness and an API model.
  */
-function agentPrompt(job, cwd = null) {
+function agentPrompt(job, cwd = null, { skipSkills = false } = {}) {
     const parts = [];
     if (job.knowledge) parts.push(job.knowledge);
     parts.push(job.prompt);
     // Skills live in the checkout; discovery runs after the clone. A skill body is loaded only when the task names
-    // the skill or matches its when-to-use words, and references stay files the agent opens itself.
-    if (job.skills && cwd) {
+    // the skill or matches its when-to-use words, and references stay files the agent opens itself. This is the one
+    // place a server job's prompt gets the brief, matched against the person's own words (personText: the server's
+    // brief_text, or the prompt as the job received it, before runJob appended the map and the attached files);
+    // plan jobs defer it to their build/repair steps (skipSkills + runModelPlan's briefBlock).
+    if (job.skills && cwd && !skipSkills && job.kind !== 'conductor') {
         try {
-            const loaded = skills.brief(skills.index(cwd).skills, { prompt: job.prompt, root: cwd });
+            const loaded = skills.brief(skills.index(cwd).skills, { prompt: personText(job), root: cwd });
             if (loaded.block) parts.push(loaded.block);
         } catch { /* an unreadable skills folder never fails the task */ }
     }
@@ -1040,6 +1052,9 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
     let job;
     try {
         job = parseArgs(input, env);
+        // The person's words are fixed here, before the map, the attached files' list or anything else is appended
+        // to job.prompt: the skills brief (ordinary, resumed and planned jobs alike) is matched against them only.
+        job = { ...job, brief_text: personText(job) };
     } catch (e) {
         const doc = { protocol: JOB_PROTOCOL, ok: false, error: e.message };
         say({ t: 'note', text: e.message });
@@ -1296,8 +1311,15 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
         const run = job.plan ? {
             runId: job.taskId || 'plan',
             async *[Symbol.asyncIterator]() {
+                // Plans: the brief is matched once against the person's original text and handed to the plan
+                // runner, which adds it to build/repair steps only — verifier and review steps never receive it,
+                // and no step re-matches it against text that already contains the block.
+                let briefBlock = '';
+                if (job.skills && job.kind !== 'conductor') {
+                    try { briefBlock = skills.brief(skills.index(work).skills, { prompt: personText(job), root: work }).block || ''; } catch { briefBlock = ''; }
+                }
                 yield await runModelPlan({
-                    plan: job.plan, task: agentPrompt(job, work), harness, cwd: work,
+                    plan: job.plan, task: agentPrompt(job, work, { skipSkills: true }), briefBlock, harness, cwd: work,
                     diff: async () => (await changes(work, startedAt)).patch,
                     say, compact, permission: job.permission, sandboxed: !!env.OPENVIBE_JOB_ID,
                 });
@@ -1311,7 +1333,9 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
             // edits-only mode take an "edit" task unattended (harness/index.js unfitFor).
             sandboxed: !!env.OPENVIBE_JOB_ID,
             // A task carried on in the same conversation resumes its session (RESUME in the environment, or the job's
-            // own resume field).
+            // own resume field). skills stays off here: agentPrompt already applied the brief when the job opted
+            // in, so conductor/verification jobs reach run() with exactly their own prompt — never a second brief.
+            skills: false,
             resume: job.resume || null,
             ...(adapterOptions ? { adapterOptions } : {}),
         });
