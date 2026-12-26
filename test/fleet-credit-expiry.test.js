@@ -1,7 +1,7 @@
 'use strict';
 /**
  * Promotional credit that expires, stored and shown apart from the plan windows (plan card 59, W3-USAGE-04). A machine
- * reports each agent's `credit_expiry` beside its windows; fleet.refresh keeps it in its own column (migration 0062), the
+ * reports each agent's `credit_expiry` beside its windows; fleet.refresh keeps it in its own column (migration 0067), the
  * spare view and page show it as "expires", never as a meter, and the planner still reads windows only.
  */
 const assert = require('node:assert/strict');
@@ -150,6 +150,28 @@ const inH = (h) => new Date(Date.now() + h * 3600e3).toISOString();
                 [{ name: 'promo', balance: 10, currency: 'USD', expires_at: at }],
                 [{ name: 'promo', balance: 5, currency: 'EUR', expires_at: at }],
             ]).map((c) => `${c.balance} ${c.currency}`).sort(), ['10 USD', '5 EUR']);
+        });
+        await check('a huge balance stays a number when stored and is shown, never Infinity stored as null', async () => {
+            // Review of #824: Math.round(1e308 * 100) / 100 is Infinity, and JSON.stringify(Infinity) is null.
+            const BIG_AT = inH(300);
+            const codex = laptop.fleet.find((e) => e.agent === 'codex');
+            codex.windows = [{ name: 'week', pct: 40, resets_at: inH(120), read_at: new Date().toISOString() }];
+            codex.credit_expiry = [{ name: 'huge', balance: 1e308, currency: 'USD', expires_at: BIG_AT }];
+            const r = await t.get('/api/v1/fleet', { as: ada });
+            assert.equal(r.json().ok, true, `the refresh succeeds: ${JSON.stringify(r.json().problem)}`);
+            const row = await t.ctx.store.db.one('SELECT credit_expiry FROM codes_machine_fleet WHERE subject = $1 AND machine = $2 AND agent = $3', [ada.subject, 'dev_ada_laptop', 'codex']);
+            assert.deepEqual(row.credit_expiry, [{ name: 'huge', balance: 1e308, currency: 'USD', expires_at: BIG_AT }], 'stored as the number read');
+            const spare = await t.get('/api/v1/me/spare', { headers: { authorization: `Bearer ${t.network.userToken(ada)}` } });
+            const huge = spare.json().agents.find((a) => a.agent === 'codex').credit_expiry.find((c) => c.name === 'huge');
+            assert.equal(huge.balance, 1e308, 'the view keeps it');
+            const page = await t.get('/settings/spare', { as: ada });
+            assert.match(page.text, /<span>huge<\/span><span>1E308 USD left · expires in /, 'the page shows the balance, short');
+        });
+
+        await check('migration numbers are unique, so the merged tree boots (two 0062 files would stop it)', async () => {
+            const nums = require('fs').readdirSync(require('../server/db').MIGRATIONS).filter((f) => f.endsWith('.sql')).map((f) => f.slice(0, 4));
+            assert.deepEqual(nums.filter((n, i) => nums.indexOf(n) !== i), [], 'no two migrations share a number');
+            assert.ok(require('fs').existsSync(require('path').join(require('../server/db').MIGRATIONS, '0067_fleet_credit_expiry.sql')), 'the credit column is after main\'s last migration');
         });
     } finally {
         await t.close();

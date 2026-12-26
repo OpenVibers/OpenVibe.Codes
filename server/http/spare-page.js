@@ -33,7 +33,9 @@ function meter(a, now) {
     }).join('');
     // Credit that expires is not a plan: no bar and no reset, only what is left and when it is gone.
     const credits = (a.credit_expiry || []).map((c) => {
-        const left = c.balance == null ? '' : `${Number(c.balance).toLocaleString('en', { maximumFractionDigits: 2 })}${c.currency ? ` ${c.currency}` : ''} left · `;
+        // A balance too large to write out (a 1e308 grant would be 411 digits) is written as 1E308, so the line still fits.
+        const amount = Number(c.balance);
+        const left = c.balance == null ? '' : `${amount.toLocaleString('en', { maximumFractionDigits: 2, ...(amount >= 1e15 ? { notation: 'scientific' } : {}) })}${c.currency ? ` ${c.currency}` : ''} left · `;
         return `<li class="sp-wline"><span>${esc(c.name)}</span><span>${esc(left)}expires ${esc(inWords(c.expires_at, now))}</span></li>`;
     }).join('');
     const creditList = credits ? `<div class="sp-credits"><p class="c4-hint">Credit, not a plan: it does not reset.</p><ul class="sp-credit-list" aria-label="${esc(`${a.name || a.agent} credit`)}">${credits}</ul></div>` : '';

@@ -81,12 +81,16 @@ function isoOf(v) {
     return new Date(ms).toISOString();
 }
 
-/** A balance: a number or a numeric string, zero or more; anything else (false, '', [], 'n/a') is unknown, never 0. */
+/** A balance: a number or a numeric string, zero or more; anything else (false, '', [], 'n/a') is unknown, never 0.
+ *  Rounded to cents, unless that would overflow (n * 100 past what a number holds, e.g. 1e308): such a balance has no
+ *  cents to round and stays as read, so a finite balance never turns into Infinity (which JSON stores as null). */
 function balanceOf(v) {
     let n = NaN;
     if (typeof v === 'number') n = v;
     else if (typeof v === 'string' && /^\s*\d+(?:\.\d+)?\s*$/.test(v)) n = Number(v);
-    return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+    if (!Number.isFinite(n) || n < 0) return null;
+    const cents = Math.round(n * 100) / 100;
+    return Number.isFinite(cents) ? cents : n;
 }
 
 function isCreditExpiry(item) {
