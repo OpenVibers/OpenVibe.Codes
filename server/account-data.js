@@ -151,8 +151,10 @@ const TASK_KEYED = [
 // The others have no such key (task_id is a plain column), so what covers them is this module's own extraExport and
 // extraErase, which find their rows through run_tasks.subject: they are named in `tables` as rows the service
 // handles, never as task-keyed by name alone (the stricter openvibe-sdk uncovered() refuses a bare taskKeyed name).
+// Since openvibe-sdk 0.254 a handled table also says which column that code goes by, { table, handles }: here task_id,
+// the column extraExport joins on and extraErase deletes by (a bare name is refused as well).
 const COVERAGE = Object.freeze({
-    tables: [...TABLES, ...TASK_KEYED.filter((k) => !k.parent).map((k) => k.table)],
+    tables: [...TABLES, ...TASK_KEYED.filter((k) => !k.parent).map((k) => ({ table: k.table, handles: ['task_id'] }))],
     taskKeyed: TASK_KEYED.filter((k) => k.parent).map(({ table, key, parent }) => ({ table, key, parent })),
 });
 

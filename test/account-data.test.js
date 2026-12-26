@@ -144,7 +144,7 @@ async function startNetworkStub() {
             // Every task-keyed table is either a proven child or named as rows this service's own export and erase
             // handle; none is left as a bare task-keyed name, and none is both.
             const linked = new Set(COVERAGE.taskKeyed.map((l) => l.table));
-            const handled = new Set(COVERAGE.tables.filter((t) => typeof t === 'string'));
+            const handled = new Set(COVERAGE.tables.filter((t) => t.handles).map((t) => t.table));
             for (const k of TASK_KEYED) {
                 assert.ok(linked.has(k.table) !== handled.has(k.table), `${k.table}: a proven child or service-handled, exactly one`);
                 assert.strictEqual(linked.has(k.table), Boolean(k.key && k.parent), `${k.table}: declared a child only with key and parent`);
