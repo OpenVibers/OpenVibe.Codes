@@ -15,6 +15,8 @@ const { createMedia } = require('../server/media');
     const downloads = [];
     let busy = 0;          // answer this many downloads with 429
     let missing = new Set();
+    let broken = [];       // the next downloads answer this way: 'cut' (the answer stops halfway), 'stall' (headers, then
+                           // nothing), 'page' (200 with an HTML page)
     const tokenAsks = [];
     let tokenAnswer = 'ok';  // Network's token endpoint: 'ok', '503', 'drop' or 'bad' (a refused client)
     let reject401 = 0;       // answer this many downloads with 401 (Codes' token no longer taken)
@@ -31,6 +33,10 @@ const { createMedia } = require('../server/media');
         const m = /^\/api\/v2\/codes\/objects\/([^/]+)\/download$/.exec(u.pathname);
         if (req.method !== 'GET' || !m) { res.writeHead(404); return res.end(); }
         downloads.push({ id: m[1], ttl: u.searchParams.get('ttl'), subject: req.headers['x-ov-subject'] });
+        const how = broken.shift();
+        if (how === 'cut') { res.writeHead(200, { 'content-type': 'application/json', 'content-length': '400' }); res.write('{"url":"https://openvibe.me'); return setImmediate(() => req.socket.destroy()); }
+        if (how === 'stall') { res.writeHead(200, { 'content-type': 'application/json', 'content-length': '400' }); return res.write('{'); }
+        if (how === 'page') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<html><body>Please sign in</body></html>'); }
         setTimeout(() => {
             if (reject401 > 0) {
                 reject401--;
@@ -54,7 +60,7 @@ const { createMedia } = require('../server/media');
     const config = { media: { url: `http://127.0.0.1:${server.address().port}`, app: 'codes', ttl: 600 } };
     const tokens = { authHeaders: async () => ({ authorization: 'Bearer svc' }) };
     const fresh = () => createMedia({ config, tokens, now: () => clock });
-    const reset = () => { downloads.length = 0; busy = 0; missing = new Set(); tokenAsks.length = 0; tokenAnswer = 'ok'; reject401 = 0; };
+    const reset = () => { downloads.length = 0; busy = 0; missing = new Set(); tokenAsks.length = 0; tokenAnswer = 'ok'; reject401 = 0; broken = []; };
     // The real token client (openvibe-sdk/auth), asking the fake Network on the same server for Codes' Media token.
     const withNetwork = () => createMedia({
         config: { ...config, oauth: { clientId: 'codes', clientSecret: 'test-secret' }, networkInternalUrl: config.media.url },
@@ -123,6 +129,47 @@ const { createMedia } = require('../server/media');
         assert.strictEqual(downloads.length, 3, 'a 404 does not hold back the next lookup');
     });
 
+    await check('an answer cut off halfway is Media busy, not a missing picture', async () => {
+        reset();
+        const media = fresh();
+        broken = ['cut'];
+        const [a] = await media.signAttachments([{ media: 'obj_a', name: 'a.png' }], 'sub_ada');
+        assert.ok(a, 'the picture stays on its line');
+        assert.strictEqual(a.busy, true, 'marked busy');
+        assert.strictEqual(a.url, '');
+        clock += a.retry_after * 1000;
+        assert.ok((await media.signed('obj_a', 'sub_ada')).url.startsWith('https://openvibe.media/o/'), 'signed once Media answers');
+    });
+
+    await check('a success that is not JSON says nothing about the object: busy, not missing', async () => {
+        reset();
+        const media = fresh();
+        broken = ['page'];
+        const [a] = await media.signAttachments([{ media: 'obj_a', name: 'a.png' }], 'sub_ada');
+        assert.ok(a && a.busy === true && a.url === '', 'the picture stays, marked busy');
+    });
+
+    await check('headers then nothing: the time limit covers the body, and the readers sharing the lookup are freed', async () => {
+        reset();
+        const media = createMedia({ config, tokens, now: () => clock, timeoutMs: 150 });
+        broken = ['stall'];
+        const ended = Symbol('still waiting');
+        let hold;
+        const guard = new Promise((ok) => { hold = setTimeout(() => ok(ended), 5000); });
+        const both = Promise.all([
+            media.signAttachments([{ media: 'obj_a', name: 'a.png' }], 'sub_ada'),
+            media.signAttachments([{ media: 'obj_a', name: 'a.png' }], 'sub_ada'),
+        ]);
+        const got = await Promise.race([both, guard]);
+        clearTimeout(hold);
+        assert.notStrictEqual(got, ended, 'the reads end at the time limit, not when the connection gives up');
+        assert.strictEqual(downloads.length, 1, 'the two readers shared one lookup');
+        for (const [a] of got) assert.ok(a && a.busy === true && a.url === '', 'each reader keeps the picture, marked busy');
+        clock += got[0][0].retry_after * 1000;
+        assert.ok((await media.signed('obj_a', 'sub_ada')).url.startsWith('https://openvibe.media/o/'), 'the next lookup is not stuck behind the stalled one');
+    });
+
+
     for (const [how, what] of [['503', 'answers 503'], ['drop', 'drops the connection']]) {
         await check(`Network ${what} for Codes' Media token: the pictures are busy, not missing, and Network is not asked again meanwhile`, async () => {
             reset();
@@ -168,6 +215,7 @@ const { createMedia } = require('../server/media');
         assert.strictEqual(downloads.length, 4, 'and never more than one ask again');
     });
 
+    server.closeAllConnections();
     await new Promise((r) => server.close(r));
     done();
 })().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
