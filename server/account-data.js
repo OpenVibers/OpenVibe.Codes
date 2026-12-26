@@ -79,7 +79,7 @@ const TABLES = [
     { table: 'placement_outcomes', subject: 'person_id', file: 'placement-outcomes.json', order: 'updated_at', columns: ['person_id', 'option_key', 'step_kind', 'ok_w', 'n_w', 'updated_at'] },
     // What each of the person's machines reported with its heartbeat (Codes C9c): labels, numbers and times only, no
     // key, token or account name. Theirs to export and to erase.
-    { table: 'codes_machine_fleet', subject: 'subject', file: 'fleet.json', order: 'machine', columns: ['machine', 'node_id', 'name', 'agent', 'installed', 'signed_in', 'windows', 'online', 'reported_at', 'updated_at'] },
+    { table: 'codes_machine_fleet', subject: 'subject', file: 'fleet.json', order: 'machine', columns: ['machine', 'node_id', 'name', 'agent', 'installed', 'signed_in', 'windows', 'credit_expiry', 'online', 'reported_at', 'updated_at'] },
     // The last job the person's tasks finished on each of their machines, per agent (Codes plan 49): ids, state and
     // times only. Theirs to export. Erased in extraErase right after their tasks: a job ending at the same moment
     // reads its task FOR SHARE, so it either finds no task or its row is already there to erase.
@@ -158,10 +158,11 @@ const TASK_KEYED = [
 // What uncovered() is told about these rows (plan W3-RIGHTS-01). A table counts as a task child only where the
 // schema proves it: an entry with key and parent names a foreign key to an owned table declared ON DELETE CASCADE.
 // The others have no such key (task_id is a plain column), so what covers them is this module's own extraExport and
-// extraErase, which find their rows through run_tasks.subject: they are named in `tables` as rows the service
-// handles, never as task-keyed by name alone (the stricter openvibe-sdk uncovered() refuses a bare taskKeyed name).
+// extraErase, which find their rows through run_tasks.subject and go by task_id: they are named in `tables` as rows
+// the service handles, with the column its erase goes by ({ table, handles: ['task_id'] }), never by name alone
+// (openvibe-sdk 0.256 uncovered() refuses a bare name in `tables` as in `taskKeyed`).
 const COVERAGE = Object.freeze({
-    tables: [...TABLES, ...TASK_KEYED.filter((k) => !k.parent).map((k) => k.table)],
+    tables: [...TABLES, ...TASK_KEYED.filter((k) => !k.parent).map((k) => ({ table: k.table, handles: ['task_id'] }))],
     taskKeyed: TASK_KEYED.filter((k) => k.parent).map(({ table, key, parent }) => ({ table, key, parent })),
 });
 
