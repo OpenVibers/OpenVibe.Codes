@@ -889,6 +889,20 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         return `${base.slice(0, Math.max(0, 16000 - section.length))}${section}`;
     }
 
+    /** Whether start() gives these args the person's model plan (model plans on, none named, not a race or a benchmark). */
+    function planned(args) {
+        return !!(modelPlans?.enabled() && args && !args.plan && !args.race && args.kind !== 'bench');
+    }
+
+    /**
+     * The agent start() runs these args on, before it starts: a model plan (named, or the person's own when model plans
+     * are on) runs openvibe-ai whatever agent was named; otherwise the named agent, or null for the router to pick. A
+     * check made before the start (machine-choice.js check) asks about this agent, not the one the form named.
+     */
+    function agentOf(args = {}) {
+        return args.plan || planned(args) ? 'openvibe-ai' : args.agent || null;
+    }
+
     async function start({ subject, project, args, via = null, key = null, actorRef = null, attachmentIds = [], messageId = null, pin = null, mode = null, prWake = null }) {
         if (pin && !/^dev_[0-9A-HJKMNP-TV-Z]{26}$/.test(pin)) throw new Error('the Link machine id is invalid');
         // Where the request started (the Dock's Code tab, codes.task-summary@1 mode): openvibe or repo. Rows from
@@ -907,11 +921,11 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const turnId = claims.length ? (messageId || store.newId('msg')) : null;
         // A task with no agent named is `auto` (Codes C9c): the router reads the fleet — who is signed in, whose window
         // still has room — and the task is started on the agent it picks. Never a fixed agent, and never an Anthropic one.
-        if (modelPlans?.enabled() && !args.plan && !args.race && args.kind !== 'bench') {
+        if (planned(args)) {
             const selected = await modelPlans.select(subject, project);
             args = { ...args, plan: selected.plan, plan_source: selected.source, preset: selected.preset, model_fallbacks: selected.fallbacks };
         }
-        let agent = args.plan ? 'openvibe-ai' : args.agent || null;
+        let agent = agentOf(args);
         // The person named the agent (not a model plan, not the router): it is theirs, never swapped without them.
         const agentChosen = !args.plan && !!args.agent;
         let model = args.plan ? (args.plan.roles.find((role) => role.role === 'builder')?.model || 'auto') : args.model || null;
@@ -2097,7 +2111,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     return {
-        start, attachWakeJob, rejectWake, wakeRejected, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, cancelTask, stopTask, withdrawBench, failUnsent, proof: taskProof,
+        start, agentOf, attachWakeJob, rejectWake, wakeRejected, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, cancelTask, stopTask, withdrawBench, failUnsent, proof: taskProof,
         latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, attachApprovals, fundTurn, stopHoldsWork,
         freePlacement, freeRelease, freeAfterFailedSubmit, freeAttach, freeAttachKey, freeJobEvent,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },

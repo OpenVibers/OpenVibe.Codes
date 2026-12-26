@@ -112,6 +112,8 @@ never UPDATE a version body.
 - The task bridge's MCP endpoint (`POST /mcp/tasks`, off unless `CODES_TASK_BRIDGE_ENABLED=1`) takes only the
   person's own Network token as a Bearer; a 401 names `/.well-known/oauth-protected-resource/mcp/tasks` (RFC 9728),
   which names Network as the authorization server.
+  While it serves (switched on and with its secret), `/.well-known/mcp.json`, `agent.json`, llms.txt and every
+  Markdown twin name it as Codes' own MCP server, before the network's (`advertise()` in `task-bridge-mcp.js`).
 - A harness says what it supports with `announce_harness` there (`server/domain/bridge-harnesses.js`): anything it
   leaves out is unsupported (resume included), and one harness per person holds the schedule until it or the owner
   lets go, never by time. What it announces is a record, not a grant.
@@ -158,6 +160,12 @@ the pages/llms/openapi, sandbox rules and the contracts. `ov test` runs the same
   the permission levels (`review`/`edit`/`full`) are enforced by the adapters, not by prompt text.
 - **`/run` tasks run on the person's own machine**, not OpenVibe's. A task with no `/run` project is
   `409 codes.no_project`; do not "fix" it by placing work anywhere else.
+- **A picked machine must have the chosen agent signed in, not only installed**: the start form and the Dock's
+  `POST /api/v1/tasks` read the fleet again right before the start ([server/domain/machine-choice.js](server/domain/machine-choice.js));
+  a fleet that cannot be read, or that lists the machine without its fleet, refuses. The agent checked is the one the
+  task runs (`agentOf`: a model plan runs `openvibe-ai`); Muse Code counts as signing in though the Link does not report
+  it. The machine is checked before a scratch repository is made, and the messenger leaves the form in place while it
+  offers per-agent machines. OpenVibe's and shared machines are listed, never picked.
 - **Knowledge is private by default and redacted** before storage; a shared row goes through the
   share gate, never a raw link.
 - **Skills are immutable versions**; a rollback is a new version.

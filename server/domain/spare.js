@@ -13,7 +13,8 @@
  *   plan({ settings, tasks, agents, busy, running, now })   pure: [{ task, agent, window, why }]
  *   createSpare({ store, fleet, harnesses, tasks: runTasks, log, now })
  *     get(subject) / saveSettings(subject, patch, project) / add / update / remove   the list, the person's own
- *     view(subject)    the list, the settings, and per agent its windows and why it would or would not take a task now
+ *     view(subject)    the list, the settings, and per agent its windows, its credits that expire (never a window), and
+ *                      why it would or would not take a task now
  *     tick()           start what may start, settle what ended, and tell the person once per window when a plan is
  *                      about to reset with much left and nothing on the list can use it (a WATCH_TRIGGERED notification:
  *                      the bell on every OpenVibe site); the job runs it every 5 minutes
@@ -278,6 +279,10 @@ function createSpare({ store, fleet = null, harnesses = null, tasks = null, noti
         const meters = agents.map((a) => ({
             agent: a.agent, name: a.name, state: a.state,
             windows: planWindows({ windows: a.shown_windows || a.windows }).map((w) => ({ name: w.name, used_pct: usedOf(w, now()) == null ? null : Math.round(usedOf(w, now())), resets_at: w.resets_at || null, read_at: w.read_at || null })),
+            // Promotional credit that expires (plan card 59), apart from the windows: it never resets, the planner does not
+            // read it, and one already past its expiry is gone, so it is not shown.
+            credit_expiry: (a.credit_expiry || []).filter((c) => c && Date.parse(c.expires_at) > now())
+                .map((c) => ({ name: c.name, balance: c.balance ?? null, currency: c.currency || null, expires_at: c.expires_at })),
             ...(p.agents.find((x) => x.agent === a.agent) || {}),
         }));
         const { project_id: _p, ...publicSettings } = settings;

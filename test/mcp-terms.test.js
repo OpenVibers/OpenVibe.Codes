@@ -10,7 +10,7 @@ const assert = require('assert');
 const http = require('http');
 const { check, done } = require('./helpers/boot');
 const { RUNNERS, TOOLS } = require('../bin/mcp.js');
-const { linkTerms, MAX_TEXT } = require('../server/domain/terms');
+const { linkTerms, MAX_TEXT, MAX_BODY_BYTES, MAX_TERMS } = require('../server/domain/terms');
 
 const TERMS = [
     { id: 'connect', label: 'OpenVibe Connect', aliases: ['Connect'], url: 'https://connect.openvibe.link/', summary: 'Share one port with the people you pick', site: 'connect', kind: 'feature' },
@@ -28,6 +28,16 @@ async function registry(answer) {
     });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     return { url: 'http://127.0.0.1:' + server.address().port, close: () => new Promise((r) => server.close(r)) };
+}
+
+/** A registry stub that answers exactly what the test writes: raw bytes, headers, a delay, a count of the reads. */
+async function rawRegistry(handle) {
+    const seen = { calls: 0 };
+    const server = http.createServer((req, res) => { seen.calls++; handle(req, res, seen); });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    seen.url = 'http://127.0.0.1:' + server.address().port;
+    seen.close = () => new Promise((r) => { server.closeAllConnections(); server.close(r); });
+    return seen;
 }
 
 function answerOf(out) {
@@ -144,6 +154,103 @@ const FILLER = 'The linker keeps one link every sixty words, so a longer text ca
             assert.strictEqual(second.ok, false, JSON.stringify(second));
             assert.strictEqual(second.text, src, 'an expired registry that cannot be read adds no link');
             await flaky.close();
+        });
+
+        await check('a registry reply over the byte limit is refused before it is parsed', async () => {
+            const src = 'We use Connect to reach a machine.';
+            // The production limit: a well-formed registry padded past two megabytes is not used.
+            const padded = JSON.stringify({ version: 'v1', terms: TERMS, pad: 'x'.repeat(MAX_BODY_BYTES) });
+            const big = await rawRegistry((req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(padded); });
+            const refused = await linkTerms({ text: src }, { url: big.url });
+            assert.deepStrictEqual([refused.ok, refused.text, refused.mentions], [false, src, []], JSON.stringify(refused).slice(0, 200));
+            await big.close();
+
+            // An ordinary small limit for the rest of the cases.
+            const LIMIT = 4096;
+            const json = (pad) => JSON.stringify({ version: 'v1', terms: TERMS, pad: 'x'.repeat(pad) });
+            // A declared length over the limit is refused without reading the body.
+            const declaredBody = json(LIMIT);
+            const declared = await rawRegistry((req, res) => {
+                res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(declaredBody) });
+                res.end(declaredBody);
+            });
+            const d = await linkTerms({ text: src }, { url: declared.url, maxBytes: LIMIT });
+            assert.deepStrictEqual([d.ok, d.text], [false, src], 'a declared body over the limit is refused');
+            await declared.close();
+            // A chunked body with no length is cut at the limit as it streams in.
+            const chunked = await rawRegistry((req, res) => {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                const body = json(16 * LIMIT);
+                for (let i = 0; i < body.length; i += 1024) res.write(body.slice(i, i + 1024));
+                res.end();
+            });
+            const c = await linkTerms({ text: src }, { url: chunked.url, maxBytes: LIMIT });
+            assert.deepStrictEqual([c.ok, c.text], [false, src], 'a streamed body over the limit is refused');
+            await chunked.close();
+            // An ordinary reply under the limit is still used.
+            const small = await rawRegistry((req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(json(0)); });
+            const ok = await linkTerms({ text: src }, { url: small.url, maxBytes: LIMIT });
+            assert.strictEqual(ok.ok, true, JSON.stringify(ok));
+            assert.match(ok.text, /\[Connect\]\(https:\/\/connect\.openvibe\.link\/\)/);
+            await small.close();
+        });
+
+        await check('only the first MAX_TERMS registry terms are looked at', async () => {
+            const src = 'We use Connect to reach a machine.';
+            const outsider = (i) => ({ id: 'o' + i, label: 'Outside ' + i, url: 'https://elsewhere.example/' + i });
+            const serve = (terms) => rawRegistry((req, res) => {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ version: 'v1', count: terms.length, terms }));
+            });
+            const crowd = Array.from({ length: MAX_TERMS }, (_, i) => outsider(i));
+            // Past the first ten thousand, a term is never read, even when it is one of ours.
+            const late = await serve([...crowd, TERMS[0]]);
+            const past = await linkTerms({ text: src }, { url: late.url });
+            assert.strictEqual(past.ok, true, JSON.stringify(past).slice(0, 200));
+            assert.deepStrictEqual([past.text, past.mentions], [src, []], 'a term after the first MAX_TERMS is not linked');
+            await late.close();
+            // The registry lists its curated terms first, so those are the ones kept.
+            const early = await serve([TERMS[0], ...crowd]);
+            const kept = await linkTerms({ text: src }, { url: early.url });
+            assert.deepStrictEqual(kept.mentions.map((m) => m.id), ['connect'], 'the first terms are kept and linked');
+            await early.close();
+        });
+
+        await check('a registry reply of the wrong shape leaves the text alone', async () => {
+            const src = 'We use Connect to reach a machine.';
+            for (const body of ['{"terms":[', '[]', 'null', '{"terms":"Connect"}', '']) {
+                const bad = await rawRegistry((req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(body); });
+                const got = await linkTerms({ text: src }, { url: bad.url });
+                assert.deepStrictEqual([got.ok, got.text, got.mentions], [false, src, []], 'for ' + JSON.stringify(body));
+                await bad.close();
+            }
+        });
+
+        await check('a registry reply that starts with a byte order mark is read as res.json() read it', async () => {
+            const src = 'We use Connect to reach a machine.';
+            const body = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify({ version: 'v1', count: TERMS.length, terms: TERMS }))]);
+            const bom = await rawRegistry((req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(body); });
+            const got = await linkTerms({ text: src }, { url: bom.url });
+            assert.strictEqual(got.ok, true, JSON.stringify(got));
+            assert.deepStrictEqual(got.mentions.map((m) => m.id), ['connect']);
+            await bom.close();
+        });
+
+        await check('two callers at once read a cold registry once', async () => {
+            const src = 'We use Connect to reach a machine.';
+            const slow = await rawRegistry((req, res) => setTimeout(() => {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ version: 'v1', count: TERMS.length, terms: TERMS }));
+            }, 100));
+            let t = Date.parse('2026-12-23T12:00:00Z');
+            const both = await Promise.all([linkTerms({ text: src }, { url: slow.url, now: () => t }), linkTerms({ text: src }, { url: slow.url, now: () => t })]);
+            assert.deepStrictEqual(both.map((g) => g.ok), [true, true], JSON.stringify(both));
+            assert.strictEqual(slow.calls, 1, 'one read for both callers');
+            // Expired, the next two callers share one read again.
+            t += 11 * 60_000;
+            await Promise.all([linkTerms({ text: src }, { url: slow.url, now: () => t }), linkTerms({ text: src }, { url: slow.url, now: () => t })]);
+            assert.strictEqual(slow.calls, 2, 'one read for the expired registry');
+            await slow.close();
         });
 
         await check('a text that is too big is refused, and the linker leaves it alone', async () => {
