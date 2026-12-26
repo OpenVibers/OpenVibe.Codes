@@ -34,6 +34,8 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
                                        or for OpenCode and Codex the newest linux-x64 release; --offline asks neither)
                                        and the older versions kept on disk; --prune removes the older ones (and a copy
                                        an older runner installed in place) no running job uses
+      --options                        also check that each installed agent still takes the options Codes starts it
+                                       with (its own --help; no model call, nothing spent)
   openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root),
                                        beside any copy a running job uses
   openvibe-codes upgrade <agent…> [--to <version>]   a new version beside the old one, checked with no keys, then
@@ -112,6 +114,7 @@ function parse(argv) {
         else if (a === '--no-install') opts.install = false;
         else if (a === '--all') opts.all = true;
         else if (a === '--prune') opts.prune = true;
+        else if (a === '--options') opts.options = true;
         else if (a === '--check') opts.check = true;
         else if (a === '--offline') opts.offline = true;
         else if (a === '--help' || a === '-h') opts.help = true;
@@ -387,7 +390,11 @@ async function main() {
             }));
         }
         const failed = !!(pruned && !pruned.ok);
-        if (o.json) { out(JSON.stringify({ profile: env.OPENVIBE_CODES_PROFILE || null, agents: rows, ...(pruned ? { pruned } : {}) }, null, 2)); return failed ? 1 : 0; }
+        // --options: each installed agent against the arguments Codes really starts it with. Not a pass unless every
+        // option is in its help: one it no longer lists, or a help that cannot be read, makes doctor exit 1.
+        const options = cmd === 'doctor' && o.options ? await require('../harness/invocation').checkOptions(adaptersFor(env), env) : null;
+        const optionsOk = !options || options.every((r) => r.ok === true);
+        if (o.json) { out(JSON.stringify({ profile: env.OPENVIBE_CODES_PROFILE || null, agents: rows, ...(pruned ? { pruned } : {}), ...(options ? { options } : {}) }, null, 2)); return failed || !optionsOk ? 1 : 0; }
         if (env.OPENVIBE_CODES_PROFILE) out(dim(`actor ${env.OPENVIBE_CODES_PROFILE} · ${env.OPENVIBE_CODES_PROFILE_DIR}`));
         for (const r of rows) {
             out(`${r.ready ? '✔' : r.installed ? '◐' : '·'} ${r.id.padEnd(16)} ${r.ready ? dim(`ready · ${r.login} login`) : dim(r.fix || '')}`);
@@ -417,6 +424,17 @@ async function main() {
             if (p) out(`${p.removed ? 'removed' : 'kept'} ${a.id} ${p.version || 'unknown version'} (installed in place)${p.removed ? '' : `: ${p.why}`}`);
         }
         if (pruned && pruned.ok && !pruned.agents.some((a) => a.removed.length || a.kept.length || a.in_place)) out(dim('no older versions to remove'));
+        if (options) {
+            out('options Codes starts each agent with:');
+            if (!options.length) out(dim('  no agent installed here to check'));
+            for (const r of options) {
+                const v = r.version ? ` ${r.version}` : '';
+                if (r.ok) out(`✔ ${r.id.padEnd(16)} ${dim(`all ${r.checked.length} options known to ${r.bin}${v}`)}`);
+                else if (r.ok === false) out(`✗ ${r.id.padEnd(16)} not in ${r.bin}${v}'s help: ${r.missing.join(' ')} ${dim(`· update it (openvibe-codes install ${r.id}) or tell OpenVibe`)}`);
+                else out(`? ${r.id.padEnd(16)} ${dim(`not checked: ${r.reason}`)}`);
+            }
+            if (!optionsOk) return 1;
+        }
         return failed || !rows.some((r) => r.ready) ? 1 : 0;
     }
 
@@ -439,13 +457,15 @@ async function main() {
         const where = sandboxEnv(env);
         const rows = await probeWithUsage({ home: where.HOME, env: where });
         if (o.forAgent) {
-            for (const r of rows) out(agentOut.line({ event: 'login', id: r.id, installed: !!r.installed, signed_in: !!r.signed_in, windows: r.windows || [] }));
+            // A credit that expires goes as its own field: the fleet never reads it as a window's reset.
+            for (const r of rows) out(agentOut.line({ event: 'login', id: r.id, installed: !!r.installed, signed_in: !!r.signed_in, windows: r.windows || [], ...(r.credit_expiry ? { credit_expiry: r.credit_expiry } : {}) }));
             return 0;
         }
         if (o.json) { out(JSON.stringify(rows, null, 2)); return 0; }
         for (const r of rows) {
             const windows = r.windows.length ? r.windows.map((w) => `${w.name}${w.used != null ? (w.limit === 100 ? ` ${w.used}% used` : ` ${w.used}/${w.limit}`) : ''}${w.resets_at ? ` (resets ${w.resets_at})` : ''}`).join(', ') : (r.usage_note || '');
-            out(`${r.installed ? '✔' : '·'} ${r.id.padEnd(16)} ${r.signed_in ? 'signed in' : 'not signed in'}${windows ? dim(' · ' + windows) : ''}`);
+            const credits = (r.credit_expiry || []).map((c) => `${c.name}${c.balance != null ? ` ${c.balance}${c.currency ? ` ${c.currency}` : ''} left` : ''}, expires ${c.expires_at} (no reset)`).join(', ');
+            out(`${r.installed ? '✔' : '·'} ${r.id.padEnd(16)} ${r.signed_in ? 'signed in' : 'not signed in'}${windows ? dim(' · ' + windows) : ''}${credits ? dim(' · ' + credits) : ''}`);
         }
         return 0;
     }

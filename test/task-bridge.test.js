@@ -128,6 +128,38 @@ const ON = { CODES_TASK_BRIDGE_ENABLED: '1', CODES_TASK_BRIDGE_SECRET: SECRET };
             assert.deepEqual(await bridge.submit(EVE, lease.id, { claim: lease.claim, revision: 2, status: 'completed', evidence, request_id: 'eve-t9' }), { id: lease.id, state: 'completed', revision: 2 });
         });
 
+        await check('allowed_paths are relative: no .. behind whitespace or a backslash, no /, ~ or drive, no lone surrogate', async () => {
+            for (const p of [' ../etc', '\t..', 'server/.. ', '..\\..\\x', 'a\\..', '/etc', '\\\\host\\share', '~/.ssh', 'C:\\x', 'c:x', 'a/.../b', 'a\u0000b']) {
+                await assert.rejects(bridge.add(ADA, { kind: 'build', role: 'r', instruction: 'x', allowed_paths: [p] }), { code: 'bridge.invalid' }, JSON.stringify(p));
+            }
+            const { task } = await bridge.add(ADA, { kind: 'build', role: 'r', instruction: 'x', allowed_paths: [' server/ ', 'a/..b', '.github/x', 'docs/./y'] });
+            assert.deepEqual((await testdb.db.one('SELECT allowed_paths FROM codes_bridge_tasks WHERE id = $1', [task.id])).allowed_paths, ['server/', 'a/..b', '.github/x', 'docs/./y']);
+            await assert.rejects(bridge.add(ADA, { kind: ['build'], role: 'r', instruction: 'x' }), { code: 'bridge.invalid' }, 'a kind is a string');
+            // A lone surrogate is refused (422), never a 500 from jsonb on every retry.
+            for (const p of ['src/\ud800', '\udc00x', 'a/\udfff/b']) {
+                await assert.rejects(bridge.add(ADA, { kind: 'build', role: 'r', instruction: 'x', allowed_paths: ['ok/', p] }), { code: 'bridge.invalid' }, JSON.stringify(p));
+            }
+            const paired = await bridge.add(ADA, { kind: 'build', role: 'r', instruction: 'x', allowed_paths: ['docs/\ud83d\ude00/'] });
+            assert.deepEqual((await testdb.db.one('SELECT allowed_paths FROM codes_bridge_tasks WHERE id = $1', [paired.task.id])).allowed_paths, ['docs/\ud83d\ude00/'], 'a paired surrogate is a real character');
+        });
+
+        await check('the owner\'s text with a NUL or a lone surrogate is refused; a worker\'s is kept cleaned; a summary or note too long is refused, never dropped', async () => {
+            const who = 'usr_01JF000000000000000000000F';
+            await assert.rejects(bridge.add(who, { kind: 'build', role: 'r\u0000', instruction: 'x' }), { code: 'bridge.invalid' });
+            await assert.rejects(bridge.add(who, { kind: 'build', role: 'r', instruction: 'a\u0000b\ud800' }), { code: 'bridge.invalid' });
+            const { task } = await bridge.add(who, { kind: 'build', role: 'r', instruction: 'ab' });
+            const [l] = (await bridge.claim(who, { request_id: 'f-c1' })).leases;
+            const evidence = { model: 'm\u0000', run_ref: 'r' };
+            await assert.rejects(bridge.progress(who, l.id, { claim: l.claim, revision: 1, note: 'n'.repeat(401), request_id: 'f-p1' }), { code: 'bridge.invalid' });
+            await assert.rejects(bridge.progress(who, l.id, { claim: l.claim, revision: 1, note: 42, request_id: 'f-p2' }), { code: 'bridge.invalid' });
+            await bridge.progress(who, l.id, { claim: l.claim, revision: 1, note: 'half\u0000way', request_id: 'f-p3' });
+            await assert.rejects(bridge.submit(who, l.id, { claim: l.claim, revision: 1, status: 'completed', summary: 's'.repeat(2001), evidence, request_id: 'f-s1' }), { code: 'bridge.invalid' });
+            assert.equal((await testdb.db.one('SELECT state FROM codes_bridge_tasks WHERE id = $1', [task.id])).state, 'claimed', 'a refused result changes nothing');
+            await bridge.submit(who, l.id, { claim: l.claim, revision: 1, status: 'completed', summary: 'done\u0000 \udc00', evidence, request_id: 'f-s2' });
+            const [done] = (await bridge.list(who)).history;
+            assert.deepEqual([done.progress, done.result.summary, done.result.evidence.model], ['halfway', 'done \ufffd', 'm']);
+        });
+
         await check('switched on without its secret, every bridge route answers 503', async () => {
             const app = express();
             app.use('/api/v1', createTaskBridgeApi({ config: { taskBridge: { enabled: true, secret: '' }, baseUrl: 'http://127.0.0.1' }, keys: null, bridge, actorLimits: null, log: { info() {}, warn() {} } }));
@@ -167,6 +199,11 @@ const ON = { CODES_TASK_BRIDGE_ENABLED: '1', CODES_TASK_BRIDGE_SECRET: SECRET };
             assert.deepEqual(Object.keys(n.json().notices[0]).sort(), ['id', 'kind']);
             assert.ok(!n.text.includes('Secret plan'));
             assert.equal((await api('GET', '/notices', bo)).json().notices.length, 0);
+        });
+
+        await check('the largest task its limits allow is queued, not refused by its size', async () => {
+            const r = await api('POST', '/tasks', di, { kind: 'build', role: '字'.repeat(80), instruction: '字'.repeat(8000), allowed_paths: Array.from({ length: 50 }, (_, i) => `${i}/`.padEnd(300, '字')) });
+            assert.equal(r.status, 201, r.text.slice(0, 200));
         });
 
         let leases = [];
@@ -217,6 +254,23 @@ const ON = { CODES_TASK_BRIDGE_ENABLED: '1', CODES_TASK_BRIDGE_SECRET: SECRET };
             assert.deepEqual([blocked.result.status, blocked.result.summary, blocked.result.evidence.run_ref, blocked.result.revision], ['blocked', 'needs a key', 'run_42', 1]);
             assert.equal((await api('POST', '/claim', ada, { request_id: 'claim-3' })).json().leases.length, 2, 'two leases freed');
             assert.ok(!String(t.logs()).includes(a.claim), 'no claim in the logs');
+        });
+
+        await check('text PostgreSQL cannot store: the owner is told (422), a worker\'s report is kept without it', async () => {
+            const fy = t.network.addUser('fy');
+            for (const bad of [{ kind: ['build'] }, { instruction: 'a\u0000b' }, { role: 'cut \ud83d' }, { allowed_paths: ['src\u0000/'] }]) {
+                const r = await api('POST', '/tasks', fy, { kind: 'build', role: 'builder', instruction: 'Fix it', ...bad });
+                assert.deepEqual([r.status, r.json().code], [422, 'bridge.invalid'], `${JSON.stringify(bad)}: ${r.text}`);
+            }
+            const { task } = (await api('POST', '/tasks', fy, { kind: 'build', role: 'builder', instruction: 'Fix it' })).json();
+            const l = (await api('POST', '/claim', fy, { request_id: 'fy-c1' })).json().leases[0];
+            const p = await api('POST', `/tasks/${task.id}/progress`, fy, { claim: l.claim, revision: l.revision, note: 'step\u0000one', request_id: 'fy-p1' });
+            assert.equal(p.status, 200, p.text);
+            const evidence = { model: 'm\u0000x', effort: 'hi\ud800', run_ref: 'run\u0000_7' };
+            const r = await api('POST', `/tasks/${task.id}/result`, fy, { claim: l.claim, revision: l.revision, status: 'blocked', summary: 'tool said \u0000 then cut \ud83d', evidence, request_id: 'fy-r1' });
+            assert.equal(r.status, 200, r.text);
+            const done = (await api('GET', '/tasks', fy)).json().history.find((x) => x.id === task.id);
+            assert.deepEqual([done.state, done.progress, done.result.summary, done.result.evidence], ['blocked', 'stepone', 'tool said  then cut \ufffd', { model: 'mx', effort: 'hi\ufffd', run_ref: 'run_7' }]);
         });
 
         await check('the budgets count the verified owner, not the address they share', async () => {

@@ -118,7 +118,9 @@ function install(id, env = process.env, { spawn = spawnSync, log = () => {} } = 
     const pin = env[`OPENVIBE_CODES_PIN_${envKey(id)}`];
     let res;
     if (r.via === 'npm') {
-        const up = upgrade(id, env, { spawn, log });
+        // Side by side, whether an upgrade already made this harness's link (tools/bin/<bin> → tools/versions/…, which npm
+        // will not write over: EEXIST) or not: the pin, else npm's latest.
+        const up = upgrade(id, env, { to: pin || null, spawn, log });
         if (!up.ok) return { ok: false, error: up.error };
         return { ok: true, where: up.where, version: up.said || up.to, from: up.from, to: up.to };
     } else if (r.via === 'npx') {

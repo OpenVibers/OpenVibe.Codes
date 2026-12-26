@@ -83,11 +83,21 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
             }
         }
         if (!row) {
+            const requesterId = payload.requester && typeof payload.requester === 'object' ? payload.requester.id || null : null;
+            const timings = payload.timings && typeof payload.timings === 'object' ? payload.timings : null;
+            const placement = payload.placement && typeof payload.placement === 'object' ? payload.placement : null;
+            // A job of the person's that is no task and no check (an agent sign-in, an agent-home set-up) may hold free
+            // minutes on a shared node (plan new 269): its event says when it started and ends its hold. An event that
+            // names another person moves nothing (as for a task); a redelivery changes nothing, a settled hold stays so.
+            const notATask = async () => {
+                if (tasks.freeJobEvent) await tasks.freeJobEvent(jobId, { state, timings, placement, subject: requesterId });
+                return await ignore(event, 'ignored:not_a_codes_task');
+            };
             // A race's check job is its own row (codes_race_checks), never a person's task: its run.job.* events
             // land on the race's test_suite judgement instead.
-            if (!races) return await ignore(event, 'ignored:not_a_codes_task');
+            if (!races) return await notATask();
             const check = await db.maybe('SELECT * FROM codes_race_checks WHERE job_id = $1', [jobId]);
-            if (!check) return await ignore(event, 'ignored:not_a_codes_task');
+            if (!check) return await notATask();
             const requester = payload.requester && typeof payload.requester === 'object' ? payload.requester.id : null;
             if (requester && requester !== check.subject) return await ignore(event, 'ignored:another_subject', check.id);
             if (payload.project_id && payload.project_id !== check.project_id) return await ignore(event, 'ignored:another_project', check.id);
@@ -100,7 +110,7 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
                     [event.event_id, event.event_type, check.id, state, store.iso()],
                 );
                 if (!inserted) return { duplicate: true, outcome: null, task_id: check.id };
-                await races.applyCheck(check, { state, job, error: errorText(payload.error) });
+                await races.applyCheck(check, { state, job, error: errorText(payload.error), timings, placement });
                 await db.exec('UPDATE codes_events_inbox SET outcome = $2 WHERE event_id = $1', [event.event_id, state]);
                 return { duplicate: false, outcome: state, task_id: check.id };
             });

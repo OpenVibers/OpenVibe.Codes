@@ -50,6 +50,7 @@ const { createAiCatalog } = require('./domain/ai-catalog');
 const { createRunTokens } = require('./domain/run-tokens');
 const { createAttempts } = require('./domain/attempts');
 const { createBenchPublisher } = require('./domain/bench-publisher');
+const { createBenchQueue } = require('./domain/bench-queue');
 const { createSessionLines } = require('./domain/session-lines');
 const { createConductor } = require('./domain/conductor');
 const { createApprovals } = require('./domain/approvals');
@@ -81,6 +82,7 @@ const { createBenchPriors } = require('./domain/bench-priors');
 const { createPlacementContext } = require('./domain/placement-context');
 const { createGitHub } = require('./domain/github');
 const { createUsage } = require('./domain/usage');
+const { createFreeMinutes } = require('./domain/free-minutes');
 const { assetVersion, send } = require('./render/layout');
 const { html, raw } = require('./render/html');
 
@@ -158,8 +160,15 @@ async function createApp(opts = {}) {
     const sharing = opts.sharing || createSharing({ db: store.db, config, fetchImpl: fetchImpl || globalThis.fetch, log });
     // The skills hub (Compute plan §5, E6): versioned skills, rules and MCP servers, shared through the same SDK.
     const skills = opts.skills || createSkills({ store, sharing, log });
-    const tasks = createRunTasks({ store, run, config, log, userSettings, sessions, outbox, runTokens, connections, attempts, fleet, notices, placementContext, harnesses, knowledge, sharing, attachments, modelPlans, goalVerifier: opts.goalVerifier || null, benchAttemptEnded: opts.benchAttemptEnded || benchPublisher.onTaskTerminal });
-    const ctx = { sessionImports, homes, actorTasks, config, store, keys, aiCatalogConfig, sso, harnesses, log, sessions, outbox, run, tasks, connections, aiCatalog, modelPlans, runTokens, attempts, fleet, notices, notify, userSettings, attachments, benchPublisher, placementOutcomes, benchPriors, placementContext, knowledge, sharing, skills };
+    const freeMinutes = createFreeMinutes({ store, config });
+    const tasks = createRunTasks({ store, run, config, log, userSettings, freeMinutes, sessions, outbox, runTokens, connections, attempts, fleet, notices, placementContext, harnesses, knowledge, sharing, attachments, modelPlans, goalVerifier: opts.goalVerifier || null, benchAttemptEnded: (row) => {
+        // The ended task's slot goes to the person's next waiting benchmark task, then its run may publish.
+        benchQueue.onTaskEnded(row);
+        return (opts.benchAttemptEnded || benchPublisher.onTaskTerminal)(row);
+    } });
+    // At most three of a person's benchmark tasks run at once; the other cells of a matrix wait their turn (plan 276).
+    const benchQueue = createBenchQueue({ store, tasks, log });
+    const ctx = { freeMinutes, sessionImports, homes, actorTasks, config, store, keys, aiCatalogConfig, sso, harnesses, log, sessions, outbox, run, tasks, connections, aiCatalog, modelPlans, runTokens, attempts, fleet, notices, notify, userSettings, attachments, benchPublisher, benchQueue, placementOutcomes, benchPriors, placementContext, knowledge, sharing, skills };
     // The C4b screens: the person's machines (from Network), their own choices, the GitHub reader and their usage.
     ctx.machines = createMachines({ config, fetchImpl: fetchImpl || globalThis.fetch, log });
     // Spare usage (plan §AD.37): the person's list, started on an agent whose plan resets soon with time left.
@@ -369,15 +378,18 @@ async function createApp(opts = {}) {
     app.use('/api/v1', require('./http/spare-api').createSpareApi({ config, keys, spare: ctx.spare, actorLimits: ctx.actorLimits, log }));
     app.use('/api/v1', createApi(ctx));
     app.use('/api/v1', createSkillsApi({ config, skills: ctx.skills, actorLimits: ctx.actorLimits, log }));
-    app.use('/api/v1', createTasksApi({ config, store, keys, run, harnesses, forge: ctx.forge, tasks, modelPlans, fleet: ctx.fleet, conductor: ctx.conductor, attachments: ctx.attachments, actorLimits: ctx.actorLimits, sharing, races: ctx.races, machines: ctx.machines, log }));
+    app.use('/api/v1', createTasksApi({ config, store, keys, run, harnesses, forge: ctx.forge, tasks, benchQueue: ctx.benchQueue, modelPlans, fleet: ctx.fleet, conductor: ctx.conductor, attachments: ctx.attachments, actorLimits: ctx.actorLimits, sharing, races: ctx.races, machines: ctx.machines, log }));
     // The composer's files: upload before send (with progress), or as the multipart form without JavaScript.
     app.use('/api/v1', createAttachmentsApi({ attachments: ctx.attachments, actorLimits: ctx.actorLimits, config, keys, log }));
     app.use('/api/v1', createRunnerApi());
     app.use('/api/v1', createImportsApi({ sessionImports: ctx.sessionImports, actorLimits: ctx.actorLimits, config, keys, log }));
-    app.use('/api/v1', createMeApi({ config, store, sso, keys, run, harnesses, tasks, fleet: () => ctx.fleet, userSettings: ctx.userSettings, github: ctx.github, approvals: ctx.approvals, repoPicker: ctx.repoPicker, forge: ctx.forge, homes: ctx.homes, actorTasks: ctx.actorTasks, actorLimits: ctx.actorLimits, log }));
+    app.use('/api/v1', createMeApi({ config, store, sso, keys, run, harnesses, tasks, fleet: () => ctx.fleet, userSettings: ctx.userSettings, github: ctx.github, approvals: ctx.approvals, repoPicker: ctx.repoPicker, forge: ctx.forge, homes: ctx.homes, actorTasks: ctx.actorTasks, actorLimits: ctx.actorLimits, freeMinutes, log }));
     // The owner's repository sources (ask 348): the dropdown's sources and their order.
     ctx.adminRepos = require('./http/admin-repos').createAdminRepos(ctx);
     app.use('/api/v1', ctx.adminRepos.api);
+    // Hosted coding jobs (plan 271): owner-only; new jobs only while CODES_HOSTED_JOBS is on.
+    ctx.hostedJobs = require('./domain/hosted-jobs').createHostedJobs({ config, store, run, runTokens, log });
+    app.use('/api/v1', require('./http/admin-hosted-jobs').createAdminHostedJobs(ctx).api);
     ctx.githubLearningRoutes = require('./http/github-learning').createGitHubLearningRoutes(ctx);
     app.use('/api/v1', ctx.githubLearningRoutes.api);
     // The Dock's agent view (Dock K-D3, Agent Streams S1): the person's own desk stream with a view ticket minted here.
@@ -442,6 +454,14 @@ async function createApp(opts = {}) {
 
     // eslint-disable-next-line no-unused-vars
     app.use((err, req, res, _next) => {
+        // A start refused because today's free minutes on shared nodes are used (domain/free-minutes.js) is the
+        // person's own limit, not a fault: every start route answers it as a 429 with its plain message.
+        if (err && err.code === 'codes.free_minutes_used' && !res.headersSent) {
+            res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+            const detail = String(err.message || 'Your free minutes on shared nodes are used for today.').slice(0, 300);
+            if (req.path.startsWith('/api/')) return contracts.http.sendProblem(res, 429, err.code, { detail, ctx: req.ov });
+            return res.status(429).type('text/plain').send(`${detail}\n`);
+        }
         // Never log request bodies: forms here carry secrets.
         log.error('[Codes]', err && err.message ? err.message.slice(0, 300) : err);
         if (res.headersSent) return;
