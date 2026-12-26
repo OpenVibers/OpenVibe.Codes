@@ -67,7 +67,8 @@ const merged = () => ghEvent('github.pr.updated', SUBJECT, { repo: 'openvibers/o
             return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J${nextJob++}`, state: 'queued' };
         },
         async read() { throw new Error('not used'); },
-        async cancel() { return { state: 'cancelled' }; },
+        // Run's reply is the job document: only a reply naming this job confirms its cancel.
+        async cancel(id) { return { id, state: 'cancelled' }; },
         async streamUrl() { throw new Error('not used'); },
     };
     // GitHub as the fake api.github.com has it: owner-person can write; each PR's state can be changed per check.

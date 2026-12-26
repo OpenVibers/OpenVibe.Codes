@@ -34,7 +34,7 @@ const express = require('express');
 const { serviceAuth, capabilities, http, validate } = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
 const { parseArgs } = require('../../harness/job');
-const { createRunTasks, TERMINAL } = require('../domain/run-tasks');
+const { createRunTasks } = require('../domain/run-tasks');
 const { createAgentsRunView } = require('../domain/agents-run');
 const { createTaskEvents } = require('./task-events');
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
@@ -940,6 +940,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
         const out = await taskStore.stopTask(row);
         if (out.error) return problem(req, res, 409, 'codes.task_conflict', out.error);
+        if (out.pending) return res.status(202).json({ id: row.id, ref: `codes:${row.id}`, status: out.row.state });
         log.info(`[Codes] task ${row.id} stopped through the Run API by ${req.principal.via || req.principal.subject}`);
         return res.json({ id: row.id, ref: `codes:${row.id}`, status: 'stopped' });
     });
@@ -1096,21 +1097,21 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
         const out = await taskStore.stopTask(row);
         if (out.error) return problem(req, res, 409, 'codes.task_conflict', out.error);
+        if (out.pending) {
+            const task = req.principal.owner ? { id: row.id, state: out.row.state } : await timeline(out.row);
+            return res.status(202).json({ ...task, pending: true });
+        }
         log.info(`[Codes] task ${row.id} stopped by ${req.principal.via || req.principal.subject}`);
         if (req.principal.owner) return res.json({ ok: true });
         return res.json(await timeline(out.row));
     });
 
     r.post('/tasks/:id/cancel', guard('codes.task.cancel'), actorLimits.budget('codes.task.start'), async (req, res) => {
-        let row = await mine(req);
+        const row = await mine(req);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
         // A benchmark task cancelled cancels its matrix: the cells still waiting never take its slot (plan 276).
         await taskStore.withdrawBench(row);
-        if (row.job_id && !TERMINAL.has(row.state)) {
-            try { await run.cancel(row.job_id, taskStore.who(row)); } catch (e) { log.warn(`[Codes] cancel ${row.id}: ${e.message}`); }
-            row = await taskStore.refresh(row, { force: true });
-        }
-        return res.json(taskStore.present(row));
+        return res.json(taskStore.present(await taskStore.cancelTask(row)));
     });
 
     return r;

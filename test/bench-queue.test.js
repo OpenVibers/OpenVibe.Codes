@@ -28,7 +28,8 @@ const { createBenchPublisher } = require('../server/domain/bench-publisher');
                 jobs.push(j);
                 return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z${String(jobs.length).padStart(3, '0')}`, state: 'queued' };
             },
-            async cancel(id) { if (cancelFault) throw cancelFault; if (onCancel) await onCancel(id); return { ok: true }; },
+            // Run answers a cancel with the job (run.job-read-result@1); a queued job, sent to no node, is cancelled at once.
+            async cancel(id) { if (cancelFault) throw cancelFault; if (onCancel) await onCancel(id); return { id, state: 'cancelled' }; },
         },
         benchAttemptEnded: async () => {},
     });
@@ -47,7 +48,7 @@ const { createBenchPublisher } = require('../server/domain/bench-publisher');
     const sessionOf = (row) => refOf(row).bench.session;
     const activeRows = (subject) => db.many("SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND state IN ('queued','placed','running') ORDER BY created_at, id", [subject]);
     const benchRows = (subject) => db.many("SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' ORDER BY created_at, id", [subject]);
-    const end = async (row) => t.ctx.tasks.applyJob(row, { id: row.job_id, state: 'succeeded', result: { output: 'ok' } });
+    const end = async (row) => t.ctx.tasks.applyJob(row, { id: row.job_id, state: 'succeeded', result: { ok: true, summary: 'ok', output: 'ok' } });
     const owner = (user) => t.network.userToken(user);
     // A worker that dies inside the hand-off: `at` says how far it got (before the task, or after it).
     const dying = (at) => {

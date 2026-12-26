@@ -62,6 +62,7 @@ function taskDoc(over = {}) {
             return send(200, t);
         }
         if (req.method === 'POST' && url.pathname === `/api/v1/tasks/${ID}/stop`) {
+            if (mode === 'stopping') return send(202, { id: ID, state: 'running', pending: true });
             return send(200, taskDoc({ state: 'cancelled', outcome: { state: 'stopped', note: 'the task was stopped on purpose' } }));
         }
         if (req.method === 'GET' && url.pathname === `/api/v1/tasks/${ID}`) {
@@ -171,6 +172,11 @@ function taskDoc(over = {}) {
             assert.strictEqual(s.code, 0, s.err + s.out);
             assert.strictEqual(last().path, `/api/v1/tasks/${ID}/stop`);
             assert.match(s.out, /stopped .*done — stopped/);
+            mode = 'stopping';
+            const pending = await run(['stop', ID]);
+            mode = 'queued';
+            assert.strictEqual(pending.code, 0, pending.err);
+            assert.match(pending.out, /stop requested for .*running/);
         });
 
         await check('a refused API answer is exit 1; a wrong command line or no token is exit 2', async () => {

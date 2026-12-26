@@ -411,6 +411,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             const task = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [taskId]);
             if (!task || task.kind !== 'conductor') return { error: 'not a conductor' };
             if (task.outcome === 'stopped') return { stopped: true };
+            if (tasks.stopHoldsWork(task)) return { held: true };
             const running = await db.maybe("SELECT id FROM codes_conductor_messages WHERE task_id = $1 AND state = 'running' LIMIT 1", [taskId]);
             if (running) return { running: true };
             const next = await db.maybe("SELECT * FROM codes_conductor_messages WHERE task_id = $1 AND state = 'queued' ORDER BY n ASC LIMIT 1", [taskId]);
@@ -429,7 +430,8 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             }
             const message = await db.one("UPDATE codes_conductor_messages SET state = 'running', started_at = $2::timestamptz WHERE id = $1 RETURNING *", [next.id, store.iso()]);
             await db.exec(
-                `UPDATE run_tasks SET state = 'queued', outcome = NULL, outcome_note = NULL, error = NULL, finished_at = NULL,
+                `UPDATE run_tasks SET state = 'queued', job_id = NULL, result = NULL, stop_job_id = NULL, conductor_stop_requests = 0, stop_reply_deadline_ms = NULL,
+                    outcome = NULL, outcome_note = NULL, error = NULL, finished_at = NULL,
                     session_complete_at = NULL, updated_at = $2 WHERE id = $1`,
                 [taskId, store.now()],
             );
@@ -445,7 +447,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             log.warn(`[Codes] conductor ${taskId}: the turn could not start: ${why}`);
             return { error: why, code: taken.refused.code, status: taken.refused.status };
         }
-        if (taken.error || taken.running || taken.idle || taken.stopped) return taken;
+        if (taken.error || taken.running || taken.idle || taken.stopped || taken.held) return taken;
 
         const { task, message: turn, attempt, free } = taken;
         // The agent this turn runs on (failover), the session it resumes, and — when it is not the agent of the last
@@ -554,6 +556,43 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
         }
     }
 
+    /** Save the job's result on its own message while the task is locked. */
+    async function landTurn(task) {
+        const ended = task.job_id;
+        const attempt = await attemptOf(task.id);
+        const turn = ended
+            ? await db.maybe('SELECT * FROM codes_conductor_messages WHERE task_id = $1 AND job_id = $2 ORDER BY n DESC LIMIT 1', [task.id, ended])
+            : null;
+        const state = task.state === 'succeeded' ? 'done' : task.state === 'cancelled' ? 'stopped' : 'failed';
+        if (turn && turn.state === 'running') {
+            // The session this turn ended with belongs to the agent that ran it: the next turn of that agent
+            // resumes it. A machine whose Codes runner is older runs Claude Code whatever was asked; the row then
+            // says so, and keeps the session under the agent that really ran.
+            const ran = ranOf(task.result);
+            const asked = turn.agent || task.agent || PRIMARY_AGENT;
+            const agent = ran.agent && failover.CONDUCTOR_AGENTS.includes(ran.agent) ? ran.agent : asked;
+            const session = ran.session || (agent === (task.agent || PRIMARY_AGENT) && !turn.agent ? (attempt && attempt.session) : null) || null;
+            let note = turn.switch_note || null;
+            if (agent !== asked) {
+                note = `${note ? `${note} ` : ''}Your machine ran ${failover.nameOf(agent)} instead of ${failover.nameOf(asked)}: its Codes runner is older than the switch. Update OpenVibe Link on it to let the conductor switch agents.`.slice(0, 1000);
+            }
+            await db.exec(
+                `UPDATE codes_conductor_messages SET state = $2, result = $3::jsonb, error = $4, session = $5, finished_at = $6::timestamptz,
+                    agent = $7, switch_note = $8 WHERE id = $1`,
+                [turn.id, state, task.result == null ? null : JSON.stringify(task.result),
+                    state === 'failed' ? String(task.error || 'the turn failed').slice(0, 1000) : null, session, task.finished_at || store.iso(), agent, note],
+            );
+        } else if (turn && turn.state !== 'done' && turn.state !== 'failed' && turn.state !== 'stopped') {
+            await db.exec("UPDATE codes_conductor_messages SET state = $2, finished_at = COALESCE(finished_at, $3::timestamptz) WHERE id = $1",
+                [turn.id, state, store.iso()]);
+        }
+    }
+
+    async function closeTurns(task) {
+        await landTurn(task);
+        await db.exec("UPDATE codes_conductor_messages SET state = 'stopped', finished_at = $2::timestamptz WHERE task_id = $1 AND state = 'queued'", [task.id, store.iso()]);
+    }
+
     /**
      * A turn ended. Land the message of the job that ended (done or failed), keep the session, and start the next
      * queued message. With nothing queued the conductor is idle: state succeeded, outcome NULL. A turn that failed
@@ -567,39 +606,9 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
         const result = await store.tx(async () => {
             const task = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [taskId]);
             if (!task || task.kind !== 'conductor') return { skip: true };
-            if (task.outcome === 'stopped') {
-                await db.exec("UPDATE codes_conductor_messages SET state = 'stopped', finished_at = COALESCE(finished_at, $2::timestamptz) WHERE task_id = $1 AND state IN ('queued', 'running')", [taskId, store.iso()]);
-                return { stop: true };
-            }
-            if (jobId && task.job_id && task.job_id !== jobId) return { skip: true, stale: true };
-            const ended = jobId || task.job_id;
-            const attempt = await attemptOf(taskId);
-            const turn = ended
-                ? await db.maybe('SELECT * FROM codes_conductor_messages WHERE task_id = $1 AND job_id = $2 ORDER BY n DESC LIMIT 1', [taskId, ended])
-                : null;
-            if (turn && turn.state === 'running') {
-                const ok = task.state === 'succeeded';
-                // The session this turn ended with belongs to the agent that ran it: the next turn of that agent
-                // resumes it. A machine whose Codes runner is older runs Claude Code whatever was asked; the row then
-                // says so, and keeps the session under the agent that really ran.
-                const ran = ranOf(task.result);
-                const asked = turn.agent || task.agent || PRIMARY_AGENT;
-                const agent = ran.agent && failover.CONDUCTOR_AGENTS.includes(ran.agent) ? ran.agent : asked;
-                const session = ran.session || (agent === (task.agent || PRIMARY_AGENT) && !turn.agent ? (attempt && attempt.session) : null) || null;
-                let note = turn.switch_note || null;
-                if (agent !== asked) {
-                    note = `${note ? `${note} ` : ''}Your machine ran ${failover.nameOf(agent)} instead of ${failover.nameOf(asked)}: its Codes runner is older than the switch. Update OpenVibe Link on it to let the conductor switch agents.`.slice(0, 1000);
-                }
-                await db.exec(
-                    `UPDATE codes_conductor_messages SET state = $2, result = $3::jsonb, error = $4, session = $5, finished_at = $6::timestamptz,
-                        agent = $7, switch_note = $8 WHERE id = $1`,
-                    [turn.id, ok ? 'done' : 'failed', task.result == null ? null : JSON.stringify(task.result),
-                        ok ? null : String(task.error || 'the turn failed').slice(0, 1000), session, task.finished_at || store.iso(), agent, note],
-                );
-            } else if (turn && turn.state !== 'done' && turn.state !== 'failed' && turn.state !== 'stopped') {
-                await db.exec("UPDATE codes_conductor_messages SET state = $2, finished_at = COALESCE(finished_at, $3::timestamptz) WHERE id = $1",
-                    [turn.id, task.state === 'succeeded' ? 'done' : 'failed', store.iso()]);
-            }
+            if (task.outcome === 'stopped' || tasks.stopHoldsWork(task)) return { row: task };
+            if (jobId && task.job_id !== jobId) return { skip: true, stale: true };
+            await landTurn(task);
             const queued = await db.maybe("SELECT id FROM codes_conductor_messages WHERE task_id = $1 AND state = 'queued' LIMIT 1", [taskId]);
             if (!queued && task.state !== 'succeeded') {
                 const note = `The conductor's turn ended without finishing: ${String(task.error || 'the machine said nothing more')}. Its session is kept; write a message to carry on.`;
@@ -608,21 +617,12 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             const row = await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [taskId]);
             return { row, next: !!queued };
         });
-        if (result.skip || result.stop || !result.row) return result.row || null;
+        if (result.skip || !result.row) return result.row || null;
         if (result.next) {
             const started = await startNext(taskId);
             if (started && started.task) return started.task;
         }
         return await db.maybe('SELECT * FROM run_tasks WHERE id = $1', [taskId]);
-    }
-
-    /** Stop the conductor: the running turn and every waiting message stop; nothing carries on. */
-    async function stop(task) {
-        const out = await tasks.stopTask(task);
-        if (out.error) return out;
-        await db.exec("UPDATE codes_conductor_messages SET state = 'stopped', finished_at = COALESCE(finished_at, $2::timestamptz) WHERE task_id = $1 AND state IN ('queued', 'running')", [task.id, store.iso()]);
-        if (approvals) await approvals.stop(task.id);
-        return out;
     }
 
     /** One message as the API and the page show it: its words, its state, never the attachment bytes. */
@@ -661,7 +661,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             };
         } catch { usage = null; }
         return {
-            task: tasks.present(task),
+            task: { ...tasks.present(task), outcome: task.outcome },
             kind: 'conductor',
             folder: task.folder || null,
             model: task.model || null,
@@ -693,7 +693,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
     }
 
     return {
-        create, enqueue, message, startNext, onTurnEnd, stop, view, presentMessage, attachment, fragment, turnArgs, projectFor, choiceFor, refreshFleet, leadFor, retarget,
+        create, enqueue, message, startNext, onTurnEnd, closeTurns, stop: tasks.stopTask, view, presentMessage, attachment, fragment, turnArgs, projectFor, choiceFor, refreshFleet, leadFor, retarget,
         SAFETY, MESSAGE_STATES, MAX_MESSAGE, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_MESSAGE_BYTES,
     };
 }

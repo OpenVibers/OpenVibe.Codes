@@ -299,15 +299,11 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         if (!signedIn(req)) return problem(req, res, 401, 'auth.required', 'sign in to cancel your tasks');
         // As starting a task: a cross-site post from a signed-in browser cannot cancel one (REVIEW-0, 11-03).
         if (!sameOrigin(req)) return problem(req, res, 403, 'cross_site', 'cross-site posts are refused');
-        let row = await own(req, req.params.id);
+        const row = await own(req, req.params.id);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of yours');
         // A benchmark task cancelled cancels its matrix: the cells still waiting never take its slot (plan 276).
         await taskStore.withdrawBench(row);
-        if (row.job_id && !TERMINAL.has(row.state)) {
-            try { await run.cancel(row.job_id, taskStore.who(row)); } catch (e) { log.warn(`[Codes] cancel ${row.id}: ${e.message}`); }
-            row = await taskStore.refresh(row, { force: true });
-        }
-        return res.json(taskStore.present(row));
+        return res.json(taskStore.present(await taskStore.cancelTask(row)));
     });
 
     // ── Your agents, signed in where they run (2026-11-16) ──────────────────────────────────────────────────────────

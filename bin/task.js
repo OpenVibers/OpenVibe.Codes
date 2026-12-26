@@ -332,7 +332,11 @@ async function cmdStop(o, c) {
     if (!id) throw new UsageError('which task? openvibe-codes task stop <id>');
     const task = await call(c, 'POST', `/api/v1/tasks/${encodeURIComponent(id)}/stop`);
     if (o.json) { out(JSON.stringify(task, null, 2)); return EXIT.ok; }
-    out(`stopped ${task.id} · ${stateOf(task)}${task.outcome && task.outcome.state ? ` — ${task.outcome.state}` : ''}`);
+    if (task.pending) {
+        out(`stop requested for ${id} · ${stateOf(task)}`);
+        return EXIT.ok;
+    }
+    out(`stopped ${id} · ${stateOf(task)}${task.outcome && task.outcome.state ? ` — ${task.outcome.state}` : ''}`);
     return EXIT.ok;
 }
 
