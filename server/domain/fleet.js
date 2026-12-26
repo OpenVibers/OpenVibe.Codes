@@ -10,9 +10,10 @@
  * no key, no token and no account name: the Link reports labels, numbers and times only.
  *
  *   createFleet({ config, store, fetchImpl, log, now })
- *     refresh(subject, token)   read Bot now and replace the stored rows → { ok, machines } or { ok: false, problem }
+ *     refresh(subject, token)   read Bot now and replace the stored rows → { ok, machines, reported } or { ok: false, problem }
+ *                               (reported: the ids of the machines whose answer named a fleet this time)
  *     latest(subject)           the stored rows per machine, no provider read → { machines: [{ id, node_id, name, online,
- *                               reported_at, agents: [{ agent, installed, signed_in, windows, reported_at }] }], at }
+ *                               reported_at, agents: [{ agent, installed, signed_in, windows, credit_expiry, reported_at }] }], at }
  *     byHarness(subject)        per harness id, the best state across the person's machines (the router's input)
  *     agents(subject, harnesses) one row per agent for the Agents page, usable first
  *
@@ -23,7 +24,7 @@
 const { roomFor, windowFull, FULL_PCT, MIN_BALANCE_USD } = require('../../engine/router');
 const { readBalances } = require('../../engine/balance');
 const { serviceAuth } = require('openvibe-contracts');
-const { isCreditExpiry, budgetOf } = require('../../engine/credit-expiry');
+const { isCreditExpiry, budgetOf, creditExpiryOf } = require('../../engine/credit-expiry');
 
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const AGENT = /^[a-z0-9-]{1,40}$/;
@@ -71,6 +72,48 @@ function windowsOfEntry(list) {
     const items = Array.isArray(list) ? list : [];
     const plan = items.map(windowOf).filter(Boolean);
     return (plan.length ? plan : items.map((w) => windowOf(budgetOf(w))).filter(Boolean)).slice(0, 10);
+}
+
+/**
+ * One promotional credit grant the machine reported in its own list, `credit_expiry` (plan card 59): a label, what is
+ * left, the currency and when it expires. It is not a window: nothing comes back at `expires_at`, so it never becomes
+ * one. The list holds only grants, so each item is read as a declared credit by the engine's own reader
+ * (engine/credit-expiry.js): a date or a balance that cannot be read for sure is unknown, never a guess, and a reading
+ * with no readable expiry is no reading at all. A blank field never hides a filled alias.
+ */
+const filled = (...values) => values.find((v) => v != null && !(typeof v === 'string' && !v.trim()));
+function creditOf(c) {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return null;
+    const read = creditExpiryOf({
+        name: filled(...[c.name, c.label, c.id].filter((v) => typeof v === 'string')),
+        balance: filled(c.balance, c.left, c.remaining, c.amount_usd, c.amount),
+        currency: c.currency,
+        expires_at: filled(c.expires_at, c.expiresAt, c.expires, c.expiry),
+    }, { declared: true });
+    if (!read) return null;
+    return { name: read.name, balance: read.balance, currency: read.currency || null, expires_at: read.expires_at };
+}
+
+/** The credits of one agent across machines: one per grant (name, expiry and currency); the lowest balance read wins, as
+ *  a credit only goes down until it expires. One machine's list is its own: two grants it reports with the same name and
+ *  expiry are two grants (their balances add up), so each machine's n-th such grant (largest first) is matched with the
+ *  others' n-th, and balances in different currencies are never compared. Soonest expiry first. */
+function mergeCredits(lists) {
+    const by = new Map();
+    for (const list of lists) {
+        const n = new Map();
+        const mine = (list || []).filter((c) => c && c.expires_at)
+            .sort((a, b) => (b.balance ?? -Infinity) - (a.balance ?? -Infinity));
+        for (const c of mine) {
+            const grant = `${c.name}|${c.expires_at}|${c.currency || ''}`;
+            const k = n.get(grant) || 0;
+            n.set(grant, k + 1);
+            const key = `${grant}|${k}`;
+            const seen = by.get(key);
+            if (!seen || (seen.balance == null && c.balance != null) || (c.balance != null && c.balance < seen.balance)) by.set(key, c);
+        }
+    }
+    return [...by.values()].sort((a, b) => Date.parse(a.expires_at) - Date.parse(b.expires_at));
 }
 
 // How old a plan reading may be and still say what is left now (W3-USAGE-04): the spare planner refreshes the fleet every
@@ -216,19 +259,23 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
                 for (const entry of m.fleet) {
                     if (!entry || !AGENT.test(String(entry.agent || ''))) continue;
                     const windows = windowsOfEntry(entry.windows);
+                    const credits = (Array.isArray(entry.credit_expiry) ? entry.credit_expiry : []).map(creditOf).filter(Boolean).slice(0, 10);
                     await db.exec(
-                        `INSERT INTO codes_machine_fleet (subject, machine, node_id, name, agent, installed, signed_in, windows, online, reported_at, updated_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::timestamptz, now())
+                        `INSERT INTO codes_machine_fleet (subject, machine, node_id, name, agent, installed, signed_in, windows, credit_expiry, online, reported_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11::timestamptz, now())
                          ON CONFLICT (subject, machine, agent) DO UPDATE SET node_id = EXCLUDED.node_id, name = EXCLUDED.name,
                              installed = EXCLUDED.installed, signed_in = EXCLUDED.signed_in, windows = EXCLUDED.windows,
-                             online = EXCLUDED.online, reported_at = EXCLUDED.reported_at, updated_at = now()`,
+                             credit_expiry = EXCLUDED.credit_expiry, online = EXCLUDED.online, reported_at = EXCLUDED.reported_at, updated_at = now()`,
                         [subject, machine, str(m.node_id, 128), str(m.name, 120), String(entry.agent), !!entry.installed, !!entry.signed_in,
-                            JSON.stringify(windows), m.online !== false, iso(m.fleet_at) || at],
+                            JSON.stringify(windows), JSON.stringify(credits), m.online !== false, iso(m.fleet_at) || at],
                     );
                 }
             }
         });
-        return { ok: true, machines: await latest(subject).then((x) => x.machines), problem: null };
+        // Which machines answered a fleet in this read: the rest keep an older reading, which is no evidence of now
+        // (machine-choice.js check() pins a task only on a machine in this list).
+        const reported = machines.filter((m) => Array.isArray(m.fleet)).map((m) => String(m.id));
+        return { ok: true, machines: await latest(subject).then((x) => x.machines), reported, problem: null };
     }
 
     /** The stored fleet, per machine, newest reading first. */
@@ -247,7 +294,8 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             if (reported && (!machine.reported_at || Date.parse(reported) > Date.parse(machine.reported_at))) machine.reported_at = reported;
             machine.agents.push({
                 agent: row.agent, installed: !!row.installed, signed_in: !!row.signed_in,
-                windows: Array.isArray(row.windows) ? row.windows : [], reported_at: reported,
+                windows: Array.isArray(row.windows) ? row.windows : [],
+                credit_expiry: Array.isArray(row.credit_expiry) ? row.credit_expiry : [], reported_at: reported,
             });
             by.set(key, machine);
         }
@@ -269,11 +317,12 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         for (const machine of machines) {
             for (const a of machine.agents) {
                 const cur = out[a.agent] || (out[a.agent] = {
-                    installed: false, signed_in: false, windows: [], machines: [], _lists: [], _ready: [], _room: false, _best: null,
+                    installed: false, signed_in: false, windows: [], credit_expiry: [], machines: [], _lists: [], _credits: [], _ready: [], _room: false, _best: null,
                 });
                 cur.installed = cur.installed || a.installed;
                 cur.signed_in = cur.signed_in || a.signed_in;
                 cur._lists.push(a.windows);
+                cur._credits.push(a.credit_expiry);
                 // Only a machine that could take a job for it now says what its plan has left for one.
                 if (a.installed && a.signed_in && machine.online) cur._ready.push(a.windows);
                 const room = a.installed && a.signed_in && !a.windows.some((w) => windowFull(w, now()));
@@ -285,12 +334,13 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         for (const [agent, row] of Object.entries(out)) {
             row.windows = mergeWindows(row._lists, now());
             row.signed_in_windows = mergeWindows(row._ready, now());
+            row.credit_expiry = mergeCredits(row._credits);
             row.machine = row._best || (row.machines[0] && row.machines[0].machine) || null;
             const account = money[agent];
             row.balance_usd = account ? account.usd : null;
             row.balance_at = account ? account.at : null;
             row.room = row._room || roomFor({ [agent]: row }, agent, now());
-            delete row._lists; delete row._ready; delete row._best;
+            delete row._lists; delete row._ready; delete row._credits; delete row._best;
         }
         return out;
     }
@@ -320,7 +370,7 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             const used = row.windows.reduce((max, w) => Math.max(max, w.pct == null ? 0 : w.pct), 0);
             return {
                 agent, name: (offer && offer.name) || agent, state, installed: row.installed, signed_in: row.signed_in,
-                windows: row.windows, machines: row.machines, machine: row.machine, used,
+                windows: row.windows, credit_expiry: row.credit_expiry, machines: row.machines, machine: row.machine, used,
                 // What the spare planner reads: only the windows of its online machines where it is installed and signed
                 // in, each with when it was read (a signed-out or offline machine's reading never stands in for them).
                 signed_in_windows: row.signed_in_windows,
@@ -364,7 +414,23 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         try { return await refresh(subject, token, { asService: true }); } catch (e) { return { ok: false, problem: { status: e.status || 503 } }; }
     }
 
-    return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
+    /**
+     * Whether the person has any machine paired at Bot, read now as Codes itself (bot.machine.read): true or false from
+     * Bot's own list, which also names a machine whose Link has reported no fleet yet (codes_machine_fleet has no row
+     * of it). null when it cannot be told: no client secret or Bot, a Bot that does not answer, or an answer with no list.
+     */
+    async function hasMachines(subject) {
+        if (!serviceTokens || !USER.test(String(subject || ''))) return null;
+        try {
+            const doc = await read(await serviceTokens.getToken(), subject);
+            return Array.isArray(doc.machines) ? doc.machines.some(Boolean) : null;
+        } catch (e) {
+            log.warn(`[Codes] the machines of ${subject} could not be read: ${String((e && e.message) || e).slice(0, 200)}`);
+            return null;
+        }
+    }
+
+    return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, hasMachines, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
 }
 
-module.exports = { createFleet, stateOf, windowOf, windowsOfEntry, mergeWindows, freshWindow, READING_MAX_AGE_MS, READ_SKEW_MS, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
+module.exports = { createFleet, stateOf, windowOf, windowsOfEntry, creditOf, mergeWindows, mergeCredits, freshWindow, READING_MAX_AGE_MS, READ_SKEW_MS, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };

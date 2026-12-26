@@ -128,9 +128,10 @@ openvibe-codes tools make "turn meeting notes into actions" # a model drafts a t
 openvibe-codes tools make "add sales tax to a price" --code # the same, as JavaScript that computes it
 ```
 
-`--json` prints the answer as JSON; a failed run exits 1. Signed out, the catalogue and public tools work;
-`OPENVIBE_TOOLS_TOKEN` (else `OPENVIBE_TOKEN`) adds your own tools and `make` (`--public`, `--unlisted`, `--model`).
-A made tool's runs are paid by whoever runs it.
+`--json` prints the answer as JSON; a failed run exits 1. Signed out, the catalogue works and public tools can be
+found; `OPENVIBE_TOOLS_TOKEN` (else `OPENVIBE_TOKEN`) adds your own tools and `make` (`--public`, `--unlisted`,
+`--model`). A made tool (an `mtl_` id) runs at its own address, `POST /api/v1/made-tools/<id>/run`, signed in and paid
+by whoever runs it; it is sent once, so after "did not answer in time" check before running it again.
 
 ## The rules of this machine
 

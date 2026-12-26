@@ -18,6 +18,12 @@ const { boot, check, done } = require('./helpers/boot');
     const studio = t.network.addNode(ada.subject, { principal: STUDIO, name: 'Studio', status: 'active', last_seen_at: seen });
     t.network.addNode(ada.subject, { principal: ATTIC, name: 'Attic', status: 'active', last_seen_at: null });
     t.network.addNode(bo.subject, { principal: BOS, name: 'Bo laptop', status: 'active', last_seen_at: seen });
+    // Studio's own report (main's per-agent rule, plan new 49): Codex is signed in there, OpenCode is installed only.
+    t.bot.addMachine({ id: STUDIO, node_id: 'lnk_01ARZ3NDEKTSV4RRFFQ69G5FD1', name: 'Studio', online: true, fleet_at: seen, fleet: [
+        { agent: 'codex', installed: true, signed_in: true, windows: [] },
+        { agent: 'opencode', installed: true, signed_in: false, windows: [] },
+    ] });
+    await t.ctx.fleet.refresh(ada.subject, t.network.userToken(ada));
     const REPO = 'https://github.com/OpenVibers/OpenVibe.Live';
     const count = async () => (await db.maybe('SELECT count(*)::int AS n FROM run_tasks WHERE subject = $1', [ada.subject])).n;
     const receiptOf = (html) => (/<li class="ovt-divider"><span>(?:<svg[\s\S]*?<\/svg>)?(Handed to [^<]*)<\/span><\/li>/.exec(html) || [])[1] || null;
@@ -25,7 +31,8 @@ const { boot, check, done } = require('./helpers/boot');
         await check('a Run here link picks that machine and that agent, for the person\u2019s own code', async () => {
             const page = await t.get(`/?machine=${STUDIO}&agent=codex`, { as: ada });
             assert.strictEqual(page.status, 200);
-            assert.match(page.text, new RegExp(`<option value="${STUDIO}" selected`), 'the machine is picked');
+            assert.match(page.text, new RegExp(`<option value="${STUDIO}" selected data-ch-for="codex"`), 'the machine is picked in Codex\u2019s own rows, the ones the form shows for Codex');
+            assert.strictEqual((page.text.match(/<option value="dev_[^"]*" selected/g) || []).length, 1, 'one machine row is picked');
             assert.match(page.text, /<option value="codex\|[^"]*" selected/, 'the agent is picked');
             assert.match(page.text, /value="code" form="ch-start" checked/, 'it opens on the person\u2019s own code');
             assert.match(page.text, /Runs on <b>Studio<\/b> with <b>Codex<\/b> <em class="ch-on">online<\/em>/, 'the line under the box says where and who');
@@ -42,6 +49,18 @@ const { boot, check, done } = require('./helpers/boot');
             const odd = await t.get(`/?machine=${STUDIO}&agent=not-an-agent`, { as: ada });
             assert.match(odd.text, new RegExp(`<option value="${STUDIO}" selected`), 'the machine is still picked');
             assert.match(odd.text, /Runs on <b>Studio<\/b> <em/, 'an agent Codes does not know is not named');
+        });
+
+        await check('a Run here link for an agent not signed in on that machine keeps Auto, says why, and its start is refused', async () => {
+            const page = await t.get(`/?machine=${STUDIO}&agent=opencode`, { as: ada });
+            assert.strictEqual(page.status, 200);
+            assert.doesNotMatch(page.text, /<option value="dev_[^"]*" selected/, 'the machine is not picked for OpenCode');
+            assert.match(page.text, /<option value="opencode\|[^"]*" selected/, 'the agent is still picked');
+            assert.match(page.text, /Studio can\u2019t take OpenCode now \(OpenCode is installed but not signed in here\), so Auto picks one of your ready machines/);
+            const before = await count();
+            const made = await t.get('/chat', { as: ada, form: { mode: 'code', repo: REPO, text: 'Fix it', agent: 'opencode', machine: STUDIO } });
+            assert.match(decodeURIComponent(made.headers.get('location')), /OpenCode is installed but not signed in here/, 'main\u2019s check refuses it at the start');
+            assert.strictEqual(await count(), before, 'nothing started');
         });
 
         await check('the start pins the task to that machine, and its conversation shows one receipt of the hand-over', async () => {

@@ -4,11 +4,18 @@
    engine (the Frame's Run API) decides per message whether it is code, a chat, a task or a computer's work, so a coding
    task started here is the same run in the menu's Vibe on every site.
    It takes over only once ov-run.js has `page` and the navbar has the person's token: until then, and when either never
-   comes, the server-rendered page (public/js/chat.js) stays and works. ?prompt= fills the box. */
+   comes, the server-rendered page (public/js/chat.js) stays and works, and it stays while its Runs on offers a machine
+   per coding agent (below). ?prompt= fills the box. */
 (function () {
   'use strict';
   var app = document.querySelector('[data-chat]');
   if (!app) return;
+  // Runs on, per coding agent (plan new 49): the form lists each agent's own machines, Ready or why not (installed is not
+  // signed in), and POST /chat checks the pair again. Neither surface below can carry that choice: the session's places
+  // come from the Frame, and the harness page knows a machine only as online or not. While the form offers it, the form
+  // stays, rather than a list that flattens the machines and drops why one cannot be picked.
+  var perAgent = app.querySelector('select[name="machine"][data-ch-agents]');
+  if (perAgent && String(perAgent.getAttribute('data-ch-agents') || '').trim()) return;
   // The phone box is ~170 px wide: these examples fit whole at the 14 px the shared suggestion line uses.
   var PHONE_EXAMPLES = ['Fix a failing test', 'Explain this codebase', 'Add tests for a change', 'Make a small web page', 'Review last commit'];
   var STARTERS = [
