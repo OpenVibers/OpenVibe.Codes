@@ -265,7 +265,7 @@ const { createBenchPublisher } = require('../server/domain/bench-publisher');
 
         await check('stop-withdraws: a benchmark task stopped or cancelled lets go of its matrix\'s waiting cells, never hands its slot to them', async () => {
             const sessionRows = (subject, session) => db.many("SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref->'bench'->>'session' = $2 ORDER BY created_at, id", [subject, session]);
-            const waitingOf = (subject, session) => db.value("SELECT COUNT(*)::int AS n FROM codes_bench_waiting WHERE subject = $1 AND session = $2 AND task_id IS NULL", [subject, session]).then(Number);
+            const waitingOf = (subject, session) => db.value("SELECT COUNT(*)::int AS n FROM codes_bench_waiting WHERE subject = $1 AND session = $2 AND task_id IS NULL AND cancelled_at IS NULL", [subject, session]).then(Number);
             // Stop (the page, the API, the chat): five cells, three run and two wait; a second matrix waits behind it.
             const s = t.network.addUser('bench-queue-stop');
             await queue.admit({ subject: s.subject, project, via: 'service:bench', session: 'w1', cells: [1, 2, 3, 4, 5].map((n) => cell('w1', 'deepseek/a', n)) });
@@ -279,7 +279,15 @@ const { createBenchPublisher } = require('../server/domain/bench-publisher');
             await queue.drain(s.subject);
             assert.strictEqual((await sessionRows(s.subject, 'w1')).length, 3, 'no cell of the stopped matrix started');
             assert.strictEqual((await sessionRows(s.subject, 'w2')).length, 1, 'the freed slot went to the other matrix');
-            assert.deepStrictEqual(await queue.counts(s.subject, 'w1'), { total: 3, running: 2, ended: 1, waiting: 0 });
+            // Withdrawn as a cancelled matrix's cells are (#820): each keeps its row without its prompt and counts as
+            // ended, so the matrix still answers its whole size and running + ended + waiting = total.
+            assert.deepStrictEqual(await queue.counts(s.subject, 'w1'), { total: 5, running: 2, ended: 3, waiting: 0 });
+            const withdrawn = await db.many('SELECT args, actor_ref, cancelled_at FROM codes_bench_waiting WHERE subject = $1 AND session = $2 AND task_id IS NULL', [s.subject, 'w1']);
+            assert.strictEqual(withdrawn.length, 2, 'the withdrawn cells keep their rows');
+            for (const w of withdrawn) {
+                assert.ok(w.cancelled_at != null, 'a withdrawn cell is cancelled');
+                assert.deepStrictEqual([w.args, w.actor_ref].map((v) => JSON.stringify(typeof v === 'string' ? JSON.parse(v) : v)), ['{}', '{}'], 'and has let go of its prompt');
+            }
 
             // Cancel (a service's /tasks/:id/cancel): the same, before Run's cancelled event frees the slot.
             const c = t.network.addUser('bench-queue-cancel');
