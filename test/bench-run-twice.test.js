@@ -11,6 +11,7 @@ const assert = require('assert');
 const http = require('http');
 const { boot, check, done } = require('./helpers/boot');
 const { movedTo } = require('../server/http/moved');
+const { parseArgs } = require('../harness/job');
 
 (async () => {
     // A stand-in OpenVibe.Bench. While `hold` is set it keeps every definition read open until the test lets go.
@@ -131,9 +132,31 @@ const { movedTo } = require('../server/http/moved');
             assert.strictEqual(reads.length - before, 2);
         });
 
+        await check('the same request admitted twice past the route (another process, or a lost answer) is one matrix, under the person\'s lock', async () => {
+            const hal = t.network.addUser('hal-lock');
+            const queue = t.ctx.benchQueue;
+            const repeatOf = { request: 'req-hal-1', since: t.ctx.store.now() - 60_000 };
+            const cell = (session) => ({
+                args: parseArgs(JSON.stringify({ kind: 'bench', prompt: 'Draw a cat as SVG.', agent: 'deepseek', model: 'deepseek/a' })),
+                actorRef: { bench: { request: 'req-hal-1', run_id: `brn_${session}`, task_count: 1, session, model: 'deepseek/a', harness: 'deepseek', task_id: 'cat' } },
+            });
+            const project = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
+            const [a, b] = await Promise.all([
+                queue.admit({ subject: hal.subject, project, via: 'svc:bench', session: 'hal-a', cells: [cell('hal-a')], repeatOf }),
+                queue.admit({ subject: hal.subject, project, via: 'svc:bench', session: 'hal-b', cells: [cell('hal-b')], repeatOf }),
+            ]);
+            assert.deepStrictEqual([a.replay, b.replay, b.session], [false, true, 'hal-a']);
+            const rows = await t.ctx.store.db.many("SELECT id FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench'", [hal.subject]);
+            assert.strictEqual(rows.length, 1, 'one matrix of one task');
+            // Another service's matrix, and the same request made longer ago than `since`, are not taken for a repeat.
+            assert.strictEqual(await queue.recent({ subject: hal.subject, via: 'svc:other', ...repeatOf }), null);
+            assert.strictEqual(await queue.recent({ subject: hal.subject, via: 'svc:bench', request: 'req-hal-1', since: t.ctx.store.now() + 60_000 }), null);
+        });
+
         await check('the run address with a trailing slash (which Express serves) stays here too', async () => {
             const at = (p) => movedTo({ path: p, originalUrl: p });
             assert.strictEqual(at('/api/v1/benchmarks/svg-1/run/'), null);
+            assert.strictEqual(at('/api/v1/benchmarks/svg-1/RUN'), null, 'Express matches the letter case loosely too');
             assert.strictEqual(at('/api/v1/benchmarks/svg-1/'), 'https://openvibe.services/api/v1/benchmarks/svg-1/');
             assert.strictEqual(at('/api/v1/benchmarks/svg-1/run/x'), 'https://openvibe.services/api/v1/benchmarks/svg-1/run/x');
         });

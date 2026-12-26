@@ -128,8 +128,8 @@ No path in Codes sends or accepts a shared loopback key (tested by grep and at r
 - [test/task-cli.test.js](test/task-cli.test.js) — `openvibe-codes task` against a stand-in Codes: the flags become the API's body and query, `--follow` reads the event stream as lines and ends on the outcome, and the exit code (0 done, 1 refused or needs someone, 2 the command line or the token).
 - [test/moved.test.js](test/moved.test.js) — every former console address answers 301 or 308 to the same path on openvibe.services, and what stays here is untouched.
 - [test/bench-run-route.test.js](test/bench-run-route.test.js) — Bench's start of a benchmark run is answered here against a stand-in Bench, never redirected with the person's token; Bench's other benchmark addresses still move.
-- [test/bench-run-twice.test.js](test/bench-run-twice.test.js) — that start sent twice starts one matrix: a double click is refused while the first is under way (429), a retry within ten minutes answers the matrix already started, and two starts at once cannot both pass the daily cap.
-- [test/bench-run-free-minutes.test.js](test/bench-run-free-minutes.test.js) — that start, with the daily free minutes on shared nodes on, answers a matrix that runs out part-way with the same 429 `codes.free_minutes_used` as every other start, saying how many of its tasks started.
+- [test/bench-run-twice.test.js](test/bench-run-twice.test.js) — that start sent twice (Bench sends no Idempotency-Key) admits one matrix: a double click is refused while the first is under way (429), a retry within ten minutes answers the matrix already admitted (also when the first answer was lost before it, under the person's lock), a stopped matrix starts anew, and two starts at once cannot both pass the daily cap.
+- [test/bench-run-free-minutes.test.js](test/bench-run-free-minutes.test.js) — that start, with the daily free minutes on shared nodes on, admits a matrix that runs out part-way whole (202, never 502): what the minutes cover runs and the rest waits in the person's benchmark line.
 - [test/auth-jwks.test.js](test/auth-jwks.test.js) — the Network signing key is fetched and verified: the last good keys through an outage, backoff, readiness reporting the cache.
 - [test/security-session.test.js](test/security-session.test.js) — a session cookie must hold a Network session token, not a FedCM assertion or an app/service token.
 - [test/security-secrets.test.js](test/security-secrets.test.js) — no secret reaches a response, the database or a log line.
@@ -158,9 +158,19 @@ Behind `CODES_AI_CATALOG` (off by default), the model pickers read OpenVibe.AI's
 
 `/api/v1` limits who calls it, once the caller is known and before any work: `server/http/actor-limits.js`, openvibe-sdk/limits, roadmap WS-R task 4. A signed-in person counts as `user:usr_…`, anyone else by address. Past a limit: `429` problem+json `rate_limited` with `Retry-After`, one `[Limits]` log line and `codes_rate_limited_total{limit,window}`. Reads: `CODES_LIMITS_MINUTE` / `CODES_LIMITS_HOUR` (120 / 3000); the router: 30 a minute, 600 an hour. Never limited per actor: `/api/health`, `/api/ready`, `/release.json`, `/metrics`, sign-in and the public pages (the per-address limit bounds them).
 
+### Benchmark matrices: three tasks at a time
+
+`POST /api/v1/benchmarks/:id/run` (Bench only) admits a whole matrix of tasks × models × harnesses × repetitions, but at most three of a person's benchmark tasks run at once, whichever matrix or cell they belong to ([server/domain/bench-queue.js](server/domain/bench-queue.js), migration 0063). What fits starts now; the rest waits in `codes_bench_waiting` and starts, oldest first, when one of the person's benchmark tasks ends (and from a five-minute sweep after a restart). The three slots are one reservation in the database, shared by every Codes process and by Continue: a benchmark task carried on while three run is refused (`429 codes.bench_concurrency_limit`). A waiting cell is claimed, never deleted, while its task starts under the key `bench:<cell>`, so a hand-off interrupted before or after the task was made is taken over after ten minutes and the cell still runs once; a cell erased with the person's account never starts, and a task it was starting is stopped. The daily cap (`CODES_BENCH_DAILY_TASKS`) counts started and waiting tasks and is checked under the same lock as the admission. An `Idempotency-Key` header makes a retried request answer its first matrix (`200`, `created: false`) for a day. The answer says `total` (the matrix), `running` (its tasks live now), `ended` (its tasks that ended, including one that could not start), `waiting` (its cells waiting for a slot; `running + ended + waiting = total`) and `limit`. A benchmark run is published to Bench once, with each task once.
+
+`GET /api/v1/benchmarks/sessions/:session` answers the same counts for one matrix, and `POST /api/v1/benchmarks/sessions/:session/cancel` cancels the whole matrix: its waiting cells never start (they count as `ended`, and the answer says how many were `cancelled`), its live tasks stop (`stopped`), and their slots go to the person's other waiting cells. The person reaches every matrix of theirs; a service (`codes.task.read` / `codes.task.cancel` with `X-OV-Subject`) only the ones it admitted. A run of a cancelled matrix is never published (a cell cancelled before it started leaves it short of tasks, and a task stopped on purpose is never a result), and a retried request with the same `Idempotency-Key` still answers the cancelled matrix (migration 0064).
+
 ### Race matches and OpenVibe.Bench
 
 Race mode records a finished comparison at OpenVibe.Bench's `POST /api/v1/matches` with Codes' Network service token for audience `openvibe.bench`, scope `bench.judgement.cast` (the same capability Bench requires on the route). Network must grant it to the `codes` client. An absent grant (`invalid_scope`, or Bench's 401/403) is not an error: the race runs, the match is skipped once with `[Codes] race … match skipped: …`, and the race page says it was not recorded.
+
+### Benchmark runs and the model that answered
+
+A verified benchmark run that Codes publishes to OpenVibe.Bench (`POST /api/v1/runs`, [server/domain/bench-publisher.js](server/domain/bench-publisher.js)) keeps `model` as the model that was asked for. Its `route` also carries the proof of who answered: `requested_model`, `received_models` (each model a final answer named, after any hand-off: `resolved_model` or `reported_model`; the model a harness was asked to run, which most adapters copy onto their result, is not proof), `received_model` (set only when every task names the same one), `model_matched` and `receipts` (one `{ task_id, model, receipt_id }` per task). `model_matched` is `true` only when every task names the asked model (a provider prefix, a dated snapshot, or the `@revision` of OpenVibe.AI's exact id when none was asked for count as the same model; an asked revision must be the one that answered). It is `false` when any task names another model, and `null` when this cannot be told (a routed request: `auto` or one of AI's policy aliases such as `openvibe/balanced`; or a task whose answer named no model). A `false` run is still published, and it logs `[Codes] benchmark run … asked for … but was answered by …`. Tested in [test/bench-receipts.test.js](test/bench-receipts.test.js).
 
 ### Telemetry
 
@@ -193,7 +203,7 @@ Reporting a vulnerability: [SECURITY.md](SECURITY.md).
 Part of the [OpenVibe network](https://openvibe.network). Built in the open by [OpenVibers](https://github.com/OpenVibers).
 
 <!-- versions:start -->
-- openvibe-contracts: v0.501.0
-- openvibe-sdk: v0.248.0
-- openvibe-shared: v4.524.0
+- openvibe-contracts: v0.503.0
+- openvibe-sdk: v0.249.0
+- openvibe-shared: v4.526.0
 <!-- versions:end -->
