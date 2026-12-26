@@ -67,13 +67,14 @@ const { boot, check, done } = require('./helpers/boot');
     };
 
     /** The worker's turn ends: the job's state is applied and the engine decides (what the events consumer does). */
-    const endAttempt = async (id, { state = 'succeeded', go = null, session = 'sess-1', turns = 2 } = {}) => {
+    const endAttempt = async (id, { state = 'succeeded', go = null, session = 'sess-1', turns = 2, extra = {} } = {}) => {
         const row = await rowOf(id);
         const result = {
             ok: state === 'succeeded', summary: 'I wrote notes.txt.', files: [{ path: 'notes.txt', added: 1, removed: 0 }],
             tokens: 2000,
             turns, log: [{ t: 'agent', agent: row.agent, session }, { t: 'done', ok: state === 'succeeded', text: 'I wrote notes.txt.' }],
             ...(go ? { goal: go } : {}),
+            ...extra,
         };
         const job = { id: row.job_id, state, result };
         const updated = await t.ctx.tasks.applyEvent(row, { state, job });
@@ -132,6 +133,28 @@ const { boot, check, done } = require('./helpers/boot');
             assert.match(submitted[submitted.length - 1].args.prompt, /exit 1/);
             assert.strictEqual(row.state, 'queued', 'the follow-up is running');
             assert.strictEqual(row.goal.no_progress, 1);
+        });
+
+        await check('the retry after a rejected completion carries that attempt\'s whole diff, never a cut or lossy one (W1-R01)', async () => {
+            // A finished attempt whose whole text patch can rebuild its work keeps nothing on its machine (harness/job.js):
+            // that patch is the work, so the automatic retry the verifier's rejection starts must carry it, or the worker
+            // is told to keep work its fresh clone does not have. A patch cut to fit would not apply, and a lossy one
+            // (bytes its text could not carry) would apply with the wrong bytes: neither is sent.
+            const patch = 'diff --git a/notes.txt b/notes.txt\nnew file mode 100644\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+notes\n';
+            for (const [extra, want] of [
+                [{ patch }, patch],
+                [{ patch, patch_truncated: true }, undefined],
+                [{ patch, patch_lossy: true }, undefined],
+            ]) {
+                next = [{ status: 'rejected', reason: 'notes.txt is empty, so the check failed', check_output: rejectedCheck.check_output }];
+                const id = await startTask();
+                const { attempts } = await endAttempt(id, { go: rejectedCheck, extra });
+                assert.strictEqual(attempts.length, 2, 'the task was carried on');
+                assert.strictEqual(attempts[1].kind, 'continue');
+                const args = submitted[submitted.length - 1].args;
+                assert.strictEqual(args.base_patch, want, JSON.stringify(extra));
+                assert.strictEqual(args.recovery, undefined, 'nothing else carries the work');
+            }
         });
 
         await check('a spent turn budget ends the task stopped by budget, with the reason', async () => {
