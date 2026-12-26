@@ -7,9 +7,12 @@
  *
  *   admit({ subject, project, via, session, cells: [{ args, actorRef }], key, dailyCap })
  *       → { session, replay, started: [rows], counts }   (a known key answers its first matrix, admitting nothing)
+ *       with repeatOf: { request, since } as well, so does, without a key, the same request admitted since then (recent)
+ *   recent({ subject, via, request, since }) → the session of that request admitted since then, or null
  *   counts(subject, session) → { total, running, ended, waiting } of one matrix
  *   drain(subject) → rows started    (also run on every benchmark task's end, and from a sweep for every waiting person)
  *   waiting(subject) → how many cells are waiting
+ *   slots.withdraw(db, subject, session, { inFlight }) → a stopped or cancelled task's matrix lets go of its cells not yet started
  *   owns({ subject, session, via }) → whether the caller has that matrix
  *   cancelSession({ subject, session, via }) → { cancelled, stopped, started } or null (no such session of the caller)
  *
@@ -54,6 +57,22 @@ async function active(db, subject) {
 
 /** Cells not yet started: waiting, or claimed by a hand-off that has not made the task yet (never a cancelled one). */
 const NOT_STARTED = `w.cancelled_at IS NULL AND w.task_id IS NULL AND NOT EXISTS (SELECT 1 FROM run_tasks r WHERE r.subject = w.subject AND r.idempotency_key = 'bench:' || w.id)`;
+
+/**
+ * The person stopped or cancelled a task of this matrix: its cells that have not started are withdrawn, under the
+ * person's lock, so none of them takes the slot the stopped task frees. A withdrawn cell is cancelled as cancelSession
+ * cancels one: it keeps its row without its prompt (so it counts as ended and its request key still answers a retried
+ * request) and never starts. A hand-off in flight whose task does not exist yet is cancelled too, and its worker stops
+ * the task it then makes. `inFlight`: every hand-off still in flight is cancelled, also one whose task exists already
+ * (a stop Run confirmed after its cancelled event freed the slot). → how many cells were withdrawn.
+ */
+async function withdraw(db, subject, session, { inFlight = false, now = Date.now() } = {}) {
+    await lock(db, subject);
+    const which = inFlight ? 'w.task_id IS NULL AND w.cancelled_at IS NULL' : NOT_STARTED;
+    return Number(await db.value(`WITH gone AS (UPDATE codes_bench_waiting w SET cancelled_at = $3, args = '{}'::jsonb, actor_ref = '{}'::jsonb
+            WHERE w.subject = $1 AND w.session = $2 AND ${which} RETURNING 1)
+        SELECT COUNT(*)::int AS n FROM gone`, [subject, String(session), now]));
+}
 
 function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, claimMs = CLAIM_MS }) {
     const db = store.db;
@@ -122,10 +141,20 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
         });
     }
 
+    /**
+     * A task an interrupted hand-off made but never gave to Run (still queued, no job) would hold a slot forever and
+     * never run: it ends as could not start, as a cell Run refused does. Only called once its hand-off is over (the
+     * claim was stale, far past Run's answer time, or this worker's own start threw).
+     */
+    async function settle(task) {
+        if (!task || task.job_id || task.state !== 'queued') return task;
+        return (await tasks.failUnsent(task, 'its start was interrupted before Run had the job')) || task;
+    }
+
     /** Start the claimed cell's task, or find the one an interrupted hand-off already started. */
     async function handOff(subject, cell) {
         const seen = await taskOf(subject, cell.id);
-        if (seen) return seen;
+        if (seen) return settle(seen);
         try {
             return await tasks.start({ subject, project: cell.project_id, args: object(cell.args), via: cell.via, key: cellKey(cell.id), actorRef: object(cell.actor_ref) });
         } catch (e) {
@@ -147,10 +176,16 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
             try {
                 task = await handOff(subject, cell);
             } catch (e) {
-                // Not started: the cell keeps its place at the front of the line for the next end or sweep.
-                await db.exec('UPDATE codes_bench_waiting SET claim = NULL, claimed_at = NULL WHERE id = $1 AND claim = $2 AND task_id IS NULL', [cell.id, token]);
+                // The start threw after it made the task: that task is the cell's (settled if Run never had it).
+                // A lookup that fails throws on with the claim held, and the claim is taken over once stale.
+                const made = await taskOf(subject, cell.id);
+                if (made) task = await settle(made);
                 log.warn(`[Codes] a waiting benchmark task did not start: ${String(e && e.message).slice(0, 200)}`);
-                break;
+                if (!task) {
+                    // Not started: the cell keeps its place at the front of the line for the next end or sweep.
+                    await db.exec('UPDATE codes_bench_waiting SET claim = NULL, claimed_at = NULL WHERE id = $1 AND claim = $2 AND task_id IS NULL', [cell.id, token]);
+                    break;
+                }
             }
             // The cell records its task and lets go of its prompt; the row stays a day for a retried request.
             const kept = await db.maybe(`UPDATE codes_bench_waiting SET task_id = $2, claim = NULL, claimed_at = NULL, args = '{}'::jsonb, actor_ref = '{}'::jsonb
@@ -173,6 +208,27 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
         return row ? row.session : null;
     }
 
+    /**
+     * A request without an Idempotency-Key (Bench sends none) sent again: the matrix the same caller admitted for the
+     * same request (actor_ref.bench.request, a hash of the benchmark, models, harnesses and repeat) since `since`, read
+     * from its cells and the tasks they started. Only the latest one counts, and only while none of it was stopped: a
+     * matrix the person stopped or cancelled is ended on purpose, so the same request starts a new one. Null otherwise.
+     */
+    async function recent({ subject, via = null, request, since }) {
+        if (!request) return null;
+        const row = await db.maybe(`SELECT w.session FROM codes_bench_waiting w
+                LEFT JOIN run_tasks r ON r.subject = w.subject AND r.idempotency_key = 'bench:' || w.id
+                WHERE w.subject = $1 AND w.via IS NOT DISTINCT FROM $2::text AND w.created_at >= $3
+                  AND COALESCE(r.actor_ref, w.actor_ref)->'bench'->>'request' = $4
+                ORDER BY w.created_at DESC, w.n LIMIT 1`, [subject, via, since, String(request)]);
+        if (!row) return null;
+        const stopped = await db.maybe(`SELECT 1 AS stopped WHERE
+                EXISTS (SELECT 1 FROM codes_bench_waiting WHERE subject = $1 AND session = $2 AND cancelled_at IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND actor_ref->'bench'->>'session' = $2 AND state = 'cancelled')`,
+        [subject, row.session]);
+        return stopped ? null : row.session;
+    }
+
     /** Benchmark tasks the person started today plus the cells still waiting: what the daily cap counts. */
     async function usedToday(subject, now) {
         const today = now - (now % DAY_MS);
@@ -184,13 +240,15 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
      * Admit a matrix: under the person's lock, a known key answers its first matrix; otherwise the daily cap is checked
      * against what is already started or waiting and every cell is written, in one transaction. Then what fits starts.
      */
-    function admit({ subject, project, via = null, session, cells, key = null, dailyCap = null }) {
+    function admit({ subject, project, via = null, session, cells, key = null, dailyCap = null, repeatOf = null }) {
         return serial(subject, async () => {
             const at = store.now();
             const admitted = await store.tx(async () => {
                 await lock(db, subject);
                 const known = await replay(subject, key);
                 if (known) return { session: known, replay: true };
+                const repeated = repeatOf ? await recent({ subject, via, ...repeatOf }) : null;
+                if (repeated) return { session: repeated, replay: true };
                 if (dailyCap != null && await usedToday(subject, at) + cells.length > dailyCap) {
                     throw Object.assign(new Error(`The daily benchmark task cap is ${dailyCap}.`), { code: 'codes.bench_daily_limit', status: 429 });
                 }
@@ -265,7 +323,7 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
         });
     }
 
-    return { admit, replay, counts, drain, drainAll, onTaskEnded, waiting, owns, cancelSession, active: (subject) => active(db, subject), limit };
+    return { admit, replay, recent, counts, drain, drainAll, onTaskEnded, waiting, owns, cancelSession, active: (subject) => active(db, subject), limit };
 }
 
-module.exports = { createBenchQueue, ACTIVE_LIMIT, CLAIM_MS, slots: { lock, active, limit: ACTIVE_LIMIT } };
+module.exports = { createBenchQueue, ACTIVE_LIMIT, CLAIM_MS, slots: { lock, active, withdraw, limit: ACTIVE_LIMIT } };

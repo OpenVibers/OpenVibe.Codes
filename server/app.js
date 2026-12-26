@@ -370,9 +370,11 @@ async function createApp(opts = {}) {
     }
     const taskBridge = require('./domain/task-bridge').createTaskBridge({ store, now: store.now, secret: config.taskBridge.secret });
     ctx.taskBridge = taskBridge;   // the owner's page (/bridge) reads it too
-    app.use('/api/v1', require('./http/task-bridge-api').createTaskBridgeApi({ config, keys, bridge: taskBridge, actorLimits: ctx.actorLimits, log }));
+    // The harnesses that connected, by what each said it supports (announce_harness on /mcp/tasks).
+    const bridgeHarnesses = require('./domain/bridge-harnesses').createBridgeHarnesses({ store, bridge: taskBridge, now: store.now });
+    app.use('/api/v1', require('./http/task-bridge-api').createTaskBridgeApi({ config, keys, bridge: taskBridge, harnesses: bridgeHarnesses, actorLimits: ctx.actorLimits, log }));
     // The same bridge as MCP tools for a person's own harness (POST /mcp/tasks, Network OAuth): off with the bridge.
-    app.use(require('./http/task-bridge-mcp').createTaskBridgeMcp({ config, keys, bridge: taskBridge, actorLimits: ctx.actorLimits, log }));
+    app.use(require('./http/task-bridge-mcp').createTaskBridgeMcp({ config, keys, bridge: taskBridge, harnesses: bridgeHarnesses, actorLimits: ctx.actorLimits, log }));
     // Mission Control as JSON (GET /api/v1/me/mission, plan new 189): only with CODES_MISSION_CONTROL on, like the page.
     if (config.missionControl && config.missionControl.enabled) app.use('/api/v1', require('./http/mission-page').createMissionApi(ctx));
     app.use('/api/v1', require('./http/spare-api').createSpareApi({ config, keys, spare: ctx.spare, actorLimits: ctx.actorLimits, log }));
@@ -420,7 +422,8 @@ async function createApp(opts = {}) {
     const agentLayer = express();
     ctx.renderPublicPage = require('./agent-pages').createAgentPages(ctx, pageRoutes.publicViews, { home: () => c4Routes && c4Routes.visitorHome() }).renderPublicPage;
     require('openvibe-shared/agent-layer').mount(agentLayer, {
-        descriptor: require('./agent-descriptor'),
+        // With the task bridge serving, /mcp/tasks is Codes' own MCP server, listed before the network's.
+        descriptor: require('./http/task-bridge-mcp').advertise(require('./agent-descriptor'), config),
         render: ctx.renderPublicPage,
     });
     app.use((req, res, next) => {

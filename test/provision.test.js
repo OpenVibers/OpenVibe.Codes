@@ -16,11 +16,13 @@ const { adaptersFor } = require('../harness');
 const locker = require('openvibe-sdk/locker');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ovc-prov-'));
-// A stand-in npm: `install -g --prefix <dir> <pkg>` writes <dir>/bin/claude (prints its version); `cache add` succeeds.
+// A stand-in npm: `view` names 9.9.9 with its tarball; `install -g --prefix <dir> <pkg>` writes <dir>/bin/claude (prints
+// its version); `cache add` succeeds.
 function fakeNpm(dir) {
     const npm = path.join(dir, 'fake-npm');
     fs.writeFileSync(npm, `#!/bin/sh
 if [ "$1" = "cache" ]; then exit 0; fi
+if [ "$1" = "view" ]; then echo '{"version":"9.9.9","dist.tarball":"https://registry.npmjs.org/x/-/x-9.9.9.tgz"}'; exit 0; fi
 prefix=""; while [ $# -gt 0 ]; do [ "$1" = "--prefix" ] && { prefix="$2"; shift; }; shift; done
 mkdir -p "$prefix/bin"
 printf '#!/bin/sh\\necho "9.9.9 (Claude Code)"\\n' > "$prefix/bin/claude"; chmod +x "$prefix/bin/claude"

@@ -479,6 +479,9 @@ html[data-ov-motion="off"] .ag-fold > summary::after { transition: none; }
 .sp-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--c4-accent); transition: width .4s ease; }
 .sp-window.is-low .sp-bar > span { background: var(--c4-open-ink, #b45309); }
 .sp-window.is-full .sp-bar > span { background: var(--c4-danger); }
+.sp-credits { display: grid; gap: 4px; padding-top: 8px; border-top: 1px dashed var(--c4-line); }
+.sp-credit-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.sp-credit-list .sp-wline span { overflow-wrap: anywhere; min-width: 0; }
 .sp-form, .sp-add { display: grid; gap: 12px; }
 .sp-form label, .sp-add label { display: grid; gap: 6px; min-width: 0; }
 .sp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 9.5rem), 1fr)); gap: 12px; }

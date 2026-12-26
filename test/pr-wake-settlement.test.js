@@ -503,16 +503,26 @@ const deadline = (promise) => {
                 await deadline(first.entered);
                 next = async (o) => { const j = mint(o); await second.wait(); return j; };
                 let settled;
+                let aSettledYet = false;
                 const aSettled = new Promise((r) => { settled = r; });
                 db.exec = async (...args) => {
                     const out = await exec(...args);
-                    if (args[0].startsWith('UPDATE pr_bindings SET task_id')) settled();
+                    if (args[0].startsWith('UPDATE pr_bindings SET task_id')) { aSettledYet = true; settled(); }
                     return out;
                 };
+                let claimed;
+                const bClaimed = new Promise((r) => { claimed = r; });
                 let calls = 0;
                 t.ctx.store.tx = async (fn) => {
                     // Only B runs while A waits on Run: its claims of bindings 1-4 found A's slot; the fifth is the last one.
-                    if (++calls === 5) { first.open(); await aSettled; }
+                    if (++calls === 5) {
+                        first.open(); await aSettled;
+                        try { return await tx(fn); } finally { claimed(); }
+                    }
+                    // A's slot settled inside a transaction that is already open; A's next one (its claim of the bindings
+                    // after the first) waits for B's claim of the fifth, which waits on A's commit. Otherwise on a loaded
+                    // PostgreSQL A can take the PR's lock first, claim fix 2 itself and wait on B's Run gate.
+                    if (aSettledYet) await bClaimed;
                     return tx(fn);
                 };
                 b = deliver(red(n, 'another CI'));

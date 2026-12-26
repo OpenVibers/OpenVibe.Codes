@@ -48,13 +48,20 @@ const { movedTo } = require('../server/http/moved');
         assert.strictEqual(movedTo({ path: '/auth/login', originalUrl: '/auth/login' }), null, 'sign-in stays');
     });
 
-    await check('a benchmark session\'s read and cancel stay; starting a benchmark moves, whatever its id', async () => {
+    await check('a benchmark session\'s read and cancel stay, and so does starting a benchmark, whatever its id or letter case', async () => {
         const session = encodeURIComponent('bmk_demo:1766400000000:abc123');
         for (const p of [`/api/v1/benchmarks/sessions/${session}`, `/api/v1/benchmarks/sessions/${session}/cancel`]) {
             assert.strictEqual(movedTo({ path: p, originalUrl: p }), null, p);
         }
-        // `sessions` is a benchmark id like any other here: its run is on Services, as every other /benchmarks/:id/run.
-        for (const p of ['/api/v1/benchmarks/bmk_demo/run', '/api/v1/benchmarks/sessions/run', '/api/v1/benchmarks/sessions/run/', '/api/v1/benchmarks/sessions/RUN']) {
+        // `sessions` is a benchmark id like any other here: its run is started here, as every other /benchmarks/:id/run,
+        // in every form Express serves it, so the person's X-OV-User-Token is never carried across a 308.
+        for (const p of ['/api/v1/benchmarks/bmk_demo/run', '/api/v1/benchmarks/bmk_demo/RUN', '/api/v1/benchmarks/sessions/run', '/api/v1/benchmarks/sessions/run/', '/api/v1/benchmarks/sessions/RUN']) {
+            const r = await t.get(p, { method: 'POST', json: {} });
+            assert.notStrictEqual(r.status, 308, `${p}: redirected to ${r.headers.get('location')}`);
+            assert.strictEqual(r.headers.get('location'), null, p);
+        }
+        // Bench's own benchmark addresses are not served here and still move.
+        for (const p of ['/api/v1/benchmarks/bmk_demo', '/api/v1/benchmarks/bmk_demo/run/x', '/api/v1/benchmarks/a/b/run']) {
             const r = await t.get(p, { method: 'POST', json: {} });
             assert.strictEqual(r.status, 308, `${p}: ${r.status}`);
             assert.strictEqual(r.headers.get('location'), `https://openvibe.services${p}`, p);
