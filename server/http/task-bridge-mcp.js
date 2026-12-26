@@ -22,7 +22,7 @@ const express = require('express');
 const mcp = require('openvibe-sdk/mcp');
 const { http } = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
-const { bearerSubject } = require('./task-bridge-api');
+const { bearerSubject, bridgeState } = require('./task-bridge-api');
 
 const PATH = '/mcp/tasks';
 const METADATA = `/.well-known/oauth-protected-resource${PATH}`;
@@ -70,9 +70,21 @@ const TOOLS = Object.freeze([
         }, ['request_id', 'instance', 'harness']), annotations: { idempotentHint: true, openWorldHint: false } },
 ]);
 
+/**
+ * The site's agent descriptor (server/agent-descriptor.js) with this endpoint as Codes' own MCP server, so a harness finds
+ * it in /.well-known/mcp.json (before the network's), /.well-known/agent.json and every Markdown twin's "For AI agents".
+ * Only while the bridge serves: off, or on without its secret (a 503), the descriptor is returned unchanged.
+ */
+function advertise(descriptor, config) {
+    if (bridgeState(config) !== 'on') return descriptor;
+    return { ...descriptor, mcp: { transport: 'streamable-http', url: PATH, auth: {
+        type: 'oauth2', pkce: true, bearer: 'the person\'s own Network token',
+        resource_metadata: new URL(METADATA, descriptor.home).href,
+    } } };
+}
+
 function createTaskBridgeMcp({ config, keys, bridge, harnesses, actorLimits, log = console }) {
     const r = asyncRouter();
-    const tb = config.taskBridge || {};
     const resource = `${config.baseUrl}${PATH}`;
     const problem = (req, res, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
     const rpc = (id, result) => ({ jsonrpc: '2.0', id, result });
@@ -80,8 +92,9 @@ function createTaskBridgeMcp({ config, keys, bridge, harnesses, actorLimits, log
     const writes = actorLimits ? actorLimits.budget('codes.bridge.write') : (req, res, next) => next();
 
     r.use([PATH, METADATA], (req, res, next) => {
-        if (!tb.enabled) return problem(req, res, 404, 'not_found', 'no such page');
-        if (typeof tb.secret !== 'string' || tb.secret.length < 32) return problem(req, res, 503, 'bridge.unconfigured', 'the task bridge is switched on without its secret');
+        const state = bridgeState(config);
+        if (state === 'off') return problem(req, res, 404, 'not_found', 'no such page');
+        if (state === 'unconfigured') return problem(req, res, 503, 'bridge.unconfigured', 'the task bridge is switched on without its secret');
         res.set('Cache-Control', 'no-store');
         return next();
     });
@@ -171,4 +184,4 @@ function createTaskBridgeMcp({ config, keys, bridge, harnesses, actorLimits, log
     return r;
 }
 
-module.exports = { createTaskBridgeMcp, TOOLS, PATH, METADATA };
+module.exports = { createTaskBridgeMcp, advertise, TOOLS, PATH, METADATA };

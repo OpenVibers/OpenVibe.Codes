@@ -103,6 +103,10 @@ const TASK = { id: 'spt_1', state: 'queued', priority: 3, agent: 'any', created_
         assert.equal(creditExpiryOf({ kind: 'credit', balance: '0', expires_at: SOON }).balance, 0);
         assert.equal(creditExpiryOf({ kind: 'credit', balance: ' 4.567 ', expires_at: SOON }).balance, 4.57);
         assert.equal(creditExpiryOf({ kind: 'credit', balance: '', remaining: 2, expires_at: SOON }).balance, 2, 'a blank balance never hides its alias');
+        for (const big of [1e308, Number.MAX_VALUE, '9'.repeat(308)]) {
+            const b = creditExpiryOf({ kind: 'credit', balance: big, expires_at: SOON }).balance;
+            assert.ok(Number.isFinite(b) && b === Number(big), `${String(big).slice(0, 12)} stays the number read, never Infinity (#824 review)`);
+        }
         const line = loginsLines({ access_token: 'x', credit_grants: [{ type: 'bonus', name: 'bonus', balance: false, expires_at: SOON }] });
         assert.match(line, /bonus, expires 2026-12-22T14:00:00\.000Z \(no reset\)/, 'no "0 left"');
     });
