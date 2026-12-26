@@ -6,6 +6,7 @@
  *   $OPENVIBE_CODES_HOME, else $XDG_STATE_HOME/openvibe-codes, else ~/.local/state/openvibe-codes
  *     runs/<run id>.jsonl      every event of the run, each tagged with its attempt and agent
  *     runs/<run id>.json       the run's summary: prompt (first 500 characters), working directory, attempts, result
+ *                              (written when the run ends: a run cut off before that has only its journal)
  *     sessions/<id>.json       an API agent's conversation, so `resume` continues it
  *
  * Files are created 0600 in 0700 directories: a run's events can quote the code it worked on.
@@ -39,6 +40,21 @@ function createStore({ env = process.env } = {}) {
             const d = dir('runs');
             return fs.readdirSync(d).filter((f) => f.endsWith('.json')).sort().reverse().slice(0, limit)
                 .map((f) => { try { return JSON.parse(fs.readFileSync(path.join(d, f), 'utf8')); } catch { return null; } }).filter(Boolean);
+        },
+        /**
+         * The events of the newest runs that have a journal and no summary: a run still going, or one cut off before it
+         * ended (its process killed, the machine restarted), whose summary is written only at its end. A line a kill
+         * left half-written is skipped; the rest of the journal still counts.
+         */
+        unsummarized(limit = 20) {
+            const d = dir('runs');
+            const names = new Set(fs.readdirSync(d));
+            return [...names].filter((f) => f.endsWith('.jsonl') && !names.has(f.slice(0, -1))).sort().reverse().slice(0, limit)
+                .map((f) => {
+                    let text = '';
+                    try { text = fs.readFileSync(path.join(d, f), 'utf8'); } catch { return []; }
+                    return text.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+                });
         },
         load(sessionId) { try { return JSON.parse(fs.readFileSync(path.join(dir('sessions'), `${safe(sessionId)}.json`), 'utf8')); } catch { return null; } },
         save(sessionId, data) { write(path.join(dir('sessions'), `${safe(sessionId)}.json`), JSON.stringify(data)); },
