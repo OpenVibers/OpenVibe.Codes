@@ -14,10 +14,12 @@
  * - the placement counts learned about their tasks (placement_outcomes, A1): option keys and weights, never text;
  * - their conductor's turns (codes_conductor_messages, C9b) and the approvals it asked them (codes_approvals);
  * - the events Codes sent about them (codes_outbox);
+ * - the benchmark tasks still waiting for a slot (codes_bench_waiting, plan 276);
  * - the free minutes they used on OpenVibe's shared nodes (codes_free_minute_holds, plan new 269): per UTC day, what
  *   each job held and used, and the one lock row per person that keeps two starts from taking the last minute;
  * - the tasks they queued for their own worker and what it reported (codes_bridge_tasks, plan new 268), with the
- *   answers kept for the worker's retries (codes_bridge_requests): never a claim;
+ *   answers kept for the worker's retries (codes_bridge_requests): never a claim; and the harnesses that connected to it,
+ *   with what each said it supports (codes_bridge_harnesses);
  * - telemetry samples that name them: the SDK covers telemetry_samples itself (telemetry.json, then subject NULL).
  *
  * Export carries the tasks whole, and the task-keyed rows as session-lines.json, attempts.json and proof.json.
@@ -26,7 +28,8 @@
  * Run's to answer for.
  *
  * test/account-data.test.js asserts uncovered() is empty, so a new table with a person column fails CI until it is
- * added to TABLES or TASK_KEYED, or exempted there with a reason.
+ * added to TABLES or TASK_KEYED, or exempted there with a reason. A TASK_KEYED entry with key and parent must be a
+ * real cascading foreign key (the same test checks the schema); one without them is covered by extraExport/extraErase.
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
 
@@ -55,6 +58,9 @@ const TABLES = [
     // Spare usage (plan §AD.37): the person's list and when it may run; they leave with them and are erased with them.
     { table: 'codes_spare_settings', subject: 'subject', file: 'spare-settings.json', order: 'updated_at', columns: ['enabled', 'reset_within_hours', 'min_left_pct', 'keep_pct', 'max_running', 'agents', 'updated_at'] },
     { table: 'codes_spare_tasks', subject: 'subject', file: 'spare-tasks.json', order: 'created_at', columns: ['id', 'title', 'prompt', 'repo', 'agent', 'priority', 'repeat', 'state', 'task_id', 'last_agent', 'last_window', 'note', 'runs', 'created_at', 'updated_at', 'started_at', 'ended_at'] },
+    // Benchmark tasks waiting for one of the person's three slots (plan 276): the prompt and model of each, which
+    // matrix it belongs to. They leave with the person and are erased with them, so nothing starts after deletion.
+    { table: 'codes_bench_waiting', subject: 'subject', file: 'bench-waiting.json', order: 'created_at', columns: ['id', 'session', 'project_id', 'request_key', 'args', 'actor_ref', 'n', 'task_id', 'cancelled_at', 'created_at'] },
     // The repositories a person watches for issues to work on (plan §AD.6 (2)): erased with them.
     { table: 'codes_issue_watches', subject: 'subject', file: 'issue-watches.json', order: 'created_at', columns: ['id', 'repo', 'label', 'created_at', 'checked_at', 'tickets'] },
     // The files a person attached to a message (owner 2026-11-07): what they are and which turn they belong to. The
@@ -108,6 +114,10 @@ const TABLES = [
         columns: ['id', 'kind', 'role', 'instruction', 'allowed_paths', 'idempotency_key', 'state', 'revision', 'lease_expires_at', 'progress', 'result', 'created_at', 'updated_at'],
     },
     { table: 'codes_bridge_requests', subject: 'subject', file: 'bridge-requests.json', order: 'created_at', columns: ['request_id', 'op', 'response', 'created_at'] },
+    {
+        table: 'codes_bridge_harnesses', subject: 'subject', file: 'bridge-harnesses.json', order: 'first_seen_at',
+        columns: ['instance', 'kind', 'name', 'version', 'transport', 'protocol_version', 'resume', 'cancel', 'subagents', 'scheduler', 'owns_schedule', 'first_seen_at', 'last_seen_at'],
+    },
 ];
 
 // The rows that hang under a person's tasks: exported under the task, erased before it.
@@ -125,8 +135,9 @@ const TASK_KEYED = [
     // The approvals the person decided, and the ones still waiting when their account is erased.
     { table: 'codes_approvals', file: 'approvals.json', columns: 'l.id, l.task_id, l.tool, l.summary, l.decision, l.message, l.created_at, l.decided_at', order: 'l.created_at ASC', kind: 'approvals', max: TASK_ROWS_MAX },
     // A message sent while an attempt ran (ask 354): what the person said, taken by the next attempt.
+    // Its task_id is a foreign key to run_tasks with ON DELETE CASCADE (0039): a task child the schema proves.
     {
-        table: 'codes_task_messages', file: 'task-messages.json',
+        table: 'codes_task_messages', key: 'task_id', parent: 'run_tasks', file: 'task-messages.json',
         columns: 'l.id, l.task_id, l.n, l.text, l.state, l.created_at',
         order: 'l.n ASC', kind: 'task_messages', max: TASK_ROWS_MAX,
     },
@@ -134,6 +145,16 @@ const TASK_KEYED = [
     // The one notice sent per task and state (Codes C9c): no content of its own, erased with the task, not exported.
     { table: 'codes_notices', file: null, kind: 'notices' },
 ];
+
+// What uncovered() is told about these rows (plan W3-RIGHTS-01). A table counts as a task child only where the
+// schema proves it: an entry with key and parent names a foreign key to an owned table declared ON DELETE CASCADE.
+// The others have no such key (task_id is a plain column), so what covers them is this module's own extraExport and
+// extraErase, which find their rows through run_tasks.subject: they are named in `tables` as rows the service
+// handles, never as task-keyed by name alone (the stricter openvibe-sdk uncovered() refuses a bare taskKeyed name).
+const COVERAGE = Object.freeze({
+    tables: [...TABLES, ...TASK_KEYED.filter((k) => !k.parent).map((k) => k.table)],
+    taskKeyed: TASK_KEYED.filter((k) => k.parent).map(({ table, key, parent }) => ({ table, key, parent })),
+});
 
 async function exists(q, table) {
     return Boolean(await q.maybe('SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1', [table]));
@@ -210,6 +231,9 @@ const EXEMPT = {
     // A check row names the person (subject) but hangs under its race (race_id, ON DELETE CASCADE): it is exported
     // and erased with codes_races, never on its own.
     codes_race_checks: 'the check jobs of a race: they hang under codes_races and leave with it (ON DELETE CASCADE)',
+    // The owner's repository sources (ask 348): updated_by names the owner who last saved the setting (owner rank
+    // only), not a person's account data; the rows are site configuration and stay.
+    'repo_picker_sources.updated_by': 'the owner who last saved the repository sources setting, not a person\'s account data',
 };
 
-module.exports = { create, TABLES, TASK_KEYED, TOPICS, EXEMPT };
+module.exports = { create, TABLES, TASK_KEYED, COVERAGE, TOPICS, EXEMPT };

@@ -424,7 +424,28 @@ function descriptor({ root, permission, strict = null, bin }) {
     };
 }
 
+/**
+ * The authority a script gets is the job's, on every harness. The job sets it once (descriptor's permission, the same
+ * one its server's --permission carries); a harness that builds the repository tools itself (Codes' API loop) takes the
+ * narrower of that and its own level, never a wider one. Unknown or missing counts as read.
+ *   permissionOf(descriptor) → 'read' | 'files' | 'edit' | 'full'
+ *   narrower(a, b)           → the one that allows less
+ */
+const RANK = Object.freeze({ read: 0, files: 1, edit: 2, full: 3 });
+function permissionOf(cm) {
+    if (!cm || typeof cm !== 'object') return 'read';
+    if (cm.permission !== undefined) return PERMISSIONS.includes(cm.permission) ? cm.permission : 'read';
+    const args = cm.server && Array.isArray(cm.server.args) ? cm.server.args.map(String) : [];
+    const i = args.indexOf('--permission');
+    return i >= 0 && PERMISSIONS.includes(args[i + 1]) ? args[i + 1] : 'read';
+}
+function narrower(a, b) {
+    const x = PERMISSIONS.includes(a) ? a : 'read';
+    const y = PERMISSIONS.includes(b) ? b : 'read';
+    return RANK[x] <= RANK[y] ? x : y;
+}
+
 /** The hint before a prompt, for a harness with no system prompt of its own to add to. */
 const withHint = (cm, prompt, strict = false) => (cm ? `${cm.hint(strict)}\n\n${prompt || ''}` : prompt);
 
-module.exports = { createRepoTools, createServer, runScript, serveStdio, mcpOptions, hintFor, ready, planFor, serverSpec, withProjectFile, descriptor, withHint, PLANS, PERMISSIONS, LIMITS, INSTRUCTIONS };
+module.exports = { createRepoTools, createServer, runScript, serveStdio, mcpOptions, hintFor, ready, planFor, serverSpec, withProjectFile, descriptor, withHint, permissionOf, narrower, PLANS, PERMISSIONS, LIMITS, INSTRUCTIONS };
