@@ -10,7 +10,7 @@
  *     get(subject)                 → { default_agent, default_machine, notify_done, notify_needs, safety,
  *                                     steps, minutes, no_cloud, only_free, conductor_agent, conductor_model,
  *                                     conductor_fallbacks, conductor_switch_pct, code_mode }
- *     save(subject, patch)         → the saved row, in the same shape
+ *     save(subject, patch[, { harnessFields }]) → the saved row, in the same shape (one locked read-modify-write)
  *
  * "Who leads your tasks" (owner 2026-11-07, migration 0030): the agent and model a conductor starts on. NULL means
  * today's choice, Claude Code on Opus. The failover (migration 0023) is the agents and models it falls back to, in
@@ -89,12 +89,26 @@ function createUserSettings({ store, harnesses = null }) {
     /**
      * Save the choices a form sent. A value that is not one Codes knows is refused with a 422 rather than stored, and a
      * field the form did not send keeps what it had: a partly filled form never wipes the rest.
+     *
+     * opts.harnessFields is a field-level harness_prefs patch (harnessPrefs.patchFields): only what a form changed.
+     *
+     * The read and the write are one transaction on the person's locked row, so two saves at once (two tabs, a form
+     * and the API) apply one after the other: each merges into what the other stored, and neither loses the other's
+     * choice. A person with no row yet gets one inserted first, so there is always a row to lock.
      */
-    async function save(subject, patch = {}) {
+    async function save(subject, patch = {}, opts = {}) {
         if (!USER.test(String(subject || ''))) {
             throw Object.assign(new Error('subject must be a usr_ subject'), { status: 400, code: 'subject.required' });
         }
-        const now = present(await db.maybe('SELECT * FROM codes_user_settings WHERE subject = $1', [subject]));
+        const inTx = (fn) => (store.tx ? store.tx(fn) : db.tx(() => fn()));
+        return await inTx(async () => {
+            await db.exec('INSERT INTO codes_user_settings (subject) VALUES ($1) ON CONFLICT (subject) DO NOTHING', [subject]);
+            const row = await db.maybe('SELECT * FROM codes_user_settings WHERE subject = $1 FOR UPDATE', [subject]);
+            return await write(subject, present(row), patch || {}, opts || {});
+        });
+    }
+
+    async function write(subject, now, patch, { harnessFields } = {}) {
         const next = { ...now };
         if (patch.default_agent !== undefined) {
             const v = patch.default_agent === '' || patch.default_agent == null ? null : String(patch.default_agent);
@@ -125,8 +139,10 @@ function createUserSettings({ store, harnesses = null }) {
         if (patch.no_cloud !== undefined) next.no_cloud = patch.no_cloud === true || patch.no_cloud === '1';
         if (patch.only_free !== undefined) next.only_free = patch.only_free === true || patch.only_free === '1';
         if (patch.code_mode !== undefined) next.code_mode = patch.code_mode === true || patch.code_mode === '1';
-        // Each named agent's entry is replaced; the others stay (/settings/agents, PUT /api/v1/me/settings).
+        // Each named agent's entry is replaced; the others stay (PUT /api/v1/me/settings).
         if (patch.harness_prefs !== undefined) next.harness_prefs = harnessPrefs.merge(next.harness_prefs, patch.harness_prefs, knownAgent);
+        // Only the fields a tab changed, of only the agents it changed (/settings/agents).
+        if (harnessFields !== undefined) next.harness_prefs = harnessPrefs.patchFields(next.harness_prefs, harnessFields, knownAgent);
         if (patch.safety !== undefined) {
             const v = String(patch.safety);
             if (!SAFETY.includes(v)) throw Object.assign(new Error(`the safety level is one of ${SAFETY.join(', ')}`), { status: 422, code: 'settings.safety_unknown' });
