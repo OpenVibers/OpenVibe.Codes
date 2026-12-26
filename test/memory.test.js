@@ -132,21 +132,37 @@ async function startStore() {
 }
 
 (async () => {
-await check('a signed-out visitor is asked to sign in, and sees no note', async () => {
-    const h = await boot();
+// One shared boot and stand-in store for most checks: booting PGlite + the app per check cost ~1.5 s each.
+// Every check resets the recorded calls and restores the seeded notes, so checks stay independent. Two checks also
+// keep their original fixture on a boot of their own (the 'both fixture states' checks), as an independent control.
+const store = await startStore();
+const pristineItems = JSON.parse(JSON.stringify(store.items));
+const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
+const user = h.network.addUser('maria');
+const reset = () => { store.calls.length = 0; store.items.splice(0, store.items.length, ...JSON.parse(JSON.stringify(pristineItems))); };
+try {
+// Both fixture states, kept on purpose next to the shared boot: the original unconfigured fixture (its own boot with
+// no memory store set) is the independent control, so a page that only renders because the shared boot has a store,
+// or because an earlier check left state behind, still fails here.
+await check('both fixture states: a signed-out visitor is asked to sign in and sees no note, on its own unconfigured boot and on the shared boot', async () => {
+    reset();
+    const bare = await boot();
     try {
-        const res = await h.get('/memory');
-        assert.equal(res.status, 200);
-        assert.ok(res.text.includes('Sign in to see your work'), 'the sign-in card');
-        assert.ok(!res.text.includes('Note number'), 'no note');
-    } finally { await h.close(); }
+        assert.notEqual(bare.base, h.base, 'the control is its own boot, not the shared one');
+        assert.notEqual(bare.config.ai.internalUrl, store.url, 'the control has no memory store configured');
+        assert.equal(h.config.ai.internalUrl, store.url, 'the shared boot reaches the stand-in store');
+        for (const [state, t] of [['unconfigured', bare], ['shared', h]]) {
+            const res = await t.get('/memory');
+            assert.equal(res.status, 200, state);
+            assert.ok(res.text.includes('Sign in to see your work'), 'the sign-in card (' + state + ')');
+            assert.ok(!res.text.includes('Note number'), 'no note (' + state + ')');
+        }
+    } finally { await bare.close(); }
 });
 
 await check('every tab renders its own view, and the bar counts the others', async () => {
-    const store = await startStore();
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
-    try {
-        const user = h.network.addUser('maria');
+    reset();
+    {
         const notes = await h.get('/memory?tab=notes', { as: user });
         assert.equal(notes.status, 200);
         assert.ok(notes.text.includes('Note number 1 about how the person works'), 'a note');
@@ -176,14 +192,12 @@ await check('every tab renders its own view, and the bar counts the others', asy
         assert.ok(reads.text.includes('Actor read 3 notes'), 'a read');
         assert.ok(reads.text.includes('for task-9'), 'the purpose');
         assert.ok(!reads.text.includes('Note number'), 'the reads carry no text');
-    } finally { await h.close(); await store.close(); }
+    }
 });
 
 await check('the sources are quiet, the panels repeat no heading, and the menu opens in place', async () => {
-    const store = await startStore();
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
-    try {
-        const user = h.network.addUser('maria');
+    reset();
+    {
         const notes = await h.get('/memory?tab=notes', { as: user });
         // The Remove on a source row is a quiet link, not a bordered pill.
         assert.ok(notes.text.includes('class="c4-quiet-link" href="/memory/remove?source=claude-code"'), 'a quiet Remove link');
@@ -210,14 +224,12 @@ await check('the sources are quiet, the panels repeat no heading, and the menu o
         const remove = await h.get('/memory/remove?source=claude-code', { as: user });
         assert.ok(remove.text.includes('c4-button c4-button-danger'), 'the danger button');
         assert.ok(remove.text.includes('c4-opill c4-opill-quiet" href="/memory?tab=notes"'), 'the quiet way back');
-    } finally { await h.close(); await store.close(); }
+    }
 });
 
 await check('the page never carries the person token, and no note text reaches the logs', async () => {
-    const store = await startStore();
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
-    try {
-        const user = h.network.addUser('maria');
+    reset();
+    {
         const cookie = h.signIn(user);
         const token = cookie.split('=')[1];
         const res = await h.get('/memory?tab=notes', { cookie });
@@ -225,14 +237,12 @@ await check('the page never carries the person token, and no note text reaches t
         assert.ok(!res.text.includes('Bearer '), 'no bearer in the page');
         assert.ok(!h.logs().includes('Note number 1 about'), 'no note text in the logs');
         assert.ok(!h.logs().includes(token), 'no token in the logs');
-    } finally { await h.close(); await store.close(); }
+    }
 });
 
 await check('every form calls the right store route with the person own token, and answers with a flash', async () => {
-    const store = await startStore();
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
-    try {
-        const user = h.network.addUser('maria');
+    reset();
+    {
         const cookie = h.signIn(user);
         const token = cookie.split('=')[1];
         const note = id(1);
@@ -278,14 +288,12 @@ await check('every form calls the right store route with the person own token, a
         // The flash says what happened, and the page it goes back to is the tab it came from.
         const back = await h.get('/memory?tab=suggested&ok=' + encodeURIComponent('The note is kept.'), { cookie });
         assert.ok(back.text.includes('The note is kept.'), 'the flash');
-    } finally { await h.close(); await store.close(); }
+    }
 });
 
 await check('the remove page says what goes, and the one form takes it away', async () => {
-    const store = await startStore();
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
-    try {
-        const user = h.network.addUser('maria');
+    reset();
+    {
         const cookie = h.signIn(user);
         const token = cookie.split('=')[1];
         const page = await h.get('/memory/remove?source=claude-code', { cookie });
@@ -301,28 +309,24 @@ await check('the remove page says what goes, and the one form takes it away', as
         assert.ok(call, 'the store was asked to delete');
         assert.ok(call.query.includes('source=claude-code'), 'by source');
         assert.equal(call.auth, 'Bearer ' + token);
-    } finally { await h.close(); await store.close(); }
+    }
 });
 
 await check('an empty store shows the empty state and how to fill it', async () => {
-    const store = await startStore();
+    reset();
     store.items.length = 0;
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
-    try {
-        const user = h.network.addUser('maria');
+    {
         const res = await h.get('/memory', { as: user });
         assert.equal(res.status, 200);
         assert.ok(res.text.includes('Nothing here yet'), 'the empty line');
         assert.ok(res.text.includes('openvibe-link memory upload'), 'the command');
         assert.ok(res.text.includes('docs/memory.md'), 'the docs');
-    } finally { await h.close(); await store.close(); }
+    }
 });
 
 await check('a cross-site post is refused, and a note id that is not a note never reaches the store', async () => {
-    const store = await startStore();
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
-    try {
-        const user = h.network.addUser('maria');
+    reset();
+    {
         const cross = await h.get('/memory/items/' + id(1) + '/archive', { as: user, method: 'POST', form: { tab: 'notes' }, headers: { origin: 'https://evil.example' } });
         assert.equal(cross.status, 403);
         assert.equal(store.calls.length, 0, 'the store was never asked');
@@ -330,14 +334,12 @@ await check('a cross-site post is refused, and a note id that is not a note neve
         const odd = await h.get('/memory/items/not-a-note/delete', { as: user, method: 'POST', form: { tab: 'notes' } });
         assert.equal(odd.status, 303);
         assert.equal(store.calls.length, 0, 'the store was never asked');
-    } finally { await h.close(); await store.close(); }
+    }
 });
 
 await check('the Import tab walks through the three assistants and offers the paste prompt', async () => {
-    const store = await startStore();
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
-    try {
-        const user = h.network.addUser('maria');
+    reset();
+    {
         const res = await h.get('/memory?tab=import', { as: user });
         assert.equal(res.status, 200);
         assert.ok(res.text.includes('ChatGPT') && res.text.includes('Claude') && res.text.includes('Gemini'), 'the three cards');
@@ -348,76 +350,85 @@ await check('the Import tab walks through the three assistants and offers the pa
         assert.ok(res.text.includes('Preview the answer'), 'the paste form');
         assert.ok(res.text.includes('nothing is kept until you tick it'), 'the consent line');
         assert.ok(!res.text.includes('Note number 1'), 'no note text on the import tab');
-    } finally { await h.close(); await store.close(); }
+    }
 });
 
-await check('an export preview shows every candidate with its own tick, and the page never carries the token', async () => {
-    const store = await startStore();
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
+/**
+ * The export preview walk (post/redirect/get, refresh, a stranger, keep, paste). It runs twice: on its own fresh boot
+ * and store (the original fixture, the independent control) and on the shared boot after the checks before it, so the
+ * in-process preview stash and the stand-in store can not pass it only because of what an earlier check left behind.
+ */
+async function previewWalk(h, store, user) {
+    const cookie = h.signIn(user);
+    const token = cookie.split('=')[1];
+    const { boundary, body } = multipartBody({ provider: 'chatgpt' }, { name: 'export.zip', data: Buffer.from('PK-synthetic') });
+    const posted = await h.get('/memory/import/preview', {
+        cookie, method: 'POST', body, headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    });
+    // Post/redirect/get: the page's script navigates to xhr.responseURL, so the POST must land on a GET-able URL.
+    assert.equal(posted.status, 303, 'the preview POST redirects instead of rendering at a POST-only URL');
+    const previewUrl = posted.headers.get('location') || '';
+    assert.match(previewUrl, /^\/memory\/import\/preview\/[A-Za-z0-9_-]+$/, 'the redirect target is the one-time preview page');
+    const res = await h.get(previewUrl, { cookie });
+    assert.equal(res.status, 200);
+    assert.ok(res.text.includes('I prefer short answers.'), 'the first candidate');
+    assert.ok(res.text.includes('I deploy on Thursdays.'), 'the second candidate');
+    assert.ok(res.text.includes('name="keep" value="k1" checked'), 'ticked by default');
+    assert.ok(res.text.includes('action="/memory/import/' + IMPORT_ID + '/commit"'), 'the commit form');
+    assert.ok(res.text.includes('1 secret was removed'), 'the redaction count');
+    assert.ok(res.text.includes('Discard all'), 'the way out');
+    assert.ok(!res.text.includes(token), 'no person token in the page');
+    assert.ok(!h.logs().includes('I prefer short answers.'), 'no candidate text in the logs');
+    assert.ok(!h.logs().includes(token), 'no token in the logs');
+    const call = store.last('POST', '/api/v1/memory/import/preview');
+    assert.ok(call, 'the store parsed the export');
+    assert.equal(call.auth, 'Bearer ' + token);
+    assert.ok(call.headers['content-type'].startsWith('multipart/form-data; boundary='), 'the form is forwarded untouched');
+    assert.ok(Buffer.from(call.raw, 'latin1').includes(Buffer.from('PK-synthetic')), 'the bytes reached the store');
+    // The picker's XHR follows the 303 itself (consuming nothing): navigation, refresh and back must
+    // all land on the same preview without another upload, until it expires.
+    const again = await h.get(previewUrl, { cookie });
+    assert.equal(again.status, 200, 'a refresh shows the same preview again');
+    assert.ok(again.text.includes('I prefer short answers.'), 'the refreshed preview still carries the candidates');
+    // Another person holding the link gets nothing, and their visit does not spend the owner's preview.
+    const stranger = h.network.addUser('mallory');
+    const foreign = await h.get(previewUrl, { cookie: h.signIn(stranger) });
+    assert.equal(foreign.status, 303, 'only the uploader sees the preview');
+    assert.ok((foreign.headers.get('location') || '').includes('tab=import'));
+    const stillThere = await h.get(previewUrl, { cookie });
+    assert.equal(stillThere.status, 200, 'the foreign visit did not spend the preview');
+    // Keeping the selection ends the preview: the old link then shows no notes and no stale controls.
+    const kept = await h.get('/memory/import/' + IMPORT_ID + '/commit', { cookie, method: 'POST', form: { keep: ['k1'], tab: 'import' } });
+    assert.equal(kept.status, 303);
+    const afterKeep = await h.get(previewUrl, { cookie });
+    assert.equal(afterKeep.status, 303, 'the preview is gone once kept');
+    assert.ok((afterKeep.headers.get('location') || '').includes('tab=import'));
+    assert.ok(!afterKeep.text.includes('I prefer short answers.'), 'no candidate text after keeping');
+    // The pasted-answer path previews through the same redirect.
+    const paste = multipartBody({ provider: 'claude-ai', text: '- I prefer British spelling. [preference]' });
+    const pastePosted = await h.get('/memory/import/preview', {
+        cookie, method: 'POST', body: paste.body, headers: { 'content-type': `multipart/form-data; boundary=${paste.boundary}` },
+    });
+    assert.equal(pastePosted.status, 303, 'a pasted preview redirects the same way');
+    const pastePage = await h.get(pastePosted.headers.get('location') || '', { cookie });
+    assert.equal(pastePage.status, 200, 'the pasted preview page shows');
+    assert.ok(pastePage.text.includes('Keep selected'), 'with its Keep selected form');
+}
+
+await check('both fixture states: an export preview shows every candidate with its own tick, and the page never carries the token', async () => {
+    const ownStore = await startStore();
+    const own = await boot({ env: { CODES_AI_INTERNAL_URL: ownStore.url } });
     try {
-        const user = h.network.addUser('maria');
-        const cookie = h.signIn(user);
-        const token = cookie.split('=')[1];
-        const { boundary, body } = multipartBody({ provider: 'chatgpt' }, { name: 'export.zip', data: Buffer.from('PK-synthetic') });
-        const posted = await h.get('/memory/import/preview', {
-            cookie, method: 'POST', body, headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
-        });
-        // Post/redirect/get: the page's script navigates to xhr.responseURL, so the POST must land on a GET-able URL.
-        assert.equal(posted.status, 303, 'the preview POST redirects instead of rendering at a POST-only URL');
-        const previewUrl = posted.headers.get('location') || '';
-        assert.match(previewUrl, /^\/memory\/import\/preview\/[A-Za-z0-9_-]+$/, 'the redirect target is the one-time preview page');
-        const res = await h.get(previewUrl, { cookie });
-        assert.equal(res.status, 200);
-        assert.ok(res.text.includes('I prefer short answers.'), 'the first candidate');
-        assert.ok(res.text.includes('I deploy on Thursdays.'), 'the second candidate');
-        assert.ok(res.text.includes('name="keep" value="k1" checked'), 'ticked by default');
-        assert.ok(res.text.includes('action="/memory/import/' + IMPORT_ID + '/commit"'), 'the commit form');
-        assert.ok(res.text.includes('1 secret was removed'), 'the redaction count');
-        assert.ok(res.text.includes('Discard all'), 'the way out');
-        assert.ok(!res.text.includes(token), 'no person token in the page');
-        assert.ok(!h.logs().includes('I prefer short answers.'), 'no candidate text in the logs');
-        assert.ok(!h.logs().includes(token), 'no token in the logs');
-        const call = store.last('POST', '/api/v1/memory/import/preview');
-        assert.ok(call, 'the store parsed the export');
-        assert.equal(call.auth, 'Bearer ' + token);
-        assert.ok(call.headers['content-type'].startsWith('multipart/form-data; boundary='), 'the form is forwarded untouched');
-        assert.ok(Buffer.from(call.raw, 'latin1').includes(Buffer.from('PK-synthetic')), 'the bytes reached the store');
-        // The picker's XHR follows the 303 itself (consuming nothing): navigation, refresh and back must
-        // all land on the same preview without another upload, until it expires.
-        const again = await h.get(previewUrl, { cookie });
-        assert.equal(again.status, 200, 'a refresh shows the same preview again');
-        assert.ok(again.text.includes('I prefer short answers.'), 'the refreshed preview still carries the candidates');
-        // Another person holding the link gets nothing, and their visit does not spend the owner's preview.
-        const stranger = h.network.addUser('mallory');
-        const foreign = await h.get(previewUrl, { cookie: h.signIn(stranger) });
-        assert.equal(foreign.status, 303, 'only the uploader sees the preview');
-        assert.ok((foreign.headers.get('location') || '').includes('tab=import'));
-        const stillThere = await h.get(previewUrl, { cookie });
-        assert.equal(stillThere.status, 200, 'the foreign visit did not spend the preview');
-        // Keeping the selection ends the preview: the old link then shows no notes and no stale controls.
-        const kept = await h.get('/memory/import/' + IMPORT_ID + '/commit', { cookie, method: 'POST', form: { keep: ['k1'], tab: 'import' } });
-        assert.equal(kept.status, 303);
-        const afterKeep = await h.get(previewUrl, { cookie });
-        assert.equal(afterKeep.status, 303, 'the preview is gone once kept');
-        assert.ok((afterKeep.headers.get('location') || '').includes('tab=import'));
-        assert.ok(!afterKeep.text.includes('I prefer short answers.'), 'no candidate text after keeping');
-        // The pasted-answer path previews through the same redirect.
-        const paste = multipartBody({ provider: 'claude-ai', text: '- I prefer British spelling. [preference]' });
-        const pastePosted = await h.get('/memory/import/preview', {
-            cookie, method: 'POST', body: paste.body, headers: { 'content-type': `multipart/form-data; boundary=${paste.boundary}` },
-        });
-        assert.equal(pastePosted.status, 303, 'a pasted preview redirects the same way');
-        const pastePage = await h.get(pastePosted.headers.get('location') || '', { cookie });
-        assert.equal(pastePage.status, 200, 'the pasted preview page shows');
-        assert.ok(pastePage.text.includes('Keep selected'), 'with its Keep selected form');
-    } finally { await h.close(); await store.close(); }
+        assert.notEqual(own.base, h.base, 'the control is its own boot, not the shared one');
+        await previewWalk(own, ownStore, own.network.addUser('maria'));
+    } finally { await own.close(); await ownStore.close(); }
+    reset();
+    await previewWalk(h, store, user);
 });
 
 await check('the commit keeps the ticked notes and the flash says what happened', async () => {
-    const store = await startStore();
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
-    try {
-        const user = h.network.addUser('maria');
+    reset();
+    {
         const cookie = h.signIn(user);
         const res = await h.get('/memory/import/' + IMPORT_ID + '/commit', {
             cookie, method: 'POST', form: { keep: ['k1', 'k2'], action: 'keep', tab: 'import' },
@@ -428,14 +439,12 @@ await check('the commit keeps the ticked notes and the flash says what happened'
         const call = store.last('POST', '/api/v1/memory/import/' + IMPORT_ID + '/commit');
         assert.deepStrictEqual(call.body.keep, ['k1', 'k2'], 'only the ticked keys');
         assert.equal(call.auth, 'Bearer ' + cookie.split('=')[1]);
-    } finally { await h.close(); await store.close(); }
+    }
 });
 
 await check('Discard all throws the draft away, and a cross-site upload is refused before the store sees it', async () => {
-    const store = await startStore();
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
-    try {
-        const user = h.network.addUser('maria');
+    reset();
+    {
         const cookie = h.signIn(user);
         const discard = await h.get('/memory/import/' + IMPORT_ID + '/commit', {
             cookie, method: 'POST', form: { action: 'discard', tab: 'import' },
@@ -450,8 +459,9 @@ await check('Discard all throws the draft away, and a cross-site upload is refus
         });
         assert.equal(cross.status, 403);
         assert.equal(store.calls.length, before, 'the store was never asked');
-    } finally { await h.close(); await store.close(); }
+    }
 });
 
+} finally { await h.close(); await store.close(); }
 done();
 })().catch((e) => { console.error(e); process.exit(1); });
