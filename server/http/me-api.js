@@ -16,6 +16,7 @@
  *   GET  /me/agents/sign-in/:job/events        → text/event-stream: what it prints (its sign-in link) and how it ended
  *   POST /me/agents/sign-in/:job/code { code } → { sent }: the code its sign-in page showed you
  *   PUT  /me/settings           → { settings }: save any of them (a field left out keeps what it had)
+ *   GET  /me/free-minutes       → { enforced, daily_minutes, used_minutes, held_minutes, left_minutes, resets_at }: shared-node minutes today
  */
 const express = require('express');
 const { http, validate } = require('openvibe-contracts');
@@ -33,7 +34,7 @@ const LIST_LIMIT = 50;
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const TASK = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 
-function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, userSettings = null, actorLimits, tasks = null, github = null, approvals = null, repoPicker = null, forge = null, homes = null, actorTasks = null, log = console }) {
+function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, userSettings = null, actorLimits, tasks = null, github = null, approvals = null, repoPicker = null, forge = null, homes = null, actorTasks = null, freeMinutes = null, log = console }) {
     const r = asyncRouter();
     const db = store.db;
     const taskStore = tasks || createRunTasks({ store, run, config, log });
@@ -218,6 +219,17 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         return res.json({ settings: await userSettings.get(req.viewer.subject) });
     });
 
+    /**
+     * The person's free coding minutes on shared nodes today (plan new 269): the same policy a task start checks and
+     * /setup shows. `enforced: false` means no daily limit is on here.
+     */
+    r.get('/me/free-minutes', actorLimits.reads('codes.read'), async (req, res) => {
+        const subject = await subjectOf(req);
+        if (!subject) return problem(req, res, 401, 'auth.required', 'sign in to read your free minutes');
+        if (!freeMinutes) return res.json({ enforced: false, daily_minutes: null, used_minutes: 0, held_minutes: 0, left_minutes: null, resets_at: null });
+        return res.json(await freeMinutes.policy(subject));
+    });
+
     r.put('/me/settings', actorLimits.budget('codes.task.start'), json, async (req, res) => {
         if (!signedIn(req)) return problem(req, res, 401, 'auth.required', 'sign in to save your settings');
         if (!sameOrigin(req)) return problem(req, res, 403, 'cross_site', 'cross-site JSON posts are refused');
@@ -289,6 +301,8 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         if (!sameOrigin(req)) return problem(req, res, 403, 'cross_site', 'cross-site posts are refused');
         let row = await own(req, req.params.id);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of yours');
+        // A benchmark task cancelled cancels its matrix: the cells still waiting never take its slot (plan 276).
+        await taskStore.withdrawBench(row);
         if (row.job_id && !TERMINAL.has(row.state)) {
             try { await run.cancel(row.job_id, taskStore.who(row)); } catch (e) { log.warn(`[Codes] cancel ${row.id}: ${e.message}`); }
             row = await taskStore.refresh(row, { force: true });
@@ -331,6 +345,38 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         signIns.set(id, restored);
         return restored;
     };
+    /**
+     * A job of the person's pinned to one of their machines that is no task (an agent sign-in, an agent-home set-up):
+     * on a shared node it holds its free minutes before it is sent (plan new 269), runs no longer than the hold, and
+     * its end settles it (the run.job.* event, events-consumer.js). Their own machine holds nothing. None left today
+     * answers the 429 and sends nothing. → the job, or null when the answer was sent.
+     */
+    async function submitPinned(req, res, { project, args, node, key, wallMs, ttlMs }) {
+        let free = null;
+        try {
+            free = taskStore.freePlacement ? await taskStore.freePlacement({ subject: req.viewer.subject, agent: null, pin: node, key, wallMs }) : null;
+        } catch (e) {
+            if (e && e.code === 'codes.free_minutes_used') { problem(req, res, 429, e.code, e.message); return null; }
+            throw e;
+        }
+        const wall = free && free.hold ? Math.min(wallMs, free.hold.held_ms) : wallMs;
+        let job;
+        try {
+            job = await run.submit({ subject: req.viewer.subject, project, args, node, key, limits: { wall_ms: wall }, ttlMs });
+        } catch (e) {
+            // Run's answer unknown: it may run the job, so its hold stays; a refusal gives it back.
+            if (taskStore.freeAfterFailedSubmit) await taskStore.freeAfterFailedSubmit(free, e, true);
+            problem(req, res, e.status && e.status < 500 ? e.status : 503, e.code || 'codes.run_unavailable', e.message || 'OpenVibe.Run did not answer');
+            return null;
+        }
+        if (taskStore.freeAttach) await taskStore.freeAttach(free, job.id);
+        // The same key within its minute answers Run's first job; when that one already ended, its end settles now.
+        if (free && free.hold && TERMINAL.has(job.state) && taskStore.freeJobEvent) {
+            await taskStore.freeJobEvent(job.id, { state: job.state, job, subject: req.viewer.subject });
+        }
+        return job;
+    }
+
     r.post('/me/agents/:agent/sign-in', actorLimits.budget('codes.task.start'), json, async (req, res) => {
         if (!signedIn(req)) return problem(req, res, 401, 'auth.required', 'sign in to sign your agents in');
         if (!sameOrigin(req)) return problem(req, res, 403, 'cross_site', 'cross-site posts are refused');
@@ -348,13 +394,9 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         let project;
         try { project = await ensureProject(req, res); } catch (e) { return problem(req, res, 503, 'codes.projects_unavailable', 'your projects could not be read: sign in again'); }
         if (!project) return problem(req, res, 409, 'codes.no_project', 'you have no project to run jobs in yet');
-        let job;
-        try {
-            job = await run.submit({ subject: req.viewer.subject, project, args: { mode: 'login', agent }, node: device.device,
-                key: `signin:${agent}:${machine}:${Math.floor(Date.now() / 60_000)}`, limits: { wall_ms: 10 * 60_000 }, ttlMs: 10 * 60_000 });
-        } catch (e) {
-            return problem(req, res, e.status && e.status < 500 ? e.status : 503, e.code || 'codes.run_unavailable', e.message || 'OpenVibe.Run did not answer');
-        }
+        const job = await submitPinned(req, res, { project, args: { mode: 'login', agent }, node: device.device,
+            key: `signin:${agent}:${machine}:${Math.floor(Date.now() / 60_000)}`, wallMs: 10 * 60_000, ttlMs: 10 * 60_000 });
+        if (!job) return undefined;
         signIns.set(job.id, { subject: req.viewer.subject, project, agent, machine: device.device, at: Date.now() });
         for (const [id, s] of signIns) if (Date.now() - s.at > 60 * 60_000) signIns.delete(id);
         log.info(`[Codes] ${req.viewer.subject} signs ${agent} in on ${device.device} (job ${job.id})`);
@@ -473,13 +515,9 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         let env = null;
         const onForge = (h.spec.repos || []).find((x) => forge && forge.host && /^https:/.test(String(x)) && String(x).includes(`//${forge.host}/`));
         if (onForge && forge.jobEnv) env = await forge.jobEnv(req.viewer.subject, onForge).catch(() => null);
-        let job;
-        try {
-            job = await run.submit({ subject: req.viewer.subject, project, args: { mode: 'home', spec: h.spec, ...(env ? { env } : {}) }, node: device.device,
-                key: `home:${machine}:${Math.floor(Date.now() / 60_000)}`, limits: { wall_ms: 60 * 60_000 }, ttlMs: 30 * 60_000 });
-        } catch (e) {
-            return problem(req, res, e.status && e.status < 500 ? e.status : 503, e.code || 'codes.run_unavailable', e.message || 'OpenVibe.Run did not answer');
-        }
+        const job = await submitPinned(req, res, { project, args: { mode: 'home', spec: h.spec, ...(env ? { env } : {}) }, node: device.device,
+            key: `home:${machine}:${Math.floor(Date.now() / 60_000)}`, wallMs: 60 * 60_000, ttlMs: 30 * 60_000 });
+        if (!job) return undefined;
         await homes.applying(req.viewer.subject, device.device, job.id, { machine, name: device.name || null });
         homeJobs.set(job.id, { subject: req.viewer.subject, project, machine: device.device, at: Date.now() });
         for (const [id, s] of homeJobs) if (Date.now() - s.at > 2 * 60 * 60_000) homeJobs.delete(id);

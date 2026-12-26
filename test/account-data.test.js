@@ -74,11 +74,18 @@ async function startNetworkStub() {
             VALUES ($1, 'dev_laptop', 'laptop', 'codex', true, true, '[]'::jsonb, true, now())`, [subject]);
         await db.exec(`INSERT INTO codes_knowledge (id, subject, kind, text, repo, dedupe_key, created_at, updated_at, last_seen_at)
             VALUES ($1, $2, 'lesson', $3, 'github.com/a/b', $4, 1, 1, 1)`, [`kn_${ids.ulid()}`, subject, `${subject} learned this (README.md)`, ids.ulid()]);
+        // Free minutes on shared nodes (plan new 269): the person's lock row and one settled hold.
+        await db.exec('INSERT INTO codes_free_minute_people (subject) VALUES ($1)', [subject]);
+        await db.exec(`INSERT INTO codes_free_minute_holds (id, subject, day, task_id, job_key, job_id, node, held_ms, used_ms, state, created_at, started_at, settled_at)
+            VALUES ($1, $2, '2026-12-22', $3, $4, $5, 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2SH', 300000, 40000, 'settled', now(), now(), now())`,
+        [`fmh_${ids.ulid()}`, subject, taskId, taskId, `job_${ids.ulid()}`]);
         // The task bridge (plan new 268): a task queued for the person's own worker, and a kept answer for its retry.
         await db.exec(`INSERT INTO codes_bridge_tasks (id, subject, kind, role, instruction, state, revision, claim_hash, created_at, updated_at)
             VALUES ($1, $2, 'build', 'builder', $3, 'claimed', 1, $4, 1, 1)`, [`brt_${ids.ulid()}`, subject, `${subject} bridge task`, 'f'.repeat(64)]);
         await db.exec(`INSERT INTO codes_bridge_requests (subject, request_id, op, response, created_at)
             VALUES ($1, 'claim-1', 'claim', '{"leases":[]}'::jsonb, 1)`, [subject]);
+        await db.exec(`INSERT INTO codes_bridge_harnesses (subject, instance, kind, transport, protocol_version, resume, cancel, subagents, scheduler, owns_schedule, first_seen_at, last_seen_at)
+            VALUES ($1, 'laptop-hermes', 'hermes', 'streamable-http', '2025-06-18', 'unsupported', true, false, 'self', true, 1, 1)`, [subject]);
     }
     const deliver = async (event, { secret = SECRET } = {}) => {
         const body = JSON.stringify({ event, seq: 1 });
@@ -90,8 +97,10 @@ async function startNetworkStub() {
     try {
         await check('every table that names a person is covered, task-keyed or exempted with a reason', async () => {
             const missing = await uncovered(db, {
-                tables: TABLES,
-                taskKeyed: TASK_KEYED.map((k) => k.table),
+                // The task-keyed rows are exported and erased by Codes' own extraExport/extraErase (by task_id, before
+                // the task), and most have no foreign key to run_tasks: openvibe-sdk 0.249 names such tables in
+                // `tables`, keeping `taskKeyed` for children whose ON DELETE CASCADE link the schema proves.
+                tables: [...TABLES, ...TASK_KEYED.map((k) => k.table)],
                 exempt: {
                     account_data_events: 'the ledger of requests itself: which export and deletion Codes applied',
                     event_outbox: 'no person column (the SDK outbox keeps envelopes); dropped with the console in 0002 anyway',
@@ -141,6 +150,11 @@ async function startNetworkStub() {
             assert.ok(races, 'races.json is in the export');
             assert.strictEqual(races.content.length, 1, 'Ada’s race only');
             assert.strictEqual(races.content[0].prompt, `${ada} race`);
+            const free = part.body.files.find((x) => x.name === 'free-minutes.json');
+            assert.ok(free, 'free-minutes.json is in the export');
+            assert.strictEqual(free.content.length, 1, 'Ada’s hold only');
+            assert.deepStrictEqual([free.content[0].task_id, Number(free.content[0].held_ms), Number(free.content[0].used_ms), free.content[0].state], [adaTask, 300000, 40000, 'settled']);
+            for (const k of ['subject', 'job_key', 'job_id', 'node']) assert.ok(!(k in free.content[0]), `a hold’s ${k} stays out of the export`);
             const bridge = part.body.files.find((x) => x.name === 'bridge-tasks.json');
             assert.ok(bridge, 'bridge-tasks.json is in the export');
             assert.deepStrictEqual(bridge.content.map((r) => r.instruction), [`${ada} bridge task`], 'Ada’s bridge task only');
@@ -148,6 +162,9 @@ async function startNetworkStub() {
             const kept = part.body.files.find((x) => x.name === 'bridge-requests.json');
             assert.ok(kept, 'bridge-requests.json is in the export');
             assert.deepStrictEqual(kept.content.map((r) => r.request_id), ['claim-1'], 'Ada’s kept answer only');
+            const harnesses = part.body.files.find((x) => x.name === 'bridge-harnesses.json');
+            assert.ok(harnesses, 'bridge-harnesses.json is in the export');
+            assert.deepStrictEqual(harnesses.content.map((r) => [r.instance, r.resume, r.owns_schedule]), [['laptop-hermes', 'unsupported', true]], 'Ada’s harness only');
         });
 
         await check('a deletion erases them, keeps everyone else’s, and confirms once', async () => {
@@ -170,7 +187,9 @@ async function startNetworkStub() {
                 ['codes_attempts', 'task_id', [boTask]], ['codes_task_proof', 'task_id', [boTask]], ['codes_events_inbox', 'task_id', [boTask]],
                 ['codes_notices', 'task_id', [boTask]], ['codes_machine_fleet', 'subject', [bo]],
                 ['codes_run_tokens', 'subject', [bo]], ['codes_user_settings', 'subject', [bo]], ['codes_model_plans', 'subject', [bo]], ['codes_outbox', 'subject', [bo]],
-                ['codes_knowledge', 'subject', [bo]], ['codes_bridge_tasks', 'subject', [bo]], ['codes_bridge_requests', 'subject', [bo]],
+                ['codes_knowledge', 'subject', [bo]], ['codes_free_minute_holds', 'subject', [bo]], ['codes_free_minute_people', 'subject', [bo]],
+                ['codes_bridge_tasks', 'subject', [bo]], ['codes_bridge_requests', 'subject', [bo]],
+                ['codes_bridge_harnesses', 'subject', [bo]],
             ]) {
                 const left = (await db.many(`SELECT ${key} FROM ${table}`)).map((r) => r[key]);
                 assert.deepStrictEqual(left, who, `${table}: only Bo’s row is left`);

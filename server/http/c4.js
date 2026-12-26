@@ -101,7 +101,7 @@ function createC4Routes(ctx) {
         // size budget counts every stylesheet.
         const styles = [...(extra.index ? [] : ['kit.css']), ...(Array.isArray(extra.styles) ? extra.styles : [])];
         if (viewer(req) && ctx.chatShell && !extra.index) {
-            const here = '/' + (String(req.path || '/').split('/')[1] || '');
+            const here = extra.here || '/' + (String(req.path || '/').split('/')[1] || '');
             return ctx.chatShell(req, res, { title: title || 'Codes', body: String(body), css, scripts: ['js/c4.js', ...own], styles, sharedScripts: extra.sharedScripts, here });
         }
         const wantsScript = req.path === '/' || /^\/tasks\/tsk_/.test(req.path) || /^\/(agents|machines|conductor)/.test(req.path);
@@ -128,9 +128,20 @@ function createC4Routes(ctx) {
     const note = (text, kind = '') => `<div class="notice c4-notice${kind ? ` c4-notice-${kind}` : ''}" role="status">${text}</div>`;
     const pill = (text, kind = '') => `<span class="c4-pill${kind ? ` c4-pill-${kind}` : ''}">${esc(text)}</span>`;
 
-    async function ownTasks(req, limit = 100) {
+    /**
+     * The person's latest tasks; archived: only the ones they archived. A search (q, lower case) runs in the database
+     * over every one of them, so a match older than the page is found too, by its title (a renamed one), its words, its
+     * repository or its agent.
+     */
+    async function ownTasks(req, limit = 100, { archived = false, q = '' } = {}) {
         if (!viewer(req)) return [];
-        return db.many('SELECT * FROM run_tasks WHERE subject = $1 ORDER BY created_at DESC LIMIT $2', [req.viewer.subject, limit]);
+        const args = [req.viewer.subject, limit];
+        let where = archived ? ' AND archived_at IS NOT NULL' : '';
+        if (q) {
+            args.push(q);
+            where += ` AND strpos(lower(concat_ws(' ', title COLLATE "default", prompt, repo, agent)), $${args.length}) > 0`;
+        }
+        return db.many(`SELECT * FROM run_tasks WHERE subject = $1${where} ORDER BY created_at DESC LIMIT $2`, args);
     }
     /** The person's machines, read with their own token; a Network that does not answer is said, not hidden. */
     async function machinesOf(req, res = null) {
@@ -185,7 +196,7 @@ function createC4Routes(ctx) {
         const repo = repoDetails(row.repo);
         const attempts = Number(row.attempts_count || row.result?.attempts?.length || row.result?.attempts || 0);
         const meta = [repo?.label || 'Project not set', row.agent || 'Auto', age(row.created_at), attempts > 1 ? `${attempts} attempts` : ''].filter(Boolean).map(esc).join(' · ');
-        return `<a class="c4-task" href="${taskHref(row)}"><span class="c4-status-dot c4-${esc(row.state)}" aria-label="${esc(stateLabel(row.state))}"></span><span class="c4-task-title">${esc(row.prompt || repo?.label || 'Coding task')}</span><span class="c4-task-meta">${meta}</span></a>`;
+        return `<a class="c4-task" href="${taskHref(row)}"><span class="c4-status-dot c4-${esc(row.state)}" aria-label="${esc(stateLabel(row.state))}"></span><span class="c4-task-title">${esc(row.title || row.prompt || repo?.label || 'Coding task')}</span><span class="c4-task-meta">${meta}</span></a>`;
     };
     const header = (title, desc = '') => `<div class="c4-title"><div><h1>${esc(title)}</h1>${desc ? `<p>${esc(desc)}</p>` : ''}</div></div>`;
     const stateChip = (state) => `<span class="c4-status c4-${esc(state)}">${esc(stateLabel(state))}</span>`;
@@ -494,9 +505,15 @@ ${signedIn ? '' : `<section class="c4-reasons"><h2>Built for the way you work</h
     });
 
     r.get('/tasks', async (req, res) => {
-        const rows = await ownTasks(req);
-        const q = String(req.query.q || '').toLowerCase();
-        const filtered = rows.filter((x) => `${x.prompt} ${repoDetails(x.repo)?.label || ''} ${x.agent}`.toLowerCase().includes(q));
+        // ?archived=1: only the conversations the person archived out of the rail (server/http/chat.js), to open again.
+        const archived = String(req.query.archived || '') === '1';
+        // The words go to the database now: a NUL (?q=%00) is no text there and failed the page with a 500, so it is
+        // dropped, and the search answers like any other word that matches nothing.
+        const q = String(req.query.q || '').replace(/\u0000/g, '').trim().toLowerCase().slice(0, 200);
+        const PAGE = 100;
+        const filtered = await ownTasks(req, PAGE, { archived, q });
+        // Every link of this page keeps the archived filter: clearing a search stays in the archive.
+        const home = archived ? '/tasks?archived=1' : '/tasks';
         const isDone = (x) => ['done', 'succeeded', 'cancelled'].includes(x.state);
         const groups = [
             ['Running', filtered.filter((x) => !isDone(x) && x.state !== 'failed')],
@@ -504,9 +521,13 @@ ${signedIn ? '' : `<section class="c4-reasons"><h2>Built for the way you work</h
             ['Done', filtered.filter(isDone)],
             ["Didn't finish", filtered.filter((x) => x.state === 'failed')],
         ];
-        const taskList = filtered.length ? groups.filter(([, items]) => items.length).map(([label, items]) => `<section class="c4-card"><div class="c4-card-head"><h2>${label}</h2></div>${items.map(rowHtml).join('')}</section>`).join('') : `<div class="c4-card">${kit.empty({ icon: q ? 'search' : 'task', title: q ? 'No matching tasks' : 'No tasks yet', text: q ? 'Try another word, or clear the search.' : 'Tell an agent what to do and its work appears here.', action: q ? { href: '/tasks', label: 'Clear search', icon: 'close' } : { href: '/#c4-prompt', label: 'Start a task', icon: 'plus' } })}</div>`;
-        const content = `${header('Tasks')}${viewer(req) ? `<form class="c4-search" method="get"><label for="task-search">Search your tasks</label><input id="task-search" name="q" value="${esc(q)}" placeholder="Search by task, project or agent"><button class="c4-button c4-button-light">Search</button></form>${taskList}` : signIn(req)}`;
-        page(req, res, 'Tasks', wrap(content));
+        const taskList = filtered.length ? groups.filter(([, items]) => items.length).map(([label, items]) => `<section class="c4-card"><div class="c4-card-head"><h2>${label}</h2></div>${items.map(rowHtml).join('')}</section>`).join('') : `<div class="c4-card">${kit.empty({ icon: q ? 'search' : 'task', title: q ? 'No matching tasks' : 'No tasks yet', text: q ? 'Try another word, or clear the search.' : 'Tell an agent what to do and its work appears here.', action: q ? { href: home, label: 'Clear search', icon: 'close' } : { href: '/#c4-prompt', label: 'Start a task', icon: 'plus' } })}</div>`;
+        const more = filtered.length >= PAGE ? `<p class="c4-hint">The latest ${PAGE} are shown: search to find an older one.</p>` : '';
+        const search = `<form class="c4-search" method="get">${archived ? '<input type="hidden" name="archived" value="1">' : ''}<label for="task-search">Search your ${archived ? 'archived ' : ''}tasks</label><input id="task-search" name="q" value="${esc(q)}" placeholder="Search by task, project or agent"><button class="c4-button c4-button-light">Search</button></form>`;
+        const lede = archived ? '<p class="c4-hint">Out of your list, not deleted. Open one and choose Unarchive, or write to it, to bring it back.</p>' : '';
+        const content = `${header(archived ? 'Archived' : 'Tasks')}${viewer(req) ? `${lede}${search}${archived && !filtered.length && !q ? `<div class="c4-card">${kit.empty({ icon: 'task', title: 'Nothing archived', text: 'Archive a conversation from its panel to take it out of your list.', action: { href: '/', label: 'Back to your conversations' } })}</div>` : `${taskList}${more}`}` : signIn(req)}`;
+        // The rail's Archived row is where this page is (chat.js railHtml): its address carries the filter.
+        page(req, res, archived ? 'Archived' : 'Tasks', wrap(content), archived ? { here: home } : {});
     });
 
     r.get('/tasks/:id', async (req, res) => {
@@ -709,7 +730,7 @@ ${mine.length ? `<ul class="c4-imp-list" data-imp-list>${rows}</ul><p class="c4-
     });
 
     /** A message from the task page: text only (an attached image goes through the JSON API, with this script). */
-    r.post('/tasks/:id/messages', form, async (req, res) => {
+    r.post('/tasks/:id/messages', (req, res, next) => { req.askedAt = store.iso(); next(); }, form, async (req, res) => {
         if (!viewer(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
         if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.\n');
         if (!safeId(req.params.id)) return res.status(404).send('Not found');
@@ -721,7 +742,8 @@ ${mine.length ? `<ul class="c4-imp-list" data-imp-list>${rows}</ul><p class="c4-
             const named = Array.isArray(body.attachment_ids) ? body.attachment_ids : (body.attachment_ids ? [body.attachment_ids] : []);
             const saved = attachments && Array.isArray(req.files) && req.files.length ? await attachments.saveMany(req.viewer.subject, req.files) : [];
             const attachmentIds = [...saved.map((f) => f.id), ...named.map(String)].filter(Boolean);
-            await conductor.message(row, { text: body.text, token: req.viewer.token || null, attachmentIds, ...(agent ? { agent, model } : {}) });
+            // askedAt: an archived conversation comes back when the message is taken (plan 273, conductor.message).
+            await conductor.message(row, { text: body.text, token: req.viewer.token || null, attachmentIds, askedAt: req.askedAt, ...(agent ? { agent, model } : {}) });
             return res.redirect(303, `/tasks/${encodeURIComponent(row.id)}`);
         } catch (e) {
             return res.redirect(303, `/tasks/${encodeURIComponent(row.id)}?error=${encodeURIComponent(String((e && e.message) || 'the message could not be sent').slice(0, 180))}`);
