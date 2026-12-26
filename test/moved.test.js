@@ -48,6 +48,33 @@ const { movedTo } = require('../server/http/moved');
         assert.strictEqual(movedTo({ path: '/auth/login', originalUrl: '/auth/login' }), null, 'sign-in stays');
     });
 
+    await check('a benchmark session\'s read and cancel stay, and so does starting a benchmark, whatever its id or letter case', async () => {
+        const session = encodeURIComponent('bmk_demo:1766400000000:abc123');
+        for (const p of [`/api/v1/benchmarks/sessions/${session}`, `/api/v1/benchmarks/sessions/${session}/cancel`]) {
+            assert.strictEqual(movedTo({ path: p, originalUrl: p }), null, p);
+        }
+        // `sessions` is a benchmark id like any other here: its run is started here, as every other /benchmarks/:id/run,
+        // in every form Express serves it, so the person's X-OV-User-Token is never carried across a 308.
+        for (const p of ['/api/v1/benchmarks/bmk_demo/run', '/api/v1/benchmarks/bmk_demo/RUN', '/api/v1/benchmarks/sessions/run', '/api/v1/benchmarks/sessions/run/', '/api/v1/benchmarks/sessions/RUN']) {
+            const r = await t.get(p, { method: 'POST', json: {} });
+            assert.notStrictEqual(r.status, 308, `${p}: redirected to ${r.headers.get('location')}`);
+            assert.strictEqual(r.headers.get('location'), null, p);
+        }
+        // Bench's own benchmark addresses are not served here and still move.
+        for (const p of ['/api/v1/benchmarks/bmk_demo', '/api/v1/benchmarks/bmk_demo/run/x', '/api/v1/benchmarks/a/b/run']) {
+            const r = await t.get(p, { method: 'POST', json: {} });
+            assert.strictEqual(r.status, 308, `${p}: ${r.status}`);
+            assert.strictEqual(r.headers.get('location'), `https://openvibe.services${p}`, p);
+        }
+    });
+
+    await check('the hosted jobs admin (plan 271) and a benchmark session (plan 276) both stay in the one rule', async () => {
+        const session = encodeURIComponent('bmk_demo:1766400000000:abc123');
+        for (const p of ['/api/v1/admin/hosted-jobs', '/api/v1/admin/hosted-jobs/hjb_x/stop', `/api/v1/benchmarks/sessions/${session}/cancel`]) {
+            assert.strictEqual(movedTo({ path: p, originalUrl: p }), null, p);
+        }
+    });
+
     await check('/docs/harnesses is the catalog\'s old address: 301 to /harnesses here', async () => {
         const r = await t.get('/docs/harnesses');
         assert.strictEqual(r.status, 301);

@@ -20,6 +20,8 @@
  *   preview(token, { body, contentType }) parse an export into redacted candidates; nothing is kept
  *   commit(token, id, keep)             keep the ticked candidates, and drop the draft
  *   discard(token, id)                  throw the draft away
+ *   previewFile(token, document)        what a portable file would do to the store (new, same, conflict, skip);
+ *                                       nothing is written
  *
  * Every call carries the person's own Bearer token. A refusal from AI arrives as an error with its problem
  * code (memory.not_found, input.invalid, …) and its detail — never a note's text.
@@ -205,13 +207,32 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
         return await call(token, 'GET', `${MEMORY_PATH}/export${query}`);
     }
 
-    /** Import the same document, under the person's own token. */
+    /**
+     * Import the same document, under the person's own token. A reviewed import carries `keep` (the ticked indexes),
+     * `file_hash` and `store_revision` from its preview beside the file; the store writes only the ticked items.
+     */
     async function importFile(token, document) {
         const doc = await call(token, 'POST', `${MEMORY_PATH}/import`, document);
+        // A 200 that is not the store's receipt (a proxy's page, an empty body) says nothing about what was written:
+        // it is not "0 imported".
+        if (typeof doc.imported !== 'number' || !Number.isFinite(doc.imported)) {
+            throw Object.assign(new Error('The memory store did not answer with a receipt'), { status: 503, code: 'memory.unavailable' });
+        }
         return {
             imported: Number(doc.imported) || 0, created: Number(doc.created) || 0,
             deduped: Number(doc.deduped) || 0, skipped: Number(doc.skipped) || 0,
+            left: Number(doc.left) || 0, conflicts: Number(doc.conflicts) || 0,
         };
+    }
+
+    /** What the portable file would do to the store, item by item, with the file's fingerprint. Writes nothing. */
+    async function previewFile(token, document) {
+        const doc = await call(token, 'POST', `${MEMORY_PATH}/import:preview`, document);
+        if (typeof doc.file_hash !== 'string' || !doc.file_hash || typeof doc.store_revision !== 'string'
+            || !doc.store_revision || !Array.isArray(doc.items)) {
+            throw Object.assign(new Error('The memory store did not answer with a preview'), { status: 503, code: 'memory.unavailable' });
+        }
+        return { file_hash: doc.file_hash, store_revision: doc.store_revision, counts: doc.counts || {}, items: doc.items };
     }
 
     /** The stores other people shared with this person: owner ids and access only, never a note. */
@@ -228,7 +249,7 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
     }
 
     return { items, patch, remove, removeBySource, profile, reads, split, settle, providers, preview, commit, discard,
-        services, connect, disconnect, syncService, exportFile, importFile, shared, sharedStore };
+        services, connect, disconnect, syncService, exportFile, importFile, previewFile, shared, sharedStore };
 }
 
 module.exports = { createMemory, MEMORY_PATH };

@@ -10,7 +10,7 @@
   var app = document.querySelector('[data-chat]');
   if (!app) return;
   // The phone box is ~170 px wide: these examples fit whole at the 14 px the shared suggestion line uses.
-  var PHONE_EXAMPLES = ['Fix a failing test', 'Explain this codebase', 'Add tests for a change', 'Make a small web page', 'Review my last commit'];
+  var PHONE_EXAMPLES = ['Fix a failing test', 'Explain this codebase', 'Add tests for a change', 'Make a small web page', 'Review last commit'];
   var STARTERS = [
     ['code', 'Make me a one-page site for my stream'],
     ['code', 'Fix a bug in one of my repositories'],

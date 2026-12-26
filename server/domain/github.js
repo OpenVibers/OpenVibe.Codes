@@ -15,8 +15,13 @@
  *     pullRequest(url)          → { url, state, ci, mergeable, checked_at } or { url, problem }
  *     publicRepo(owner, name)  → one public repository, or null
  *     userRepos(login, q)       → a linked account's public repositories, newest first
+ *     writeAccess(repo, { id }) → whether the GitHub account with that stable id can write to owner/name now
+ *                               (uncached; false: GitHub said no; null: unavailable now, retried by the caller)
+ *     pullRequestState(repo, n) → 'open' | 'merged' | 'closed' now (uncached; null: unread)
+ *     pullRequestNow(repo, n)   → { state, head_ref, head_same_repo } now (uncached; null: unread)
  *
- * The optional token (CODES_GITHUB_TOKEN) raises GitHub's limits; it is never logged, never in an answer and never sent
+ * The optional token (CODES_GITHUB_TOKEN) raises GitHub's limits, and writeAccess needs it (without one the
+ * permission is unavailable, so no comment steers or stops a bound worker until it can be read); it is never logged, never in an answer and never sent
  * anywhere but api.github.com.
  */
 
@@ -30,6 +35,15 @@ const TTL_MS = 2 * 60_000;
 const FAIL_MS = 20_000;
 const SEARCH_TTL_MS = 60_000;
 const MAX_FOUND = 8;
+/** The account kinds GitHub names (users/{id} and a permission record's user); any other value is not an answer. */
+const ACCOUNT_TYPES = new Set(['User', 'Bot', 'Organization', 'Mannequin', 'EnterpriseUserAccount']);
+/** The collaborator permissions GitHub's permission endpoint names (it reports maintain as write, triage as read):
+ *  these may write … */
+const WRITE_PERMISSIONS = new Set(['admin', 'write']);
+/** … and these may not. Anything else is a malformed answer, so the evidence is unavailable, not a refusal. */
+const BELOW_WRITE = new Set(['read', 'none']);
+/** GitHub's own error body ({ message: … }): a 404 without it (a proxy's page, an empty body) is not GitHub's word. */
+const gitHubSaid = (doc) => Boolean(doc && typeof doc === 'object' && !Array.isArray(doc) && typeof doc.message === 'string');
 
 /** A repository URL as Codes stores it (https, no .git), or null when it is not a GitHub one. */
 function githubRepo(url) {
@@ -235,7 +249,87 @@ function createGitHub({ config = {}, store = null, fetchImpl = globalThis.fetch,
         return value;
     }
 
-    return { search, pullRequest, recent, githubRepo, pullRequestParts, publicRepo, userRepos };
+    /** owner and name of an "owner/name" slug, or null. */
+    const repoParts = (repo) => {
+        const m = /^([^/]+)\/([^/]+)$/.exec(String(repo || ''));
+        return m && OWNER.test(m[1]) && NAME.test(m[2]) ? { owner: m[1], name: m[2] } : null;
+    };
+
+    /**
+     * Whether a GitHub account can write to the repository now (permission admin or write; GitHub reports maintain as
+     * write), read from GitHub on every call and never cached: a comment's author_association names a relation (an
+     * org member, a read-only collaborator), not current write access.
+     *
+     * The account is its stable numeric id. A login is not an identity (it can be renamed and claimed by someone
+     * else), so GitHub is first asked who that id is now (GET /user/{id}), and the permission is read for that
+     * account's current login, whose record must carry the same id again.
+     *
+     * → true: a person (type User) with admin or write. false only when GitHub answered and that is final: no such
+     * account (GitHub's own 404 on the id), another kind of account (Bot, Organization), or a permission GitHub names
+     * below write (read, none). null when the evidence is unavailable now: no token, a refused or rate-limited
+     * request (401/403/429), a server error, no answer, a malformed answer (a 404 without GitHub's error body, an account
+     * or record without its type, a permission GitHub does not name), the permission hidden from the token (404 for an
+     * account that exists), or a login that changed between the two reads. A caller retries null later and never reads
+     * it as "yes" or as "no": only an answer GitHub gave, in full, is a refusal.
+     */
+    async function writeAccess(repo, { id, timeoutMs = 6000 } = {}) {
+        const parts = repoParts(repo);
+        if (!parts || !Number.isSafeInteger(id) || id <= 0) return false;
+        if (!tokenOf()) return null;
+        try {
+            const who = await getJson(`/user/${id}`, timeoutMs);
+            if (who.status === 404) return gitHubSaid(who.doc) ? false : null;
+            const user = who.ok && who.doc && typeof who.doc === 'object' ? who.doc : null;
+            if (!user || user.id !== id || typeof user.login !== 'string' || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(user.login)) return null;
+            if (!ACCOUNT_TYPES.has(user.type)) return null;
+            if (user.type !== 'User') return false;
+            const out = await getJson(`/repos/${encodeURIComponent(parts.owner)}/${encodeURIComponent(parts.name)}/collaborators/${encodeURIComponent(user.login)}/permission`, timeoutMs);
+            if (!out.ok || !out.doc || typeof out.doc !== 'object' || typeof out.doc.permission !== 'string') return null;
+            const named = out.doc.user && typeof out.doc.user === 'object' ? out.doc.user : null;
+            if (!named || named.id !== id || !ACCOUNT_TYPES.has(named.type)) return null;
+            if (named.type !== 'User') return false;
+            if (WRITE_PERMISSIONS.has(out.doc.permission)) return true;
+            return BELOW_WRITE.has(out.doc.permission) ? false : null;
+        } catch (e) {
+            log.warn(`[Codes] write access on ${parts.owner}/${parts.name} could not be read: ${String(e && e.message).slice(0, 160)}`);
+            return null;
+        }
+    }
+
+    /**
+     * A pull request now, read from GitHub uncached: its state ('open', 'merged' or 'closed' without merging), the branch
+     * it merges (head_ref) and whether that branch lives in the PR's own repository (head_same_repo: false for a fork, a
+     * deleted head repository or an answer without both repositories).
+     * → null when it could not be read (any failure, a malformed answer); a caller treats null as "not verified".
+     */
+    async function pullRequestNow(repo, number, { timeoutMs = 6000 } = {}) {
+        const parts = repoParts(repo);
+        if (!parts || !Number.isInteger(number) || number <= 0) return null;
+        try {
+            const out = await getJson(`/repos/${encodeURIComponent(parts.owner)}/${encodeURIComponent(parts.name)}/pulls/${number}`, timeoutMs);
+            if (!out.ok || !out.doc || typeof out.doc !== 'object' || !['open', 'closed'].includes(out.doc.state)) return null;
+            const state = out.doc.merged === true || out.doc.merged_at ? 'merged' : out.doc.state;
+            const head = out.doc.head && typeof out.doc.head === 'object' ? out.doc.head : null;
+            const base = out.doc.base && typeof out.doc.base === 'object' ? out.doc.base : null;
+            const idOf = (side) => (side && side.repo && typeof side.repo === 'object' && Number.isSafeInteger(side.repo.id) ? side.repo.id : null);
+            return {
+                state,
+                head_ref: head && typeof head.ref === 'string' && head.ref ? head.ref : null,
+                head_same_repo: idOf(head) !== null && idOf(head) === idOf(base),
+            };
+        } catch (e) {
+            log.warn(`[Codes] pull request ${parts.owner}/${parts.name}#${number} could not be read: ${String(e && e.message).slice(0, 160)}`);
+            return null;
+        }
+    }
+
+    /** A pull request's state now ('open' | 'merged' | 'closed'), or null when it could not be read (pullRequestNow). */
+    async function pullRequestState(repo, number, opts = {}) {
+        const now = await pullRequestNow(repo, number, opts);
+        return now ? now.state : null;
+    }
+
+    return { search, pullRequest, recent, githubRepo, pullRequestParts, publicRepo, userRepos, writeAccess, pullRequestState, pullRequestNow };
 }
 
 module.exports = { createGitHub, githubRepo, pullRequestParts, mergeWord, ciWord, MAX_FOUND };
