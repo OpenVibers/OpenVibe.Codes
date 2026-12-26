@@ -742,9 +742,13 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                     // A conductor's attempt outlives every turn: the same session is resumed by the next message, so
                     // its end is not the attempt's end — it waits for the person.
                     if (current.kind === 'conductor') {
-                        await attemptStore.bind(attempt.id, {
+                        const waiting = await attemptStore.bind(attempt.id, {
                             state: 'waiting', session: used.session, model: used.model, machine: machineOf(next.job),
                             started_at: updated.started_at || null,
+                        });
+                        // The turn's job still finished on the machine: it is the machine's last job for this agent.
+                        await attemptStore.noteLastJob({
+                            ...waiting, state: ATTEMPT_STATE[state] || 'failed', finished_at: updated.finished_at || store.iso(),
                         });
                     } else {
                         let why = reasonOf(state, updated.error);

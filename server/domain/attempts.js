@@ -18,6 +18,7 @@
  *     create({ task, …, followUpOf })  one attempt; the same followUpOf answers the same attempt (the fence)
  *     bind(id, { job_id, state })     the Run job of an attempt
  *     end(id, { state, reason, … })   an attempt ended: its state, its reason, its cost
+ *     noteLastJob(attempt)            its machine's last finished job for its agent (best-effort)
  *     decide({ task, attempts, ending, result })  the engine's decision, as a plan
  *     present(attempt)                the attempt as the API shows it
  */
@@ -191,9 +192,38 @@ function createAttempts({ store, config = {}, log = console, harnesses = null })
         );
     }
 
+    /**
+     * The last finished job on the attempt's machine for its agent (codes_machine_last_jobs): what Ready says ran
+     * there. A conductor's turn ends here too, though its attempt waits for the next message. Best-effort: it runs in
+     * its own savepoint, so a failed write is a log line and never undoes or fails the attempt's own ending. The task
+     * row is read FOR SHARE, so an account deletion either goes first (no task, no row) or erases this row after it.
+     */
+    async function noteLastJob(row) {
+        if (!row || !row.machine || !row.agent || !row.finished_at || !row.task_id) return false;
+        try {
+            return await store.tx(async () => {
+                const task = await db.maybe('SELECT subject FROM run_tasks WHERE id = $1 FOR SHARE', [row.task_id]);
+                if (!task || !task.subject) return false;
+                await db.exec(
+                    `INSERT INTO codes_machine_last_jobs (subject, machine, agent, task_id, job_id, state, finished_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, now())
+                     ON CONFLICT (subject, machine, agent) DO UPDATE SET
+                         task_id = EXCLUDED.task_id, job_id = EXCLUDED.job_id, state = EXCLUDED.state,
+                         finished_at = EXCLUDED.finished_at, updated_at = now()
+                     WHERE codes_machine_last_jobs.finished_at <= EXCLUDED.finished_at`,
+                    [task.subject, row.machine, row.agent, row.task_id, row.job_id || null, row.state, row.finished_at],
+                );
+                return true;
+            });
+        } catch (e) {
+            log.warn(`[Codes] last job of attempt ${row.id} was not recorded: ${String((e && e.message) || e).slice(0, 200)}`);
+            return false;
+        }
+    }
+
     /** An attempt ended: its state, why, what it cost. */
     async function end(id, { state = 'failed', reason = null, why = null, cost_usd = null, tokens = null, steps = null, turns = null, session = null, model = null, machine = null, budget_hit = null, finished_at = null, turn_files = null } = {}) {
-        return await db.one(
+        const row = await db.one(
             `UPDATE codes_attempts SET state = $2,
                 reason = COALESCE($3, reason),
                 why = COALESCE($4, why),
@@ -211,6 +241,8 @@ function createAttempts({ store, config = {}, log = console, harnesses = null })
             [id, state, reason, why, cost_usd == null ? null : String(cost_usd), tokens, steps, session, model, machine, budget_hit, finished_at || store.iso(), turns,
                 turn_files == null ? null : JSON.stringify(turn_files)],
         );
+        await noteLastJob(row);
+        return row;
     }
 
     /** What an attempt really spent, counted by OpenVibe.AI (a run refused for its budget stops mid-turn). */
@@ -547,7 +579,7 @@ function createAttempts({ store, config = {}, log = console, harnesses = null })
 
     return {
         STATES, REASONS, KINDS, REASON_TEXT, RUNNER_OF, HARNESS_OF,
-        list, get, byJob, create, bind, end, spend, decide, present, routing, nextAgent, whyNoAgent, nameOf, wordsOf, budgetNote,
+        list, get, byJob, create, bind, end, noteLastJob, spend, decide, present, routing, nextAgent, whyNoAgent, nameOf, wordsOf, budgetNote,
     };
 }
 

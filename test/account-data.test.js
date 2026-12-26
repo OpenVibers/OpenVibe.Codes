@@ -86,6 +86,8 @@ async function startNetworkStub() {
         await db.exec("INSERT INTO codes_task_messages (id, task_id, n, text, state) VALUES ($1, $2, 1, $3, 'queued')", [`msg_${ids.ulid()}`, taskId, `${subject} said`]);
         await db.exec(`INSERT INTO codes_machine_fleet (subject, machine, name, agent, installed, signed_in, windows, online, reported_at)
             VALUES ($1, 'dev_laptop', 'laptop', 'codex', true, true, '[]'::jsonb, true, now())`, [subject]);
+        await db.exec(`INSERT INTO codes_machine_last_jobs (subject, machine, agent, task_id, job_id, state, finished_at)
+            VALUES ($1, 'dev_laptop', 'codex', $2, $3, 'done', now())`, [subject, taskId, `job_${ids.ulid()}`]);
         await db.exec(`INSERT INTO codes_knowledge (id, subject, kind, text, repo, dedupe_key, created_at, updated_at, last_seen_at)
             VALUES ($1, $2, 'lesson', $3, 'github.com/a/b', $4, 1, 1, 1)`, [`kn_${ids.ulid()}`, subject, `${subject} learned this (README.md)`, ids.ulid()]);
         // Free minutes on shared nodes (plan new 269): the person's lock row and one settled hold.
@@ -187,6 +189,11 @@ async function startNetworkStub() {
             assert.ok(fleet, 'fleet.json is in the export');
             assert.strictEqual(fleet.content.length, 1, 'Ada’s fleet only');
             assert.strictEqual(fleet.content[0].agent, 'codex');
+            const lastJobs = part.body.files.find((x) => x.name === 'machine-last-jobs.json');
+            assert.ok(lastJobs, 'machine-last-jobs.json is in the export');
+            assert.strictEqual(lastJobs.content.length, 1, 'Ada’s last job only');
+            assert.strictEqual(lastJobs.content[0].task_id, adaTask);
+            assert.ok(!('subject' in lastJobs.content[0]), 'the export lists the job, not the account id again');
             const kn = part.body.files.find((x) => x.name === 'knowledge.json');
             assert.ok(kn, 'knowledge.json is in the export');
             assert.strictEqual(kn.content.length, 1, 'Ada’s knowledge only');
@@ -224,13 +231,15 @@ async function startNetworkStub() {
             assert.strictEqual(confirmations[0].body.erased.run_tasks, 1);
             assert.strictEqual(confirmations[0].body.erased.pr_wake_claims, 1);
             assert.strictEqual(confirmations[0].body.erased.pr_wake_deliveries, 1);
+            assert.strictEqual(confirmations[0].body.erased.codes_machine_last_jobs, 1, 'the last job is counted as erased');
+            assert.ok(!('codes_machine_last_jobs' in (confirmations[0].body.retained || {})), 'and not as retained');
             const receipts = await db.many('SELECT b.task_id FROM pr_wake_deliveries d JOIN pr_bindings b ON b.id = d.binding_id');
             assert.deepStrictEqual(receipts.map(r => r.task_id), [boTask]);
             const claims = await db.many('SELECT task_id, wake_claim FROM pr_bindings WHERE wake_claim IS NOT NULL');
             assert.deepStrictEqual(claims.map((r) => r.task_id), [boTask]);
             for (const [table, key, who] of [
                 ['codes_attempts', 'task_id', [boTask]], ['codes_task_proof', 'task_id', [boTask]], ['codes_events_inbox', 'task_id', [boTask]],
-                ['codes_notices', 'task_id', [boTask]], ['codes_task_messages', 'task_id', [boTask]], ['codes_machine_fleet', 'subject', [bo]],
+                ['codes_notices', 'task_id', [boTask]], ['codes_task_messages', 'task_id', [boTask]], ['codes_machine_fleet', 'subject', [bo]], ['codes_machine_last_jobs', 'subject', [bo]],
                 ['codes_run_tokens', 'subject', [bo]], ['codes_user_settings', 'subject', [bo]], ['codes_model_plans', 'subject', [bo]], ['codes_outbox', 'subject', [bo]],
                 ['codes_knowledge', 'subject', [bo]], ['codes_free_minute_holds', 'subject', [bo]], ['codes_free_minute_people', 'subject', [bo]],
                 ['codes_bridge_tasks', 'subject', [bo]], ['codes_bridge_requests', 'subject', [bo]],
