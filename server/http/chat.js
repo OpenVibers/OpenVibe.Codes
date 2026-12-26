@@ -71,6 +71,8 @@ const P = {
     pause: '<path d="M9 6v12M15 6v12"/>',
     play: '<path d="M8 5.5v13l10-6.5Z"/>',
     close: '<path d="m6 6 12 12M18 6 6 18"/>',
+    pin: '<path d="M9 4h6l-1 6 3 3v2H7v-2l3-3Z"/><path d="M12 15v5"/>',
+    archive: '<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/>',
 };
 const ico = (name, cls = '') => `<svg class="ch-i${cls ? ` ${cls}` : ''}" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${P[name] || P.tool}</svg>`;
 
@@ -149,6 +151,8 @@ function createChatRoutes(ctx) {
     };
     const db = store.db;
     const form = formBody({ maxBytes: attachments ? attachments.MAX_MESSAGE_BYTES : 50 * 1024 * 1024 });
+    /** When the owner sent this, before any upload: a write reopens an archived conversation only if it came later. */
+    const askedAt = (req, res, next) => { req.askedAt = store.iso(); next(); };
     const viewer = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
     const sameOrigin = (req) => {
         const origin = req.get('origin');
@@ -174,11 +178,18 @@ function createChatRoutes(ctx) {
     }
 
     // ── The rail ─────────────────────────────────────────────────────────────────────────────────────────────────
+    // An archived conversation leaves the rail (it still opens by its address and is listed at /tasks?archived=1);
+    // the rail says how many there are, so none is lost from view. A pinned one comes first, so a pin older than the
+    // rail's 120 latest still shows at the top; the rest keep their order by when they last moved.
     async function conversations(subject) {
-        return db.many(
-            `SELECT id, kind, state, outcome, error, prompt, folder, agent, model, repo, created_at, updated_at, finished_at
-               FROM run_tasks WHERE subject = $1 ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 120`, [subject],
+        const rows = await db.many(
+            `SELECT id, kind, state, outcome, error, prompt, title, folder, agent, model, repo, pinned_at, created_at, updated_at, finished_at
+               FROM run_tasks WHERE subject = $1 AND archived_at IS NULL
+              ORDER BY (pinned_at IS NULL), COALESCE(updated_at, created_at) DESC LIMIT 120`, [subject],
         );
+        const gone = await db.maybe('SELECT count(*)::int AS n FROM run_tasks WHERE subject = $1 AND archived_at IS NOT NULL', [subject]);
+        rows.archived = Number(gone && gone.n) || 0;
+        return rows;
     }
     function railHtml(rows, currentId, waitingIds, here = '') {
         // The network's one sidebar (openvibe-shared kit.sidebar, plan L35): New chat and search on top, Codes' places as
@@ -196,7 +207,12 @@ function createChatRoutes(ctx) {
             const mark = row.kind === 'conductor' ? thread.face({ name: 'Orchestrator', mark: ico('conductor'), color: 'var(--accent)' }) : avatar(agentOf(row.agent, names));
             return { href: `/tasks/${encodeURIComponent(row.id)}`, label: titleOf(row), mark, meta: dot ? '' : ago(row.updated_at || row.created_at), here: row.id === currentId, dot };
         };
-        const pinned = rows.filter((x) => x.kind === 'conductor' && x.outcome !== 'stopped').slice(0, 2);
+        // Pinned: the running conductors, then what the person pinned, the latest pin first.
+        const pinTime = (x) => when(x.pinned_at);
+        const pinned = [
+            ...rows.filter((x) => x.kind === 'conductor' && x.outcome !== 'stopped' && !x.pinned_at).slice(0, 2),
+            ...rows.filter((x) => x.pinned_at).sort((a, b) => pinTime(b) - pinTime(a)),
+        ];
         const groups = [];
         for (const row of rows.filter((x) => !pinned.includes(x))) {
             const b = bucket(row);
@@ -226,7 +242,8 @@ function createChatRoutes(ctx) {
             sections: [
                 ...(pinned.length ? [{ title: 'Pinned', items: pinned.map(item) }] : []),
                 ...groups,
-                ...(rows.length ? [] : [{ title: '', items: [], empty: 'Your conversations appear here.' }]),
+                ...(rows.length || rows.archived ? [] : [{ title: '', items: [], empty: 'Your conversations appear here.' }]),
+                ...(rows.archived ? [{ title: 'Archived', items: [{ href: '/tasks?archived=1', label: `${rows.archived} archived`, mark: ico('archive'), here: here === '/tasks?archived=1' }] }] : []),
             ],
         });
     }
@@ -546,7 +563,40 @@ function createChatRoutes(ctx) {
             people.length ? { title: 'Agents', rows: people } : null,
             where.length ? { title: 'Where', rows: where } : null,
             view ? null : await replaySection(row),
+            keepSection(row),
         ] });
+    }
+
+    /** Pin it to the top of the rail, or archive it out of the rail: the person's own choice, never automatic. */
+    const keepButton = (row, action, on, label, icon) => `<form method="post" action="/tasks/${encodeURIComponent(row.id)}/${action}"><input type="hidden" name="${action}" value="${on ? '1' : '0'}">`
+        + `<button class="ovk-btn ovk-btn--quiet" type="submit">${ico(icon)}<span>${esc(label)}</span></button></form>`;
+    function keepSection(row) {
+        const note = row.archived_at
+            ? '<p>Archived: it is not in your list. Nothing was deleted; writing to it brings it back.</p>'
+            : row.pinned_at ? '<p>Pinned to the top of your list.</p>' : '';
+        // Without JavaScript a phone opens this drawer by its address (#keep, chat.css); a link away closes it.
+        const html = `<div class="ch-keep" id="keep">${note}<div class="ch-keep-acts">`
+            + (row.archived_at ? '' : keepButton(row, 'pin', !row.pinned_at, row.pinned_at ? 'Unpin' : 'Pin', 'pin'))
+            + keepButton(row, 'archive', !row.archived_at, row.archived_at ? 'Unarchive' : 'Archive', 'archive')
+            + '</div><noscript><a class="ch-keep-close" href="#">Close</a></noscript></div>';
+        return { title: 'Your list', html };
+    }
+    /** Without JavaScript the panel's button does nothing: this link opens the drawer at Pin and Archive (chat.css). */
+    const keepLink = () => `<noscript><a class="ovt-btn ch-keep-go" href="#keep" aria-label="Pin or archive" title="Pin or archive">${ico('pin')}</a></noscript>`;
+    /** What a Pin or Archive press did, in the conversation where any screen sees it, with the way back. */
+    const KEPT = {
+        pinned: ['Pinned to the top of your list.', 'pin', '0', 'Unpin'],
+        unpinned: ['Unpinned: it is back in your list by when it last moved.', 'pin', '1', 'Pin again'],
+        archived: ['Archived: it is out of your list, nothing was deleted. Writing to it brings it back.', 'archive', '0', 'Unarchive'],
+        unarchived: ['Back in your list.', 'archive', '1', 'Archive again'],
+    };
+    function keptTurn(req, row) {
+        // Only the four answers: ?kept=toString (any name an object inherits) is not one, and must not break the page.
+        const key = String(req.query.kept || '');
+        const said = Object.hasOwn(KEPT, key) ? KEPT[key] : null;
+        if (!said) return [];
+        const [text, action, value, label] = said;
+        return [thread.turn({ avatar: false, attrs: { id: 'kept', role: 'status' }, reply: thread.card({ tone: 'ok', text, form: { action: `/tasks/${encodeURIComponent(row.id)}/${action}`, buttons: [{ name: action, value, label, quiet: true }] } }) })];
     }
 
     ctx.chatShell = (req, res, { title, body, css = [], scripts = [], styles = [], sharedScripts = [], here = '' }) => frame(req, res, {
@@ -770,8 +820,9 @@ function createChatRoutes(ctx) {
         const [word, tone] = stateOf(row);
         const live = LIVE.includes(row.state);
         const error = String(req.query.error || '').slice(0, 200);
-        const state = `<span class="ch-state is-${tone}" data-ch-state>${tone === 'busy' ? '<span class="ch-dot is-busy"></span>' : ''}${esc(word)}</span>`;
+        const state = `<span class="ch-state is-${tone}" data-ch-state>${tone === 'busy' ? '<span class="ch-dot is-busy"></span>' : ''}${esc(word)}</span>${keepLink()}`;
         const errorTurns = error ? [errorRow(error)] : [];
+        const kept = keptTurn(req, row);
         if (row.kind === 'conductor') {
             const view = await conductor.view(row);
             const last = await db.maybe('SELECT max(seq) AS seq FROM codes_session_lines WHERE task_id = $1', [row.id]);
@@ -783,7 +834,7 @@ function createChatRoutes(ctx) {
             const options = whoPicker(`${next.agent}|${next.model || ''}`, { label: 'Who leads this task', ready: await readyFor(req), catalog: await aiModels() });
             return frame(req, res, {
                 currentId: row.id, title: 'Orchestrator', heading: titleOf(row), state, panel: await sideHtml(row, view),
-                turns: [...errorTurns, ...await conductorThread(row, view)],
+                turns: [...errorTurns, ...await conductorThread(row, view), ...kept],
                 streamUrl: `/api/v1/tasks/${encodeURIComponent(row.id)}/events?last_event_id=${last && last.seq != null ? Number(last.seq) : 0}`,
                 composerHtml: row.outcome === 'stopped' ? '' : composer({ action: `/tasks/${encodeURIComponent(row.id)}/messages`, api: `/api/v1/conductor/${encodeURIComponent(row.id)}/messages`, placeholder: live ? 'Say something: it is the next turn' : 'What next?', pickers, options, files: true, note: live ? 'A message waits until the current turn ends; it is not lost.' : '' }),
             });
@@ -796,7 +847,7 @@ function createChatRoutes(ctx) {
         const options = effortPicker('');
         return frame(req, res, {
             currentId: row.id, title: titleOf(row), heading: titleOf(row), state, panel: await sideHtml(row),
-            turns: [...errorTurns, ...await taskThread(row)],
+            turns: [...errorTurns, ...await taskThread(row), ...kept],
             streamUrl: live ? `/api/v1/tasks/${encodeURIComponent(row.id)}/events?last_event_id=${lastSeq}` : '',
             composerHtml: row.outcome === 'stopped' ? '' : composer({
                 action: `/tasks/${encodeURIComponent(row.id)}/continue`, api: `/api/v1/tasks/${encodeURIComponent(row.id)}/continue`, live,
@@ -807,7 +858,7 @@ function createChatRoutes(ctx) {
     });
 
     /** The next turn of a coding task: the same agent carries on with the note, or another one takes over. */
-    r.post('/tasks/:id/continue', form, async (req, res) => {
+    r.post('/tasks/:id/continue', askedAt, form, async (req, res) => {
         if (!viewer(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
         if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.\n');
         if (!safeId(req.params.id)) return res.status(404).send('Not found');
@@ -826,9 +877,35 @@ function createChatRoutes(ctx) {
         } catch (e) {
             return res.redirect(303, `/tasks/${encodeURIComponent(row.id)}?error=${encodeURIComponent(String((e && e.message) || 'the files could not be attached').slice(0, 300))}`);
         }
-        const out = await tasks.continueTask(row, { note: String(b.text || '').slice(0, 4000), agent, model: who.model, effort, attachmentIds: ids });
+        // Writing to an archived conversation brings it back to the list: only when the next attempt is taken, and not
+        // when the owner archived it again while this press was on its way (run-tasks.js reopenFor).
+        const out = await tasks.continueTask(row, { note: String(b.text || '').slice(0, 4000), agent, model: who.model, effort, attachmentIds: ids, askedAt: req.askedAt });
         return res.redirect(303, `/tasks/${encodeURIComponent(row.id)}${out.error ? `?error=${encodeURIComponent(out.error)}` : ''}`);
     });
+
+    /**
+     * Pin or unpin, archive or unarchive one of the person's own conversations (a coding task or a conductor). The
+     * latest press wins, whatever an older tab still shows: Pin puts it at the top of the list (out of the archive, and
+     * as the latest pin), Archive takes it out of the list (and off the pins). Each keeps the time it was pressed, so a
+     * write sent before an Archive does not bring the conversation back (run-tasks.js reopenFor).
+     */
+    async function keep(req, res, field) {
+        if (!viewer(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
+        if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.\n');
+        if (!safeId(req.params.id)) return res.status(404).send('Not found');
+        const on = String((req.body || {})[field === 'pinned_at' ? 'pin' : 'archive'] || '') !== '0';
+        const sql = field === 'pinned_at'
+            ? 'UPDATE run_tasks SET pinned_at = CASE WHEN $3::boolean THEN $4::timestamptz ELSE NULL END, archived_at = CASE WHEN $3::boolean THEN NULL ELSE archived_at END WHERE id = $1 AND subject = $2 RETURNING id'
+            : 'UPDATE run_tasks SET archived_at = CASE WHEN $3::boolean THEN $4::timestamptz ELSE NULL END, pinned_at = CASE WHEN $3::boolean THEN NULL ELSE pinned_at END WHERE id = $1 AND subject = $2 RETURNING id';
+        const row = await db.maybe(sql, [req.params.id, req.viewer.subject, on, req.askedAt || store.iso()]);
+        if (!row) return res.status(404).send('Not found');
+        // The answer is said in the conversation itself (keptTurn), where a phone without JavaScript sees it: the panel
+        // with the buttons is a closed drawer there.
+        const kept = field === 'pinned_at' ? (on ? 'pinned' : 'unpinned') : (on ? 'archived' : 'unarchived');
+        return res.redirect(303, `/tasks/${encodeURIComponent(row.id)}?kept=${kept}#kept`);
+    }
+    r.post('/tasks/:id/pin', askedAt, form, (req, res) => keep(req, res, 'pinned_at'));
+    r.post('/tasks/:id/archive', askedAt, form, (req, res) => keep(req, res, 'archived_at'));
 
     /** Stop the running turn. */
     r.post('/tasks/:id/stop', form, async (req, res) => {
