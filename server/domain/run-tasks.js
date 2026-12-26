@@ -38,6 +38,8 @@ const childReport = require('./child-report');
 const benchSlots = require('./bench-queue').slots;
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
+/** The permissions a job runs at (harness/job.js parseArgs): read (a review), edit, full. */
+const PERMISSIONS = new Set(['read', 'edit', 'full']);
 /**
  * The states a task that really ran can end in: the count is of work done, not of work refused. A task stopped by
  * its owner is not counted even when it ran: it is work the person called off, not work that ended (a decision of
@@ -203,6 +205,15 @@ function reasonOf(state, text) {
     if (/prompt is too long|context length|maximum context|context window|too many tokens|input too long/i.test(s)) return 'context';
     const why = chain.reason(s);
     return why === 'unknown' ? 'error' : why;
+}
+
+/**
+ * The person's worker restarted mid-job (plan 59): Run ends a job its worker lost with run.job.worker_failed, after it
+ * started and with no result from the harness. That is an interruption, not the agent failing: the task goes on with
+ * the same agent (server/domain/attempts.js decide). A job the worker refused before it started is not one.
+ */
+function workerRestarted(state, error, startedAt, result) {
+    return state === 'failed' && /^run\.job\.worker_failed\b/.test(String(error || '')) && !!startedAt && result == null;
 }
 
 /** What an attempt spent: its cost, its tokens, its steps and the session a resume needs (from the job's result log). */
@@ -547,7 +558,8 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
      * (GET /api/v1/run-budgets/:jti). An attempt on the person's own plan has no token and spends nothing here.
      */
     async function taskSpend(taskId) {
-        const out = { usd: 0, tokens: 0, known: true };
+        // unread: the attempts whose spend AI could not say in this very read (the sum holds a guess for them).
+        const out = { usd: 0, tokens: 0, known: true, unread: [] };
         if (!runTokens || !taskId) return out;
         const tokens = await runTokens.forTask(taskId);
         for (const t of tokens) {
@@ -559,6 +571,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             }
             // AI cannot say (its row goes with the token): what the harness reported is the next best thing.
             out.known = false;
+            if (t.attempt_id) out.unread.push(t.attempt_id);
             const a = t.attempt_id ? await attemptStore.get(t.attempt_id) : null;
             out.usd += Number(a && a.cost_usd) || 0;
             out.tokens += Number(a && a.tokens) || 0;
@@ -772,16 +785,20 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             }
             if (attempt) {
                 if (TERMINAL.has(state)) {
-                    const usage = usageOf(updated.result);
+                    const used = usageOf(updated.result);
                     // A conductor's attempt outlives every turn: the same session is resumed by the next message, so
                     // its end is not the attempt's end — it waits for the person.
                     if (current.kind === 'conductor') {
                         await attemptStore.bind(attempt.id, {
-                            state: 'waiting', session: usage.session, model: usage.model, machine: machineOf(next.job),
+                            state: 'waiting', session: used.session, model: used.model, machine: machineOf(next.job),
                             started_at: updated.started_at || null,
                         });
                     } else {
                         let why = reasonOf(state, updated.error);
+                        const interrupted = workerRestarted(state, updated.error, updated.started_at, next.result);
+                        if (interrupted) why = 'crash';
+                        // The row's result is still the attempt before's when the lost job sent none: never read as this one's.
+                        const usage = interrupted ? usageOf(null) : used;
                         const localHit = budgetHit(attempt, usage, why);
                         // OpenVibe.AI refused the run for its budget (402 ai.run_budget_reached): the attempt ends at its
                         // budget, not as a crash. Which budget ran out is in the refusal itself.
@@ -790,7 +807,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                         if (refused) why = 'budget';
                         if (refused) budgetAttempt = { id: attempt.id };
                         await attemptStore.end(attempt.id, {
-                            state: hit ? 'budget-stopped' : (ATTEMPT_STATE[state] || 'failed'),
+                            state: hit ? 'budget-stopped' : interrupted ? 'interrupted' : (ATTEMPT_STATE[state] || 'failed'),
                             reason: hit ? 'budget' : why,
                             cost_usd: usage.cost_usd, tokens: usage.tokens, steps: usage.steps, turns: usage.turns, session: usage.session,
                             model: usage.model, machine: machineOf(next.job),
@@ -960,9 +977,9 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const free = refusal ? { node: pin || null, hold: null, limits: null } : await freePlacement({ subject, agent, pin, taskId: id, key: id, args: runArgs });
         let inserted = existing;
         if (!inserted) await store.tx(async () => {
-            inserted = await db.one(`INSERT INTO run_tasks (id, subject, project_id, repo, ref, prompt, agent, push, pull_request, state, via, idempotency_key, actor_ref, placement_line, placement_option_key, placement_step_kind, pin, goal, mode, model_plan, plan_source, preset, created_at, updated_at, agent_chosen)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12::jsonb, $13, $14, $15, $16, $17::jsonb, $18, $19::jsonb, $20, $21, $22, $22, $23) RETURNING *`,
-            [id, subject, project, runArgs.repo || 'bench://', runArgs.ref, runArgs.prompt, agent, !!runArgs.push, !!(runArgs.push && runArgs.push.pull_request), via, key, actorRefValue, placementLine, placementKey, placementKind, pin, runArgs.goal ? JSON.stringify(runArgs.goal) : null, startMode, runArgs.plan ? JSON.stringify(runArgs.plan) : null, runArgs.plan_source || null, runArgs.preset || null, at, agentChosen]);
+            inserted = await db.one(`INSERT INTO run_tasks (id, subject, project_id, repo, ref, prompt, agent, push, pull_request, state, via, idempotency_key, actor_ref, placement_line, placement_option_key, placement_step_kind, pin, goal, mode, model_plan, plan_source, preset, created_at, updated_at, agent_chosen, permission)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12::jsonb, $13, $14, $15, $16, $17::jsonb, $18, $19::jsonb, $20, $21, $22, $22, $23, $24) RETURNING *`,
+            [id, subject, project, runArgs.repo || 'bench://', runArgs.ref, runArgs.prompt, agent, !!runArgs.push, !!(runArgs.push && runArgs.push.pull_request), via, key, actorRefValue, placementLine, placementKey, placementKind, pin, runArgs.goal ? JSON.stringify(runArgs.goal) : null, startMode, runArgs.plan ? JSON.stringify(runArgs.plan) : null, runArgs.plan_source || null, runArgs.preset || null, at, agentChosen, PERMISSIONS.has(runArgs.permission) ? runArgs.permission : null]);
             if (claims.length) await filesStore.link(subject, claims, { taskId: id, attemptN: 1, messageId: turnId });
             await taskOutbox.emitTask(inserted, null);
             return inserted;
@@ -1465,10 +1482,37 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             await recordPlacementOutcome(stopped);
             return { attempt: null, created: false, row: stopped, error: 'the task has no budget left' };
         }
+        // A job its worker lost reported no spend of its own: only OpenVibe.AI's count says what it spent. When that
+        // cannot be read, what is left is a guess, so the automatic restart does not start on it. The budget left was
+        // worked out from that one read: a second read that answers would not change the guess the budget holds.
+        // Two processes can get the same ending (a redelivery while Codes restarts) and read AI apart: the hold and the
+        // restart are decided under the task's lock, so a task is either held or carried on, never told one and doing
+        // the other.
+        // Stop fences both: once the task moved to another job, was stopped, or a Stop holds its work, no follow-up
+        // starts and no hold overwrites what Stop decided.
+        const fenced = (current) => !current || current.job_id !== row.job_id || !TERMINAL.has(current.state)
+            || current.outcome === 'stopped' || stopHoldsWork(current);
+        const restart = !!(ending && ending.state === 'interrupted');
+        if (restart && left.capped && (left.spent.unread || []).includes(ending.id)) {
+            const held = await store.tx(async () => {
+                const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
+                if (fenced(current)) return { fenced: current || row };
+                if (await db.maybe('SELECT id FROM codes_attempts WHERE follow_up_of = $1', [ending.id])) return null;
+                return await db.one(`UPDATE run_tasks SET outcome = 'unfinished', outcome_note = $2, updated_at = $3 WHERE id = $1 RETURNING *`,
+                    [row.id, 'its worker restarted, and what the lost job spent could not be read, so it was not carried on: continue it to go on', store.now()]);
+            });
+            // The other process already carried it on, on a spend it could read.
+            if (!held) return { attempt: null, created: false, row };
+            if (held.fenced) return { attempt: null, created: false, row: held.fenced };
+            await notifyOutcome(held);
+            await recordPlacementOutcome(held);
+            return { attempt: null, created: false, row: held, error: 'the spend of the lost job could not be read' };
+        }
         const { attempt, created } = await store.tx(async () => {
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
-            if (!current || current.job_id !== row.job_id || !TERMINAL.has(current.state)
-                || current.outcome === 'stopped' || stopHoldsWork(current)) return { attempt: null, created: false };
+            if (fenced(current)) return { attempt: null, created: false };
+            // A restart held meanwhile by the other process does not start behind the hold.
+            if (restart && current.outcome) return { attempt: null, created: false };
             return await attemptStore.create({
                 task: current, agent: plan.agent || null, model: plan.model || null, session: plan.session || null,
                 why: plan.why || null, kind: plan.kind || 'manual', followUpOf: ending.id, state: 'queued', budget: left.left,
@@ -1758,7 +1802,9 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         const basePatch = plan.basePatch !== undefined ? plan.basePatch : wholePatchOf(asObject(row.result));
         const args = parseArgs(JSON.stringify({
             repo: row.repo, ref: row.ref || null, prompt: plan.prompt || row.prompt,
-            agent: plan.agent || null, permission: 'edit',
+            // The task's own permission (migration 0066): a restart, a switch or a continue never widens or narrows
+            // it. A task written before the column keeps the old edit.
+            agent: plan.agent || null, permission: PERMISSIONS.has(row.permission) ? row.permission : 'edit',
             ...(plan.model ? { model: plan.model } : {}),
             ...(plan.effort ? { effort: plan.effort } : {}),
             // The work so far. An unfinished attempt that saved a recovery receipt (harness/job.js, W1-R01) is picked
