@@ -33,7 +33,7 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
                                        the one command that fixes what is missing, its version and the newest build
                                        (npm's; for OpenCode and Codex, the newest linux-x64 release), never asked with
                                        --offline, and the older npm versions kept on disk; --prune removes the older
-                                       ones no running job uses
+                                       ones (and a copy an older runner installed in place) no running job uses
       --options                        also check that each installed agent still takes the options Codes starts it
                                        with (its own --help; no model call, nothing spent)
   openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root),
@@ -408,21 +408,24 @@ async function main() {
                 out(`  ${''.padEnd(16)} ${s.upgrade ? `${dim(used + ' · ')}${newest}` : dim(`${used} · ${newest}`)}`);
             }
             const v = r.versions;
-            if (!v || (!v.current && !v.older.length)) continue;
+            if (!v || (!v.current && !v.older.length && !v.left_in_place)) continue;
             // The release line above already names the version in use; a release build's link is not an npm version.
             const parts = [];
             if (!s && v.current) parts.push(`version ${v.current}${v.in_place ? ' (installed in place)' : ''}`);
             else if (!s && !releases.SOURCES[r.id]) parts.push('no version linked');
             if (v.newest) parts.push(v.upgrade ? `newest ${v.newest}: ${v.upgrade}` : 'up to date');
-            if (v.older.length) parts.push(`older on disk: ${v.older.join(', ')}${pruned ? '' : ' (openvibe-codes doctor --prune)'}`);
+            const older = [...v.older, ...(v.left_in_place ? [`${v.left_in_place} (installed in place)`] : [])];
+            if (older.length) parts.push(`older on disk: ${older.join(', ')}${pruned ? '' : ' (openvibe-codes doctor --prune)'}`);
             if (parts.length) out(dim(`  ${' '.repeat(16)} ${parts.join(' · ')}`));
         }
         if (pruned && !pruned.ok) out(`✗ ${pruned.error}`);
         for (const a of (pruned && pruned.agents) || []) {
             for (const v of a.removed) out(`removed ${a.id} ${v}`);
             for (const k of a.kept) out(`kept ${a.id} ${k.version}: ${k.why}`);
+            const p = a.in_place;
+            if (p) out(`${p.removed ? 'removed' : 'kept'} ${a.id} ${p.version || 'unknown version'} (installed in place)${p.removed ? '' : `: ${p.why}`}`);
         }
-        if (pruned && pruned.ok && !pruned.agents.some((a) => a.removed.length || a.kept.length)) out(dim('no older versions to remove'));
+        if (pruned && pruned.ok && !pruned.agents.some((a) => a.removed.length || a.kept.length || a.in_place)) out(dim('no older versions to remove'));
         if (options) {
             out('options Codes starts each agent with:');
             if (!options.length) out(dim('  no agent installed here to check'));

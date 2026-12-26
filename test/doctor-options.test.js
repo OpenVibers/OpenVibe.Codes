@@ -158,5 +158,42 @@ echo "claude $*" >> "${ran}"; exit 2
         fs.rmSync(dir, { recursive: true, force: true });
     });
 
+    await check('doctor --prune --options: one report with both, and an option no agent takes still exits 1', async () => {
+        // Claude Code side by side (1.0.0 kept, the link on 2.0.0, both the stand-in that lists every option); Codex on PATH.
+        const run = (execSkip) => {
+            const dir = tmp();
+            const { bin } = fakeClis(dir, { execSkip });
+            const body = fs.readFileSync(path.join(bin, 'claude'));
+            fs.rmSync(path.join(bin, 'claude'));
+            const store = path.join(dir, 'tools', 'versions', '@anthropic-ai+claude-code');
+            for (const v of ['1.0.0', '2.0.0']) {
+                fs.mkdirSync(path.join(store, v, 'bin'), { recursive: true });
+                fs.writeFileSync(path.join(store, v, 'bin', 'claude'), body, { mode: 0o755 });
+            }
+            fs.mkdirSync(path.join(dir, 'tools', 'bin'), { recursive: true });
+            fs.symlinkSync(path.join('..', 'versions', '@anthropic-ai+claude-code', '2.0.0', 'bin', 'claude'), path.join(dir, 'tools', 'bin', 'claude'));
+            const env = { ...process.env, PATH: `${bin}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}/usr/bin${path.delimiter}/bin`, HOME: dir, OPENVIBE_CODES_HOME: dir, NO_COLOR: '1' };
+            const json = spawnSync(process.execPath, [BIN, 'doctor', '--prune', '--options', '--offline', '--json'], { env, encoding: 'utf8', timeout: 60_000 });
+            return { dir, store, env, json, parsed: JSON.parse(json.stdout) };
+        };
+
+        const bad = run(false);
+        assert.equal(bad.json.status, 1, 'an option Codex no longer takes fails doctor, with --prune too');
+        assert.deepEqual(bad.parsed.options.find((r) => r.id === 'codex').missing, ['--skip-git-repo-check']);
+        assert.equal(bad.parsed.pruned.ok, true);
+        assert.deepEqual(bad.parsed.pruned.agents.find((a) => a.id === 'claude-code').removed, ['1.0.0'], 'and prune still ran');
+        assert.deepEqual(fs.readdirSync(bad.store), ['2.0.0']);
+        fs.rmSync(bad.dir, { recursive: true, force: true });
+
+        const good = run(true);
+        assert.equal(good.json.status, 0, good.json.stdout + good.json.stderr);
+        assert.ok(good.parsed.options.length && good.parsed.options.every((r) => r.ok === true), JSON.stringify(good.parsed.options));
+        assert.deepEqual(good.parsed.pruned.agents.find((a) => a.id === 'claude-code').removed, ['1.0.0']);
+        const text = spawnSync(process.execPath, [BIN, 'doctor', '--prune', '--options', '--offline'], { env: good.env, encoding: 'utf8', timeout: 60_000 });
+        assert.match(text.stdout, /no older versions to remove/, 'the prune lines (nothing left after the first run)');
+        assert.match(text.stdout, /options Codes starts each agent with:\n[^]*✔ codex/, 'and the options lines, in one report');
+        fs.rmSync(good.dir, { recursive: true, force: true });
+    });
+
     done();
 })();
