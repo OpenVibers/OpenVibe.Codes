@@ -805,7 +805,9 @@ function createChatRoutes(ctx) {
             if (!chosen?.ok || !chosen.choice?.id) return back((chosen?.problem && chosen.problem.detail) || 'Link could not check that machine.');
             pin = chosen.choice.id;
             // The agent must be signed in there now, not only installed (plan new 49): read again right before the start.
-            const ok = await machineChoice.check({ fleet, subject: req.viewer.subject, token, pin, agent, name: agentNames().get(agent) || agent });
+            // The agent the task runs, that is: a model plan runs openvibe-ai whatever the form named (run-tasks.js agentOf).
+            const runs = typeof tasks.agentOf === 'function' ? tasks.agentOf(args) : agent;
+            const ok = await machineChoice.check({ fleet, subject: req.viewer.subject, token, pin, agent: runs, name: agentNames().get(runs) || runs });
             if (!ok.ok) return back(ok.detail);
         }
         if (targets && targets.length > 1) {
