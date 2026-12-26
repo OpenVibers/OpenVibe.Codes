@@ -29,6 +29,7 @@ const os = require('os');
 const { auth, call } = require('./task');
 const { probe: probeLogins } = require('../engine/logins');
 const { createShip } = require('../server/domain/ship');
+const { linkTerms, MAX_TEXT } = require('../server/domain/terms');
 
 const APPROVAL_TIMEOUT_MS = Math.max(10_000, Number(process.env.APPROVAL_TIMEOUT_MS) || 15 * 60_000);
 const POLL_MS = 2500;
@@ -139,6 +140,20 @@ const TOOLS = [
                 summary: { type: 'string', description: 'A short line for the owner' },
             },
             required: ['tool_name'],
+            additionalProperties: true,
+        },
+    },
+    {
+        name: 'codes_link_terms',
+        description: 'Link the OpenVibe terms a post names: Connect, the Link installer, WHIP, a site, a tool or a concept with a Wiki article become links to their OpenVibe page. Answers with the text that carries the links and the terms it names. A quote and a code block stay as they were, and a registry that cannot be read leaves the text alone.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                text: { type: 'string', maxLength: 50000, description: 'The post or note, in Markdown (or HTML with format "html")' },
+                format: { type: 'string', enum: ['markdown', 'html'], description: 'What the text is (default markdown)' },
+                self: { type: 'string', description: 'The term id or URL the page is about: it is never linked to itself' },
+            },
+            required: ['text'],
             additionalProperties: true,
         },
     },
@@ -376,7 +391,23 @@ async function approve(args) {
     return { behavior: 'deny', message: `no answer from the owner in ${Math.round(APPROVAL_TIMEOUT_MS / 60000)} minutes` };
 }
 
+/** The linker (plan-link-graph-1218, piece 6): an agent writes a post and asks which of our terms it names. */
+async function linkTermsTool(args) {
+    const a = args || {};
+    // The tool's own schema says what it takes: a string of text, a format of "markdown" or "html", and the
+    // term id or url of the page itself. Anything else is refused here, the way the schema says it is.
+    if (typeof a.text !== 'string') return failed('the text must be a string');
+    if (!a.text.trim()) return failed('say what the text is');
+    // The schema says how much text it takes (maxLength); the linker reads every line of it, so a text that is
+    // over the limit is refused here rather than walked.
+    if (a.text.length > MAX_TEXT) return failed('the text is longer than ' + MAX_TEXT + ' characters');
+    if (a.format != null && a.format !== 'markdown' && a.format !== 'html') return failed('the format must be "markdown" or "html"');
+    if (a.self != null && typeof a.self !== 'string') return failed('self must be the term id or the url of the page');
+    return text(await linkTerms({ text: a.text, format: a.format, self: a.self }));
+}
+
 const RUNNERS = {
+    codes_link_terms: linkTermsTool,
     codes_task_start: startTask,
     codes_task_list: listTasks,
     codes_task_show: showTask,

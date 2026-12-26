@@ -178,6 +178,7 @@ function createConductorApi({ config, store, keys, harnesses, tasks, conductor, 
     });
 
     r.post('/conductor/:id/messages', person, actorLimits.budget('codes.task.start'), json, async (req, res) => {
+        const askedAt = store.iso();
         if (!sameOrigin(req)) return problem(req, res, 403, 'cross_site', 'cross-site JSON posts are refused');
         const row = await ownConductor(req, req.params.id);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such conductor of yours');
@@ -194,6 +195,8 @@ function createConductorApi({ config, store, keys, harnesses, tasks, conductor, 
                 ...(!who && typeof b.agent === 'string' && b.agent ? { agent: b.agent } : {}),
                 ...(!who && typeof b.model === 'string' ? { model: b.model } : {}),
                 token: (req.person && req.person.token) || null,
+                // The person's own write: an archived conversation comes back when it is taken (plan 273).
+                askedAt,
             });
             return res.status(201).json({
                 message: conductor.presentMessage(out.message),

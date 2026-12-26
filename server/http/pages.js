@@ -461,7 +461,8 @@ ${raw(kit.fold({ title: 'Clone it yourself', meta: 'git clone', body: `${kit.sni
             }, e.status === 401 ? 401 : 502);
         }
         const { createRunTasks } = require('../domain/run-tasks');
-        const taskStore = createRunTasks({ store, run, config, log });
+        // The free-minutes limit on shared nodes (plan new 269) holds here as on every other start.
+        const taskStore = createRunTasks({ store, run, config, log, userSettings: ctx.userSettings, harnesses, freeMinutes: ctx.freeMinutes || null });
         const row = await taskStore.start({ subject: req.viewer.subject, project, args });
         return res.redirect(303, `/run/tasks/${row.id}`);
     });

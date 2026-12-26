@@ -89,6 +89,18 @@ const collect = async (run) => { const out = []; for await (const e of run) out.
         assert.strictEqual(result(events).result, 'Done: hello from the note');
     });
 
+    await check('resume without ACP load support warns and opens one new session', async () => {
+        reset();
+        const fresh = acpAgent({ id: 'mock-acp', name: 'Mock ACP', cmd: process.execPath, args: [MOCK],
+            env: { MOCK_ACP_LOG: logFile, MOCK_ACP_NO_LOAD: '1' } });
+        const events = await collect(fresh.start({ prompt: 'do it', cwd: work, permission: 'read', resume: 'previous' }, { env: {} }));
+        assert.strictEqual(result(events).is_error, false);
+        const log = seen();
+        assert.strictEqual(log.filter((m) => m.method === 'session/load').length, 0);
+        assert.strictEqual(log.filter((m) => m.method === 'session/new').length, 1);
+        assert.ok(events.some((e) => e.subtype === 'warning' && /cannot load an earlier session/.test(e.text)));
+    });
+
     await check('a stop cancels the turn: session/cancel, then a stopped result', async () => {
         reset();
         const run = agent.start({ prompt: 'wait', cwd: work, permission: 'read' }, { env: {} });

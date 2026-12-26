@@ -48,6 +48,13 @@ async function startNetworkStub() {
     // Everything later stages keep about a person or their tasks (C2 attempts, C3 run tokens, C8 proof, C4b settings,
     // the outbox, telemetry): each must leave with the person, and only theirs.
     for (const [subject, taskId] of [[ada, adaTask], [bo, boTask]]) {
+        const binding = 'prb_' + ids.ulid();
+        const wake = 'tsk_' + ids.ulid();
+        await db.exec(`INSERT INTO pr_bindings
+            (id, task_id, repo, pr_number, role, how_found, branch, wake_claim, created_at, updated_at)
+            VALUES ($1, $2, 'a/b', 8, 'fix', 'created', 'test-branch', $3::jsonb, 1, 2)`,
+        [binding, taskId, JSON.stringify({ id: wake, args: { prompt: `${subject} pending brief` } })]);
+        await db.exec('INSERT INTO pr_wake_deliveries (binding_id, event_id, wake_id) VALUES ($1, $2, $3)', [binding, 'evt_' + ids.ulid(), wake]);
         await db.exec("INSERT INTO codes_attempts (id, task_id, n, state, agent) VALUES ($1, $2, 1, 'done', 'codex')", [`att_${ids.ulid()}`, taskId]);
         await db.exec("INSERT INTO codes_task_proof (id, task_id, attempt_n, n, kind, label, ok) VALUES ($1, $2, 1, 1, 'tests', 'tests', true)", [`prf_${ids.ulid()}`, taskId]);
         await db.exec("INSERT INTO codes_run_tokens (id, task_id, subject, provider, jti, expires_at) VALUES ($1, $2, $3, 'openai', $4, now())", [`rtk_${ids.ulid()}`, taskId, subject, `jti_${ids.ulid()}`]);
@@ -67,6 +74,16 @@ async function startNetworkStub() {
             VALUES ($1, 'dev_laptop', 'laptop', 'codex', true, true, '[]'::jsonb, true, now())`, [subject]);
         await db.exec(`INSERT INTO codes_knowledge (id, subject, kind, text, repo, dedupe_key, created_at, updated_at, last_seen_at)
             VALUES ($1, $2, 'lesson', $3, 'github.com/a/b', $4, 1, 1, 1)`, [`kn_${ids.ulid()}`, subject, `${subject} learned this (README.md)`, ids.ulid()]);
+        // Free minutes on shared nodes (plan new 269): the person's lock row and one settled hold.
+        await db.exec('INSERT INTO codes_free_minute_people (subject) VALUES ($1)', [subject]);
+        await db.exec(`INSERT INTO codes_free_minute_holds (id, subject, day, task_id, job_key, job_id, node, held_ms, used_ms, state, created_at, started_at, settled_at)
+            VALUES ($1, $2, '2026-12-22', $3, $4, $5, 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2SH', 300000, 40000, 'settled', now(), now(), now())`,
+        [`fmh_${ids.ulid()}`, subject, taskId, taskId, `job_${ids.ulid()}`]);
+        // The task bridge (plan new 268): a task queued for the person's own worker, and a kept answer for its retry.
+        await db.exec(`INSERT INTO codes_bridge_tasks (id, subject, kind, role, instruction, state, revision, claim_hash, created_at, updated_at)
+            VALUES ($1, $2, 'build', 'builder', $3, 'claimed', 1, $4, 1, 1)`, [`brt_${ids.ulid()}`, subject, `${subject} bridge task`, 'f'.repeat(64)]);
+        await db.exec(`INSERT INTO codes_bridge_requests (subject, request_id, op, response, created_at)
+            VALUES ($1, 'claim-1', 'claim', '{"leases":[]}'::jsonb, 1)`, [subject]);
     }
     const deliver = async (event, { secret = SECRET } = {}) => {
         const body = JSON.stringify({ event, seq: 1 });
@@ -129,6 +146,18 @@ async function startNetworkStub() {
             assert.ok(races, 'races.json is in the export');
             assert.strictEqual(races.content.length, 1, 'Ada’s race only');
             assert.strictEqual(races.content[0].prompt, `${ada} race`);
+            const free = part.body.files.find((x) => x.name === 'free-minutes.json');
+            assert.ok(free, 'free-minutes.json is in the export');
+            assert.strictEqual(free.content.length, 1, 'Ada’s hold only');
+            assert.deepStrictEqual([free.content[0].task_id, Number(free.content[0].held_ms), Number(free.content[0].used_ms), free.content[0].state], [adaTask, 300000, 40000, 'settled']);
+            for (const k of ['subject', 'job_key', 'job_id', 'node']) assert.ok(!(k in free.content[0]), `a hold’s ${k} stays out of the export`);
+            const bridge = part.body.files.find((x) => x.name === 'bridge-tasks.json');
+            assert.ok(bridge, 'bridge-tasks.json is in the export');
+            assert.deepStrictEqual(bridge.content.map((r) => r.instruction), [`${ada} bridge task`], 'Ada’s bridge task only');
+            assert.ok(!('claim_hash' in bridge.content[0]), 'a claim’s hash stays out of the export');
+            const kept = part.body.files.find((x) => x.name === 'bridge-requests.json');
+            assert.ok(kept, 'bridge-requests.json is in the export');
+            assert.deepStrictEqual(kept.content.map((r) => r.request_id), ['claim-1'], 'Ada’s kept answer only');
         });
 
         await check('a deletion erases them, keeps everyone else’s, and confirms once', async () => {
@@ -141,11 +170,18 @@ async function startNetworkStub() {
             const confirmations = stub.calls.filter((c) => c.url === `/internal/account-deletions/${deletionId}/confirmations`);
             assert.strictEqual(confirmations.length, 1);
             assert.strictEqual(confirmations[0].body.erased.run_tasks, 1);
+            assert.strictEqual(confirmations[0].body.erased.pr_wake_claims, 1);
+            assert.strictEqual(confirmations[0].body.erased.pr_wake_deliveries, 1);
+            const receipts = await db.many('SELECT b.task_id FROM pr_wake_deliveries d JOIN pr_bindings b ON b.id = d.binding_id');
+            assert.deepStrictEqual(receipts.map(r => r.task_id), [boTask]);
+            const claims = await db.many('SELECT task_id, wake_claim FROM pr_bindings WHERE wake_claim IS NOT NULL');
+            assert.deepStrictEqual(claims.map((r) => r.task_id), [boTask]);
             for (const [table, key, who] of [
                 ['codes_attempts', 'task_id', [boTask]], ['codes_task_proof', 'task_id', [boTask]], ['codes_events_inbox', 'task_id', [boTask]],
                 ['codes_notices', 'task_id', [boTask]], ['codes_machine_fleet', 'subject', [bo]],
                 ['codes_run_tokens', 'subject', [bo]], ['codes_user_settings', 'subject', [bo]], ['codes_model_plans', 'subject', [bo]], ['codes_outbox', 'subject', [bo]],
-                ['codes_knowledge', 'subject', [bo]],
+                ['codes_knowledge', 'subject', [bo]], ['codes_free_minute_holds', 'subject', [bo]], ['codes_free_minute_people', 'subject', [bo]],
+                ['codes_bridge_tasks', 'subject', [bo]], ['codes_bridge_requests', 'subject', [bo]],
             ]) {
                 const left = (await db.many(`SELECT ${key} FROM ${table}`)).map((r) => r[key]);
                 assert.deepStrictEqual(left, who, `${table}: only Bo’s row is left`);

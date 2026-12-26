@@ -1,6 +1,9 @@
 # Agent run streams
 
 `GET /api/v1/runs/:id` returns an `agent.run@1` snapshot; a task ID resolves its latest attempt. The returned `id` (`task-id~attempt-number`) pins that run for replay.
+With `?shape=agents.run@1` or `Accept: application/vnd.openvibe.agents.run+json` (what `openvibe-sdk/agents` sends) it returns the
+`agents.run@1` shape instead: the newest attempt's harness is `agent.harness` (the offered harness id, or `auto`) and its chosen
+model is `model.id` when known, so a coding run says how it runs beside an Actor run. The default snapshot is unchanged.
 `GET /api/v1/runs/:id/events` streams AG-UI events with numeric SSE `id`, an `event` type and JSON `data`.
 Reconnect with `Last-Event-ID`. The server sends keep-alive comments and closes after RUN_FINISHED/RUN_ERROR.
 The same codes.task.read guard, owner/service scope and sharing checks as `/tasks/:id` apply.

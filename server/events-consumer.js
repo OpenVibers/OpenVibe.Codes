@@ -68,17 +68,36 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
         if (!payload) return await ignore(event, 'ignored:payload');
         const jobId = String(payload.job_id || '');
         if (!JOB_RE.test(jobId)) return await ignore(event, 'ignored:payload');
-        const state = STATES.has(payload.state) ? payload.state : STATE_OF_TOPIC[event.event_type];
+        let state = STATES.has(payload.state) ? payload.state : STATE_OF_TOPIC[event.event_type];
         if (!state) return await ignore(event, 'ignored:payload');
         const seen = await db.maybe('SELECT task_id FROM codes_events_inbox WHERE event_id = $1', [event.event_id]);
         if (seen) return { duplicate: true, outcome: null, task_id: seen.task_id || undefined };
-        const row = await db.maybe('SELECT * FROM run_tasks WHERE job_id = $1', [jobId]);
+        let row = await db.maybe('SELECT * FROM run_tasks WHERE job_id = $1', [jobId]);
+        let receipt = null;
+        if (!row && bindings) {
+            receipt = await bindings.recoverRunJob(jobId, payload.requester?.id, payload.project_id, run);
+            if (receipt) {
+                row = receipt.row;
+                // A scoped read can already know more than a queued/started delivery that is catching up.
+                if (STATES.has(receipt.job.state)) state = receipt.job.state;
+            }
+        }
         if (!row) {
+            const requesterId = payload.requester && typeof payload.requester === 'object' ? payload.requester.id || null : null;
+            const timings = payload.timings && typeof payload.timings === 'object' ? payload.timings : null;
+            const placement = payload.placement && typeof payload.placement === 'object' ? payload.placement : null;
+            // A job of the person's that is no task and no check (an agent sign-in, an agent-home set-up) may hold free
+            // minutes on a shared node (plan new 269): its event says when it started and ends its hold. An event that
+            // names another person moves nothing (as for a task); a redelivery changes nothing, a settled hold stays so.
+            const notATask = async () => {
+                if (tasks.freeJobEvent) await tasks.freeJobEvent(jobId, { state, timings, placement, subject: requesterId });
+                return await ignore(event, 'ignored:not_a_codes_task');
+            };
             // A race's check job is its own row (codes_race_checks), never a person's task: its run.job.* events
             // land on the race's test_suite judgement instead.
-            if (!races) return await ignore(event, 'ignored:not_a_codes_task');
+            if (!races) return await notATask();
             const check = await db.maybe('SELECT * FROM codes_race_checks WHERE job_id = $1', [jobId]);
-            if (!check) return await ignore(event, 'ignored:not_a_codes_task');
+            if (!check) return await notATask();
             const requester = payload.requester && typeof payload.requester === 'object' ? payload.requester.id : null;
             if (requester && requester !== check.subject) return await ignore(event, 'ignored:another_subject', check.id);
             if (payload.project_id && payload.project_id !== check.project_id) return await ignore(event, 'ignored:another_project', check.id);
@@ -91,7 +110,7 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
                     [event.event_id, event.event_type, check.id, state, store.iso()],
                 );
                 if (!inserted) return { duplicate: true, outcome: null, task_id: check.id };
-                await races.applyCheck(check, { state, job, error: errorText(payload.error) });
+                await races.applyCheck(check, { state, job, error: errorText(payload.error), timings, placement });
                 await db.exec('UPDATE codes_events_inbox SET outcome = $2 WHERE event_id = $1', [event.event_id, state]);
                 return { duplicate: false, outcome: state, task_id: check.id };
             });
@@ -103,9 +122,10 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
 
         // A terminal event reads the job once for the result (run.job.* carry no result). A failure here is retried by
         // Events; the inbox row is only written in the transaction that applies the event.
-        let job = null;
+        // A recovered PR-wake receipt already carries the job it read; its terminal evidence is held to the same rule.
+        let job = receipt?.job || null;
         if (TERMINAL.has(state)) {
-            job = await run.read(jobId, tasks.who(row));
+            if (!job) job = await run.read(jobId, tasks.who(row));
             if (!matchingTerminalJob(row, state, job)) throw new Error('Run has not supplied matching terminal evidence');
         }
 
@@ -117,7 +137,8 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
             );
             if (!inserted) return { duplicate: true, outcome: null, task_id: row.id };
             await tasks.applyEvent(row, {
-                state, job, error: errorText(payload.error), timings: payload.timings && typeof payload.timings === 'object' ? payload.timings : null,
+                state, job, error: receipt ? errorText(job.error) : errorText(payload.error),
+                timings: receipt ? job.timings : payload.timings && typeof payload.timings === 'object' ? payload.timings : null,
             });
             await db.exec('UPDATE codes_events_inbox SET outcome = $2 WHERE event_id = $1', [event.event_id, state]);
             return { duplicate: false, outcome: state, task_id: row.id };
@@ -161,46 +182,54 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
         }
 
         if (GITHUB_TOPICS.includes(event.event_type)) {
-            // A ticket follows its pull request (AL5). The inbox claims the id first: a redelivery answers
-            // duplicate, and the wake below runs once.
-            const seen = await db.maybe('SELECT task_id, outcome FROM codes_events_inbox WHERE event_id = $1', [event.event_id]);
-            if (seen) { stats.duplicates++; return res.json({ event_id: event.event_id, duplicate: true, outcome: null }); }
-            // A merge is also a race's implicit judgement (a Codes race that opened both pull requests): it goes to
-            // the same bench.match@1 id, whether or not the task has an AL5 binding.
-            let raceResult = null;
-            if (races) {
-                try { raceResult = await races.handleGithubEvent(event); }
-                catch (err) { log.warn(`[Codes] race judgement for ${event.event_id} failed: ${String(err && err.message).slice(0, 200)}`); }
-            }
-            if (!bindings) {
-                const outcome = raceResult && String(raceResult.outcome).startsWith('race:') ? raceResult.outcome : 'ignored:no_bindings';
-                const result = await ignore(event, outcome);
-                if (result.duplicate) stats.duplicates++; else stats.ignored++;
-                return res.json({ event_id: event.event_id, duplicate: result.duplicate, outcome: result.outcome,
-                    ...(raceResult && raceResult.race_ids && raceResult.race_ids.length ? { races: raceResult.race_ids } : {}) });
-            }
-            let result;
+            let claimed = false;
+            const claimedAt = store.iso();
             try {
-                result = await store.tx(async () => {
-                    const inserted = await db.maybe(
-                        `INSERT INTO codes_events_inbox (event_id, event_type, task_id, outcome, processed_at)
-                         VALUES ($1, $2, NULL, 'wake', $3::timestamptz) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,
-                        [event.event_id, event.event_type, store.iso()],
-                    );
-                    if (!inserted) return { duplicate: true, outcome: null, task_ids: [], followed_up: [] };
-                    const r = await bindings.handleGithubEvent(event);
-                    await db.exec('UPDATE codes_events_inbox SET outcome = $2 WHERE event_id = $1', [event.event_id, r.outcome]);
-                    return { duplicate: false, ...r };
-                });
+                // Claim the delivery before processing, but don't hold the inbox transaction across the Run
+                // request. Stop and Run receipts can commit while a wake is waiting for that response.
+                const inserted = await db.maybe(
+                    `INSERT INTO codes_events_inbox (event_id, event_type, task_id, outcome, processed_at)
+                     VALUES ($1, $2, NULL, 'wake', $3::timestamptz) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,
+                    [event.event_id, event.event_type, claimedAt],
+                );
+                claimed = !!inserted;
+                const retryOnly = !inserted;
+                if (retryOnly) {
+                    const recovered = await db.maybe(`UPDATE codes_events_inbox SET outcome = 'wake', processed_at = $2::timestamptz
+                        WHERE event_id = $1 AND (outcome = 'wake_unknown' OR (outcome = 'wake' AND processed_at <= $3::timestamptz))
+                        RETURNING event_id`, [event.event_id, claimedAt, new Date(store.now() - 45_000).toISOString()]);
+                    if (!recovered) {
+                        const seen = await db.maybe('SELECT outcome FROM codes_events_inbox WHERE event_id = $1', [event.event_id]);
+                        if (seen?.outcome === 'wake' || seen?.outcome === 'wake_unknown') return problem(503, 'codes.event_pending', 'the same wake is still being confirmed');
+                        stats.duplicates++;
+                        return res.json({ event_id: event.event_id, duplicate: true, outcome: null });
+                    }
+                    claimed = true;
+                }
+                // A merge is also a race's implicit judgement. Run that separate handler only on the original delivery.
+                let raceResult = null;
+                if (races && !retryOnly) {
+                    try { raceResult = await races.handleGithubEvent(event); }
+                    catch (err) { log.warn(`[Codes] race judgement for ${event.event_id} failed: ${String(err && err.message).slice(0, 200)}`); }
+                }
+                const result = bindings ? await bindings.handleGithubEvent(event)
+                    : { outcome: raceResult && String(raceResult.outcome).startsWith('race:') ? raceResult.outcome : 'ignored:no_bindings' };
+                const retry = result.retry || result.outcome === 'ignored:fix_unknown';
+                await db.exec("UPDATE codes_events_inbox SET outcome = $2 WHERE event_id = $1 AND outcome = 'wake' AND processed_at = $3::timestamptz",
+                    [event.event_id, retry ? 'wake_unknown' : result.outcome, claimedAt]);
+                if (retry && result.outcome === 'ignored:fix_waiting') return problem(503, 'codes.wake_waiting', 'The earlier wake is still settling; this delivery remains separate and will be retried');
+                if (retry) return problem(503, 'codes.wake_unconfirmed', 'Run did not confirm the wake; retrying keeps the same task');
+                if (String(result.outcome).startsWith('ignored:')) stats.ignored++; else stats.applied++;
+                return res.json({ event_id: event.event_id, duplicate: false, outcome: result.outcome,
+                    ...(result.followed_up?.length ? { task_ids: result.followed_up } : {}),
+                    ...(raceResult?.race_ids?.length ? { races: raceResult.race_ids } : {}) });
             } catch (err) {
+                if (claimed) await db.exec("UPDATE codes_events_inbox SET outcome = 'wake_unknown' WHERE event_id = $1 AND outcome = 'wake' AND processed_at = $2::timestamptz",
+                    [event.event_id, claimedAt]).catch(() => {});
                 stats.failed++;
                 log.error(`[Codes] github event ${event.event_id} (${event.event_type}) failed:`, err.message);
                 return problem(503, 'codes.event_failed', 'processing failed; it will be retried');
             }
-            if (result.duplicate) { stats.duplicates++; return res.json({ event_id: event.event_id, duplicate: true, outcome: null }); }
-            if (String(result.outcome).startsWith('ignored:')) stats.ignored++; else stats.applied++;
-            return res.json({ event_id: event.event_id, duplicate: false, outcome: result.outcome, ...(result.followed_up && result.followed_up.length ? { task_ids: result.followed_up } : {}),
-                ...(raceResult && raceResult.race_ids && raceResult.race_ids.length ? { races: raceResult.race_ids } : {}) });
         }
 
         if (!RUN_TOPICS.includes(event.event_type)) {
