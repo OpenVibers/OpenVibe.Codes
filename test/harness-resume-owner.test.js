@@ -170,6 +170,40 @@ const h = createHarness({ env, store: createStore({ env }) });
         cut.cleanup();
     });
 
+    await check('no agent named: the agent that made the session must still meet the run\'s requirements (trust first)', async () => {
+        // DeepSeek is set up here and its saved conversation names it; its offer is external. Nothing may reach the network.
+        const env = { ...f.env, DEEPSEEK_API_KEY: 'test-only-not-a-key' };
+        const hd = createHarness({ env, store: createStore({ env }), fetch: () => { throw new Error('no request may leave this test'); } });
+        const seen = [];
+        for (const adapter of Object.values(hd.adapters)) {
+            const start = adapter.start;
+            adapter.start = (t, ctx) => {
+                seen.push({ agent: adapter.id, resume: t.resume || null });
+                if (adapter.id === 'deepseek') return (async function* () { yield require('../harness/events').result({ ok: true, text: 'continued' }); })();
+                return start.call(adapter, t, ctx);
+            };
+        }
+        hd.store.save('api_ds_trust', { agent: 'deepseek', model: 'deepseek-chat', messages: [{ role: 'system', content: 'x' }, { role: 'user', content: 'private earlier work' }] });
+        // Without a requirement the saved conversation's agent continues it: DeepSeek is available and fit here.
+        await collect(hd.run({ prompt: 'carry on', resume: 'api_ds_trust', ...opts }));
+        assert.deepStrictEqual(seen, [{ agent: 'deepseek', resume: 'api_ds_trust' }]);
+        // With first-party trust required, routing finds no eligible offer, and the inferred owner gets no exception.
+        seen.length = 0;
+        const run = hd.run({ prompt: 'carry on', resume: 'api_ds_trust', requirements: { trust: 'first-party' }, ...opts });
+        const events = await collect(run);
+        assert.deepStrictEqual(seen, [], 'no adapter starts, so the saved conversation is never loaded');
+        assert.match(events.find((e) => e.subtype === 'warning').text, /DeepSeek made it and does not meet this run's requirements \(workload requires first-party trust\)\. This run starts a new session/);
+        const r = events.find((e) => e.type === 'result');
+        assert.strictEqual(r.is_error, true);
+        assert.match(r.result, /no available agent can take this task/);
+        assert.strictEqual(run.summary().attempts.length, 0);
+        // A capability the owner lacks is a requirement too: the session is not continued, a new one is placed.
+        starts.length = 0;
+        const unfit = await collect(h.run({ prompt: 'carry on', resume: session, requirements: { capabilities: ['task:no-such-capability'] }, ...opts }));
+        assert.deepStrictEqual(starts, [], 'no agent offers it, so none starts and the session id reaches no adapter');
+        assert.match(unfit.find((e) => e.subtype === 'warning').text, /made it and does not meet this run's requirements/);
+    });
+
     f.cleanup();
     done();
 })().catch((e) => { console.error(e); process.exit(1); });

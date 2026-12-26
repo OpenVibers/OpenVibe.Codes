@@ -327,10 +327,11 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
 
     /**
      * Who continues a session (plan 145): only the agent that made it. A named agent another agent's session belongs to
-     * is refused; with no agent named, the one these records name takes it, and a session they do not tie to exactly one
-     * agent here is not handed to whichever agent routing picks: the run starts a new session and says so.
+     * is refused; with no agent named, the one these records name takes it if placement would let it take this run (the
+     * task, the caller's trust and capability requirements), and a session they do not tie to exactly one such agent here
+     * is not handed to whichever agent routing picks: the run starts a new session and says so.
      */
-    function resumePlan({ resume, agent, permission, sandboxed }) {
+    function resumePlan({ resume, agent, permission, sandboxed, task, requirements }) {
         if (resume == null || resume === '') return { resume: null, agent };
         const id = String(resume);
         const owners = [...sessionOwners(id)];
@@ -349,13 +350,27 @@ function createHarness({ env = process.env, fetch: fetchImpl = globalThis.fetch,
         if (!a.available || unfit) {
             return { resume: null, agent: null, note: `The earlier session was not continued: ${nameOf(owner)} made it and cannot take this run here (${unfit || a.reason}). This run starts a new session.` };
         }
+        // The owner is inferred, not named: it takes the run only where placement would let it (the task, the caller's
+        // trust and capability requirements), as routing does for any agent no one named. Otherwise the session stays
+        // unopened and routing places a new one, which may find no agent at all.
+        let misfit = null;
+        try {
+            const decision = route({ task, requirements, exclude: catalog.list().map((h) => h.id).filter((h) => h !== owner), permission, sandboxed });
+            if (!decision.selected || decision.selected.split(':')[0] !== owner) {
+                const own = (decision.candidates || []).filter((c) => String(c.id).split(':')[0] === owner && c.reason).map((c) => c.reason);
+                misfit = own.length ? [...new Set(own)].join('; ') : 'no offer of it fits this run';
+            }
+        } catch (err) { misfit = err.message || 'placement could not place it'; }
+        if (misfit) {
+            return { resume: null, agent: null, note: `The earlier session was not continued: ${nameOf(owner)} made it and does not meet this run's requirements (${misfit}). This run starts a new session.` };
+        }
         return { resume: id, agent: owner };
     }
 
     function run({ prompt, task = 'edit', agent = null, model = null, effort = null, advisor = null, cwd = process.cwd(), permission = 'edit', resume = null, handoff = true, maxAttempts = 3, stallMs = 10 * 60_000, timeoutMs, maxTurns, requirements = {}, signal, adapterOptions = null, sandboxed = false } = {}) {
         if (!prompt || !String(prompt).trim()) throw new Error('a run needs a prompt');
         if (!['read', 'edit', 'full'].includes(permission)) throw new Error('permission is read, edit or full');
-        const resuming = resumePlan({ resume, agent, permission, sandboxed });
+        const resuming = resumePlan({ resume, agent, permission, sandboxed, task, requirements });
         const runId = store.newRunId();
         const attempts = [];
         const controller = new AbortController();
