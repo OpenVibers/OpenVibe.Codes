@@ -7,6 +7,8 @@
  *
  *   admit({ subject, project, via, session, cells: [{ args, actorRef }], key, dailyCap })
  *       → { session, replay, started: [rows], counts }   (a known key answers its first matrix, admitting nothing)
+ *       with repeatOf: { request, since } as well, so does, without a key, the same request admitted since then (recent)
+ *   recent({ subject, via, request, since }) → the session of that request admitted since then, or null
  *   counts(subject, session) → { total, running, ended, waiting } of one matrix
  *   drain(subject) → rows started    (also run on every benchmark task's end, and from a sweep for every waiting person)
  *   waiting(subject) → how many cells are waiting
@@ -206,6 +208,27 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
         return row ? row.session : null;
     }
 
+    /**
+     * A request without an Idempotency-Key (Bench sends none) sent again: the matrix the same caller admitted for the
+     * same request (actor_ref.bench.request, a hash of the benchmark, models, harnesses and repeat) since `since`, read
+     * from its cells and the tasks they started. Only the latest one counts, and only while none of it was stopped: a
+     * matrix the person stopped or cancelled is ended on purpose, so the same request starts a new one. Null otherwise.
+     */
+    async function recent({ subject, via = null, request, since }) {
+        if (!request) return null;
+        const row = await db.maybe(`SELECT w.session FROM codes_bench_waiting w
+                LEFT JOIN run_tasks r ON r.subject = w.subject AND r.idempotency_key = 'bench:' || w.id
+                WHERE w.subject = $1 AND w.via IS NOT DISTINCT FROM $2::text AND w.created_at >= $3
+                  AND COALESCE(r.actor_ref, w.actor_ref)->'bench'->>'request' = $4
+                ORDER BY w.created_at DESC, w.n LIMIT 1`, [subject, via, since, String(request)]);
+        if (!row) return null;
+        const stopped = await db.maybe(`SELECT 1 AS stopped WHERE
+                EXISTS (SELECT 1 FROM codes_bench_waiting WHERE subject = $1 AND session = $2 AND cancelled_at IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND actor_ref->'bench'->>'session' = $2 AND state = 'cancelled')`,
+        [subject, row.session]);
+        return stopped ? null : row.session;
+    }
+
     /** Benchmark tasks the person started today plus the cells still waiting: what the daily cap counts. */
     async function usedToday(subject, now) {
         const today = now - (now % DAY_MS);
@@ -217,13 +240,15 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
      * Admit a matrix: under the person's lock, a known key answers its first matrix; otherwise the daily cap is checked
      * against what is already started or waiting and every cell is written, in one transaction. Then what fits starts.
      */
-    function admit({ subject, project, via = null, session, cells, key = null, dailyCap = null }) {
+    function admit({ subject, project, via = null, session, cells, key = null, dailyCap = null, repeatOf = null }) {
         return serial(subject, async () => {
             const at = store.now();
             const admitted = await store.tx(async () => {
                 await lock(db, subject);
                 const known = await replay(subject, key);
                 if (known) return { session: known, replay: true };
+                const repeated = repeatOf ? await recent({ subject, via, ...repeatOf }) : null;
+                if (repeated) return { session: repeated, replay: true };
                 if (dailyCap != null && await usedToday(subject, at) + cells.length > dailyCap) {
                     throw Object.assign(new Error(`The daily benchmark task cap is ${dailyCap}.`), { code: 'codes.bench_daily_limit', status: 429 });
                 }
@@ -298,7 +323,7 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
         });
     }
 
-    return { admit, replay, counts, drain, drainAll, onTaskEnded, waiting, owns, cancelSession, active: (subject) => active(db, subject), limit };
+    return { admit, replay, recent, counts, drain, drainAll, onTaskEnded, waiting, owns, cancelSession, active: (subject) => active(db, subject), limit };
 }
 
 module.exports = { createBenchQueue, ACTIVE_LIMIT, CLAIM_MS, slots: { lock, active, withdraw, limit: ACTIVE_LIMIT } };
