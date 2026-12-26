@@ -21,8 +21,9 @@ const MOVED_EXACT = ['/policy/rfc', '/policy/compatibility', '/policy/licensing'
 // own API (/me), the Action Center read (codes.actions.read), a person's own connections (Codes C3), the conductor
 // with its approvals inbox (Codes C9b), the fleet their machines report (Codes C9c) and the workspace knowledge
 // their own agents read and add (Know K5), the sessions a person carries here (plan §AD.22), the task bridge (268)
-// and the read and cancel of a benchmark session (plan 276).
-const API_STAYS = /^\/api\/v1\/(harnesses|runs|tasks|model-plans|repos$|admin\/repo-sources$|admin\/hosted-jobs|task\/[^/]+\/share|skill\/[^/]+\/share|skills|memory-store|share|shared-with-me|actions|me|connections|conductor|approvals|fleet|knowledge|attachments|sessions\/imports|sessions\/import-links|runner|bridge|benchmarks\/sessions)(\/|$)/;
+// and the read and cancel of a benchmark session (plan 276; POST /api/v1/benchmarks/:id/run is not on this list, not
+// even for the id `sessions`).
+const API_STAYS = /^\/api\/v1\/(harnesses|runs|tasks|model-plans|repos$|admin\/repo-sources$|admin\/hosted-jobs|task\/[^/]+\/share|skill\/[^/]+\/share|skills|memory-store|share|shared-with-me|actions|me|connections|conductor|approvals|fleet|knowledge|attachments|sessions\/imports|sessions\/import-links|runner|bridge|benchmarks\/sessions(?!\/[rR][uU][nN]\/?$))(\/|$)/;
 // Bench's start of a benchmark run (plan 276) stays too, whatever the benchmark's id (`sessions` included): Bench calls
 // it server to server with the person's Network token in X-OV-User-Token, and fetch keeps custom headers on a
 // cross-origin 308, so a redirect would hand that token to openvibe.services and the run would never start here. It is
@@ -38,7 +39,8 @@ function movedTo(req) {
     if (p === '/docs/harnesses' || p === '/docs/harnesses/') return '/harnesses';
     const q = req.originalUrl.slice(req.path.length);   // the query string (and nothing else) as it was sent
     if (MOVED_EXACT.includes(p) || MOVED_PREFIXES.some((x) => under(p, x))) return `${SERVICES_ORIGIN}${p}${q}`;
-    if (under(p, '/api/v1') && !API_STAYS.test(p) && !BENCH_RUN_STAYS.test(p)) return `${SERVICES_ORIGIN}${p}${q}`;
+    if (BENCH_RUN_STAYS.test(p)) return null;
+    if (under(p, '/api/v1') && !API_STAYS.test(p)) return `${SERVICES_ORIGIN}${p}${q}`;
     return null;
 }
 

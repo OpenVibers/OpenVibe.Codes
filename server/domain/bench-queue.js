@@ -5,9 +5,9 @@
  * matrix, model or harness they belong to. An admitted matrix starts what fits now; the rest of its cells wait in
  * codes_bench_waiting and start, oldest first, as the person's earlier benchmark tasks end.
  *
- *   admit({ subject, project, via, session, cells: [{ args, actorRef }], key, dailyCap, repeatOf })
- *       → { session, replay, started: [rows], counts }   (a known key answers its first matrix, admitting nothing;
- *         so does, without a key, the same request admitted since repeatOf.since: see recent)
+ *   admit({ subject, project, via, session, cells: [{ args, actorRef }], key, dailyCap })
+ *       → { session, replay, started: [rows], counts }   (a known key answers its first matrix, admitting nothing)
+ *       with repeatOf: { request, since } as well, so does, without a key, the same request admitted since then (recent)
  *   recent({ subject, via, request, since }) → the session of that request admitted since then, or null
  *   counts(subject, session) → { total, running, ended, waiting } of one matrix
  *   drain(subject) → rows started    (also run on every benchmark task's end, and from a sweep for every waiting person)
@@ -245,8 +245,10 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
             const at = store.now();
             const admitted = await store.tx(async () => {
                 await lock(db, subject);
-                const known = await replay(subject, key) || (repeatOf ? await recent({ subject, via, ...repeatOf }) : null);
+                const known = await replay(subject, key);
                 if (known) return { session: known, replay: true };
+                const repeated = repeatOf ? await recent({ subject, via, ...repeatOf }) : null;
+                if (repeated) return { session: repeated, replay: true };
                 if (dailyCap != null && await usedToday(subject, at) + cells.length > dailyCap) {
                     throw Object.assign(new Error(`The daily benchmark task cap is ${dailyCap}.`), { code: 'codes.bench_daily_limit', status: 429 });
                 }
