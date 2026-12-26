@@ -376,6 +376,17 @@ async function startNetwork({ sandboxAudiences = ['openvibe.events', 'openvibe.m
                 { kind: 'community', name: 'Community machines', status: 'coming_soon', reason: 'Shared placement is being connected.' },
             ], candidates });
         }
+        // Link's pick of one of the person's own machines: the choice, or why that machine cannot take work now.
+        if (url.pathname === '/api/v1/link/compute/pick' && req.method === 'POST') {
+            const u = userFrom(req);
+            if (!u) return problem(json, 401, 'auth.required', 'sign in to pick a machine');
+            let body = {};
+            try { body = JSON.parse(raw.toString('utf8') || '{}'); } catch { return problem(json, 400, 'input.invalid', 'body is not JSON'); }
+            const n = st.nodes.get(String(body.id || ''));
+            if (!n || n.owner !== u.subject || n.view.status !== 'active') return problem(json, 404, 'link.compute_not_found', 'That machine is not one of yours.');
+            if (!n.view.last_seen_at) return problem(json, 409, 'link.compute_unavailable', `${n.view.name || 'That machine'} is offline.`);
+            return json(200, { choice: { id: n.view.principal, kind: 'personal', name: n.view.name || n.view.principal } });
+        }
         // ── Network's Link principals (Codes C4b): a person's own machines ──
         if (url.pathname === '/api/v1/me/nodes' || url.pathname.startsWith('/api/v1/me/nodes/')) {
             const u = userFrom(req);

@@ -124,6 +124,7 @@ details[open]>summary .ch-caret{rotate:180deg}
 .ch-where .ch-i{width:15px;height:15px;margin-top:1px;color:var(--ch-accent)}
 .ch-where b{color:var(--ch-ink);font-weight:650}
 .ch-where a{color:var(--ch-accent);font-weight:600}
+.ch-where span,.ovt-divider>span{overflow-wrap:anywhere}
 .ch-where-tail{color:var(--ch-muted)}
 .ch-on{display:inline-flex;align-items:center;gap:4px;font-style:normal;font-weight:600;color:var(--ch-ok)}
 .ch-on::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}

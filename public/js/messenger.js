@@ -91,6 +91,9 @@
   var q = null; try { q = new URLSearchParams(location.search); } catch (e) { q = null; }
   var prompt = q ? String(q.get('prompt') || '').slice(0, 4000) : '';
   var open = q ? String(q.get('run') || '') : '';
+  // "Run here" (plan 307): a link that names a machine or an agent opens the server-rendered form with them picked
+  // (server/http/chat.js). The session surface cannot be handed a pick, so the form stays and keeps it.
+  if (q && (q.get('machine') || q.get('agent'))) return;
   tokenSoon().then(function (token) {
     if (!token) return;
     return loadSession().then(function (S) {

@@ -2,6 +2,7 @@
 
 // Real signed event ingress and migrated Codes stores; Run, machine auth, and GitHub are inert.
 const assert = require('node:assert/strict');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { ids } = require('openvibe-contracts');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
 const { parseArgs } = require('../harness/job');
@@ -458,6 +459,78 @@ const deadline = (promise) => {
                 } finally { barrier.open(); await deadline(req).catch(() => {}); }
             });
         }
+
+        await check('two red checks that each pass bindings by during the other\'s slot still spend all 3 automatic fixes', async () => {
+            // The interleaving the PostgreSQL run met: A holds the PR's slot while B passes four bindings by; B takes
+            // the fifth after A's first fix, so A passes the rest by in turn. Each pause sits outside a transaction.
+            // A PR binds once (AW-07), so its other four tickets are bindings written before that rule.
+            const n = 2141; await seed(n); await preRuleBindings(n, 4);
+            assert.equal((await bindings(n)).length, 5);
+            const i = sent.length;
+            const als = new AsyncLocalStorage();
+            const store = t.ctx.store;
+            const tx = store.tx;
+            const entered = { A: 0, B: 0 };
+            const aSend = gate(); const aAfterFix = gate(); const bFifth = gate(); const bSend = gate();
+            let first = null;
+            let aPaused = false;
+            store.tx = async (fn) => {
+                const who = als.getStore();
+                if (!who || db.inTransaction()) return tx(fn);
+                if (who === 'B' && ++entered.B === 5) await bFifth.wait();
+                const out = await tx(fn);
+                if (who === 'A' && first && !aPaused && !(await db.one('SELECT wake_claim FROM pr_bindings WHERE id = $1', [first])).wake_claim) {
+                    aPaused = true;
+                    await aAfterFix.wait();
+                }
+                return out;
+            };
+            const handle = (who, event) => als.run(who, () => t.ctx.prBindings.handleGithubEvent(event));
+            next = async (o) => { const j = mint(o); await aSend.wait(); return j; };
+            const a = handle('A', red(n));
+            const b = (async () => { await aSend.entered; return handle('B', red(n, 'another CI')); })();
+            try {
+                await deadline(aSend.entered);
+                first = (await bindings(n)).find((r) => r.wake_claim).id;
+                await deadline(bFifth.entered);
+                aSend.open();
+                await deadline(aAfterFix.entered);
+                next = async (o) => { const j = mint(o); await bSend.wait(); return j; };
+                bFifth.open();
+                await deadline(bSend.entered);
+                aAfterFix.open();
+                await deadline(a);
+                bSend.open();
+                await deadline(b);
+                assert.equal(sent.length - i, 3);
+                assert.equal(await count(n), 3);
+                assert.deepEqual(sent.slice(i).map((o) => Number(o.args.prompt.match(/Automatic follow-up (\d) of 3/)[1])), [1, 2, 3]);
+                await outcome(red(n), 'ignored:max_fixes');
+            } finally {
+                for (const g of [aSend, aAfterFix, bFifth, bSend]) g.open();
+                await Promise.allSettled([a, b]);
+                store.tx = tx; next = null;
+            }
+        });
+
+        await check('bindings a red check had not read when its fix went out still get the PR\'s remaining fixes', async () => {
+            const n = 2145; await seed(n); const i = sent.length;
+            const barrier = gate();
+            next = async (o) => { const j = mint(o); await barrier.wait(); return j; };
+            const req = deliver(red(n));
+            try {
+                await deadline(barrier.entered);
+                await preRuleBindings(n, 4);
+                // The other check passes every binding by while the first one's slot is outstanding.
+                await outcome(red(n, 'another CI'), 'ignored:fix_running');
+                barrier.open();
+                assert.equal((await deadline(req)).json().outcome, 'woke');
+                assert.equal(sent.length - i, 3);
+                assert.equal(await count(n), 3);
+                assert.deepEqual(sent.slice(i).map((o) => Number(o.args.prompt.match(/Automatic follow-up (\d) of 3/)[1])), [1, 2, 3]);
+                await outcome(red(n, 'a third check'), 'ignored:max_fixes');
+            } finally { barrier.open(); await deadline(req).catch(() => {}); next = null; }
+        });
 
         await check('two concurrent red checks across five bindings spend exactly 3 automatic fixes; manual work and another PR still run', async () => {
             const n = 2130;
