@@ -22,7 +22,14 @@ async function publish(rows) {
         posted.push(JSON.parse(init.body));
         return new Response('{}', { status: 201, headers: { 'Content-Type': 'application/json' } });
     };
-    const store = { db: { many: async () => rows } };
+    // The store the publisher uses: the run's rows, the one statement that marks them all published (#820), and a clock.
+    const store = {
+        now: () => 1_700_000_000_000,
+        db: {
+            many: async (sql) => (/^\s*UPDATE/.test(sql) ? rows.map((r) => ({ id: r.id })) : rows),
+            exec: async () => {},
+        },
+    };
     const publisher = createBenchPublisher({ config, store, fetchImpl, log: { warn: (m) => warnings.push(m) } });
     await publisher.onTaskTerminal(rows[0]);
     return { posted, warnings };
