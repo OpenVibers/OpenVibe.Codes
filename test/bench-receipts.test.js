@@ -22,7 +22,7 @@ async function publish(rows) {
         posted.push(JSON.parse(init.body));
         return new Response('{}', { status: 201, headers: { 'Content-Type': 'application/json' } });
     };
-    const store = { db: { many: async () => rows } };
+    const store = { now: () => Date.now(), db: { many: async () => rows } };
     const publisher = createBenchPublisher({ config, store, fetchImpl, log: { warn: (m) => warnings.push(m) } });
     await publisher.onTaskTerminal(rows[0]);
     return { posted, warnings };
