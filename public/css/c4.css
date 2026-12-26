@@ -277,6 +277,8 @@
 .c4-conflict-side{display:grid;gap:8px;align-content:start;padding:12px;border:1px solid var(--c4-line);border-radius:10px;min-width:0}
 .c4-conflict-side form{margin:0}
 .c4-conflict-side .c4-opill{justify-self:start}
+/* The portable review: a conflict's two texts inside its tick, apart enough to read as two. */
+.c4-check>span{min-width:0}.c4-check .c4-conflict-pair{gap:10px}.c4-check .c4-conflict-side{overflow-wrap:anywhere}
 /* The destructive actions: the kit's danger colour, with the text that reads on it in both themes. */
 .c4-button-danger{background:var(--c4-danger);color:var(--c4-on-danger)}
 .c4-opill-danger{background:var(--c4-danger);border-color:var(--c4-danger);color:var(--c4-on-danger)}

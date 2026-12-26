@@ -33,6 +33,7 @@ const { RunError } = require('./run-client');
 const { chain, budget } = require('../../engine');
 const { parseArgs } = require('../../harness/job');
 const childReport = require('./child-report');
+const benchSlots = require('./bench-queue').slots;
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
 /**
@@ -1634,6 +1635,15 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             if (automaticAfterJob && (current.job_id !== automaticAfterJob || stopHoldsWork(current))) return { row: current, held: true };
             if (!TERMINAL.has(current.state)) return { error: 'the task is still running' };
             if (current.outcome === 'stopped') return { error: 'the task was stopped on purpose' };
+            // A benchmark task carried on takes one of the person's three benchmark slots (plan 276): the same lock and
+            // count the waiting cells are started under, so a Continue never makes a fourth one live.
+            const ref = asObject(current.actor_ref);
+            if (ref && ref.bench) {
+                await benchSlots.lock(db, current.subject);
+                if (await benchSlots.active(db, current.subject) >= benchSlots.limit) {
+                    return { error: `at most ${benchSlots.limit} of your benchmark tasks run at once: carry this one on when one of them ends`, code: 'codes.bench_concurrency_limit' };
+                }
+            }
             // A message sent while the last attempt ran rides this one: taken here, in the attempt's own
             // transaction, so exactly one attempt carries each message.
             const waiting = await takeMessages(row.id);
@@ -1655,7 +1665,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         });
         if (locked.error || locked.held) {
             await freeRelease(free);
-            return locked.held ? locked : { error: locked.error };
+            return locked.held ? locked : { error: locked.error, ...(locked.code ? { code: locked.code } : {}) };
         }
         // The work so far is read from the row as it was locked, never from the caller's earlier read: an attempt that
         // started and ended in between (another press, a slow upstream above) left newer work, and its receipt, held

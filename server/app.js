@@ -50,6 +50,7 @@ const { createAiCatalog } = require('./domain/ai-catalog');
 const { createRunTokens } = require('./domain/run-tokens');
 const { createAttempts } = require('./domain/attempts');
 const { createBenchPublisher } = require('./domain/bench-publisher');
+const { createBenchQueue } = require('./domain/bench-queue');
 const { createSessionLines } = require('./domain/session-lines');
 const { createConductor } = require('./domain/conductor');
 const { createApprovals } = require('./domain/approvals');
@@ -160,8 +161,14 @@ async function createApp(opts = {}) {
     // The skills hub (Compute plan §5, E6): versioned skills, rules and MCP servers, shared through the same SDK.
     const skills = opts.skills || createSkills({ store, sharing, log });
     const freeMinutes = createFreeMinutes({ store, config });
-    const tasks = createRunTasks({ store, run, config, log, userSettings, freeMinutes, sessions, outbox, runTokens, connections, attempts, fleet, notices, placementContext, harnesses, knowledge, sharing, attachments, modelPlans, goalVerifier: opts.goalVerifier || null, benchAttemptEnded: opts.benchAttemptEnded || benchPublisher.onTaskTerminal });
-    const ctx = { freeMinutes, sessionImports, homes, actorTasks, config, store, keys, aiCatalogConfig, sso, harnesses, log, sessions, outbox, run, tasks, connections, aiCatalog, modelPlans, runTokens, attempts, fleet, notices, notify, userSettings, attachments, benchPublisher, placementOutcomes, benchPriors, placementContext, knowledge, sharing, skills };
+    const tasks = createRunTasks({ store, run, config, log, userSettings, freeMinutes, sessions, outbox, runTokens, connections, attempts, fleet, notices, placementContext, harnesses, knowledge, sharing, attachments, modelPlans, goalVerifier: opts.goalVerifier || null, benchAttemptEnded: (row) => {
+        // The ended task's slot goes to the person's next waiting benchmark task, then its run may publish.
+        benchQueue.onTaskEnded(row);
+        return (opts.benchAttemptEnded || benchPublisher.onTaskTerminal)(row);
+    } });
+    // At most three of a person's benchmark tasks run at once; the other cells of a matrix wait their turn (plan 276).
+    const benchQueue = createBenchQueue({ store, tasks, log });
+    const ctx = { freeMinutes, sessionImports, homes, actorTasks, config, store, keys, aiCatalogConfig, sso, harnesses, log, sessions, outbox, run, tasks, connections, aiCatalog, modelPlans, runTokens, attempts, fleet, notices, notify, userSettings, attachments, benchPublisher, benchQueue, placementOutcomes, benchPriors, placementContext, knowledge, sharing, skills };
     // The C4b screens: the person's machines (from Network), their own choices, the GitHub reader and their usage.
     ctx.machines = createMachines({ config, fetchImpl: fetchImpl || globalThis.fetch, log });
     // Spare usage (plan §AD.37): the person's list, started on an agent whose plan resets soon with time left.
@@ -374,7 +381,7 @@ async function createApp(opts = {}) {
     app.use('/api/v1', require('./http/spare-api').createSpareApi({ config, keys, spare: ctx.spare, actorLimits: ctx.actorLimits, log }));
     app.use('/api/v1', createApi(ctx));
     app.use('/api/v1', createSkillsApi({ config, skills: ctx.skills, actorLimits: ctx.actorLimits, log }));
-    app.use('/api/v1', createTasksApi({ config, store, keys, run, harnesses, forge: ctx.forge, tasks, modelPlans, fleet: ctx.fleet, conductor: ctx.conductor, attachments: ctx.attachments, actorLimits: ctx.actorLimits, sharing, races: ctx.races, machines: ctx.machines, log }));
+    app.use('/api/v1', createTasksApi({ config, store, keys, run, harnesses, forge: ctx.forge, tasks, benchQueue: ctx.benchQueue, modelPlans, fleet: ctx.fleet, conductor: ctx.conductor, attachments: ctx.attachments, actorLimits: ctx.actorLimits, sharing, races: ctx.races, machines: ctx.machines, log }));
     // The composer's files: upload before send (with progress), or as the multipart form without JavaScript.
     app.use('/api/v1', createAttachmentsApi({ attachments: ctx.attachments, actorLimits: ctx.actorLimits, config, keys, log }));
     app.use('/api/v1', createRunnerApi());

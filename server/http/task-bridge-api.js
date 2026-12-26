@@ -43,6 +43,9 @@ async function bearerSubject({ config, keys }, header) {
 function createTaskBridgeApi({ config, keys, bridge, actorLimits, log = console }) {
     const r = asyncRouter();
     const json = express.json({ limit: '32kb' });
+    // A new task may be as large as its limits allow: 8000 characters of instruction and 50 paths of 300, each character
+    // up to 6 bytes as a JSON \u escape (about 140 kB), so the largest valid task is never refused by size.
+    const taskJson = express.json({ limit: '160kb' });
     const problem = (req, res, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
     const pass = (req, res, next) => next();
     const writes = actorLimits ? actorLimits.budget('codes.bridge.write') : pass;
@@ -88,7 +91,7 @@ function createTaskBridgeApi({ config, keys, bridge, actorLimits, log = console 
     };
     const body = (req) => req.body || {};
 
-    r.post('/bridge/tasks', owner, writes, json, as(async (subject, req, res) => {
+    r.post('/bridge/tasks', owner, writes, taskJson, as(async (subject, req, res) => {
         const out = await bridge.add(subject, body(req));
         if (out.created) log.info && log.info(`[Codes] bridge: ${subject} queued ${out.task.id} (${out.task.kind})`);
         return res.status(out.created ? 201 : 200).json(out);
