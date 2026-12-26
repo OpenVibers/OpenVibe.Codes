@@ -390,32 +390,59 @@
             det.insertAdjacentHTML('beforeend', MD ? MD.outputBody(output) : '');
             row.appendChild(det);
         };
-        // The finished turn comes from the server: its answer has its Copy buttons and its work its output folds.
+        // The finished turn comes from the server: its answer has its Copy buttons and its work its output folds. The
+        // server's row also gives the page its word for the task: the head's state, the rail's dot, the panel and the
+        // composer follow it, never the stream alone. A turn the server still has open is read again (0.9 s, then
+        // twice as long each time); one still open after that reloads the page, which joins the stream again. A page
+        // that moved on (boost) is left alone, and its address is the one this stream was for.
+        const url = window.location.href;
+        const gone = () => !page || page.app !== app || !document.contains(app);
+        const take = (sel, doc) => { const mine = $(sel, app), theirs = doc.querySelector(sel); if (mine && theirs) { mine.className = theirs.className; mine.innerHTML = theirs.innerHTML; } };
+        const settle = (doc) => {
+            take('[data-ch-state]', doc);
+            take('.ovk-sidebar-item[aria-current="page"]', doc);
+            const panel = $('[data-ovt-panel]', app), freshPanel = doc.querySelector('[data-ovt-panel]');
+            if (panel && freshPanel) {
+                panel.querySelectorAll('.ovt-panel-sec').forEach((s) => s.remove());
+                freshPanel.querySelectorAll('.ovt-panel-sec').forEach((s) => panel.appendChild(s));
+            }
+            const form = $('[data-ovt-composer]', app), freshForm = doc.querySelector('[data-ovt-composer]');
+            if (!form) return;
+            // A stopped task has no composer on the server's page.
+            if (!freshForm) { form.hidden = true; return; }
+            form.classList.toggle('is-busy', freshForm.classList.contains('is-busy'));
+            const stop = $('[data-ovt-stop]', form);
+            if (stop) stop.hidden = !$('[data-ovt-stop]', freshForm);
+            const box = $('[data-ovt-text]', form), freshBox = $('[data-ovt-text]', freshForm);
+            if (box && freshBox) box.setAttribute('placeholder', freshBox.getAttribute('placeholder') || '');
+        };
         const finish = () => {
             if (ended) return;
             ended = true;
             es.close();
-            const swap = (again) => {
-                fetch(window.location.href, { headers: { Accept: 'text/html' }, credentials: 'same-origin' })
+            const swap = (wait) => {
+                if (gone()) return;
+                fetch(url, { headers: { Accept: 'text/html' }, credentials: 'same-origin' })
                     .then((r) => (r.ok ? r.text() : ''))
                     .then((html) => {
+                        if (gone()) return;
                         if (!html) { location.reload(); return; }
                         const doc = new DOMParser().parseFromString(html, 'text/html');
                         const fresh = doc.querySelector('[data-turn="' + id + '"]');
                         if (!fresh) { location.reload(); return; }
-                        if (again && fresh.hasAttribute('data-open')) { setTimeout(() => swap(false), 900); return; }
-                        OV.replace(id, fresh.outerHTML);
-                        // The composer stops working with the turn.
-                        const form = $('[data-ovt-composer]', app);
-                        if (form) {
-                            form.classList.remove('is-busy');
-                            const stop = $('[data-ovt-stop]', form);
-                            if (stop) stop.hidden = true;
+                        if (fresh.hasAttribute('data-open')) {
+                            if (wait > 8000) location.reload(); else setTimeout(() => swap(wait * 2), wait);
+                            return;
                         }
+                        // A newer turn runs now (a hand-over): this page has neither it nor its stream, so it would say
+                        // Working with nothing live on it. The page is drawn again, which joins that turn's stream.
+                        if (doc.querySelector('[data-ovt-thread] > .ovt-turn[data-open]')) { location.reload(); return; }
+                        OV.replace(id, fresh.outerHTML);
+                        settle(doc);
                     })
-                    .catch(() => location.reload());
+                    .catch(() => { if (!gone()) location.reload(); });
             };
-            setTimeout(swap, 400);
+            setTimeout(() => swap(900), 400);
         };
         es.addEventListener('line', (ev) => {
             let d; try { d = JSON.parse(ev.data); } catch { return; }
