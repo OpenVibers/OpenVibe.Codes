@@ -301,6 +301,8 @@ function createMeApi({ config, store, sso, keys, run, harnesses, fleet = null, u
         if (!sameOrigin(req)) return problem(req, res, 403, 'cross_site', 'cross-site posts are refused');
         const row = await own(req, req.params.id);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of yours');
+        // A benchmark task cancelled cancels its matrix: the cells still waiting never take its slot (plan 276).
+        await taskStore.withdrawBench(row);
         return res.json(taskStore.present(await taskStore.cancelTask(row)));
     });
 

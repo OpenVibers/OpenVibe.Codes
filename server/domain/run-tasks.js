@@ -11,6 +11,8 @@
  *     afterEnd(taskId)                            → the engine's decision after an attempt ended
  *     continueTask(row, { note, agent })          → the next attempt now (a switch when an agent is named)
  *     stopTask(row, { confirmCancel })            → stop the running attempt; nothing carries it on
+ *     withdrawBench(row)                          → a stopped benchmark task's matrix lets go of its waiting cells
+ *     failUnsent(row, why)                        → a task whose start stopped before Run had its job ends failed
  *     latestProject(subject)                      → the project of the person's latest task, or null
  *     present(row)                                → codes.task@1
  *   TERMINAL, STATE_LABEL, STALE_MS
@@ -236,6 +238,7 @@ function usageOf(result) {
 function createRunTasks({ store, run, config, log = console, userSettings = null, sessions = null, outbox = null, runTokens = null, connections = null, attempts = null, proof = null, benchAttemptEnded = null, conductor = null, fleet = null, notices = null, placementContext = null, harnesses = null, knowledge = null, report = null, sharing = null, attachments: filesStore = null, modelPlans = null, goalVerifier = null, raceSideEnded = null, freeMinutes = null }) {
     const db = store.db;
     const who = (row) => ({ subject: row.subject, project: row.project_id });
+    const sharedNodes = require('./shared-nodes').createSharedNodes({ config });
     // Lazily, so a caller that only reads tasks does not need the session/outbox modules (and there is no cycle).
     const sessionLines = sessions || require('./session-lines').createSessionLines({ store, config, log, media: require('../media').createMedia({ config, log }) });
     const taskOutbox = outbox || require('../events/outbox').createOutbox({ store, log, baseUrl: config && config.baseUrl });
@@ -287,6 +290,19 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             if (!name) name = row.name || row.machine || null;
         }
         return agents.size ? { name, agents: [...agents] } : null;
+    }
+
+    /**
+     * The shared node for a person's task (plan new 269, domain/shared-nodes.js): only while shared placement is on, and
+     * only when Bot was read now and lists no machine of theirs. The stored fleet alone is not enough: it has no row of
+     * a machine whose Link has not reported yet. Machines that cannot be read place nothing there.
+     */
+    async function sharedPin(subject) {
+        if (!sharedNodes.enabled || !fleet || typeof fleet.hasMachines !== 'function') return null;
+        const f = await fleetFor(subject);
+        if (!f || typeof f !== 'object' || Object.keys(f).length) return null;
+        if (await fleet.hasMachines(subject) !== false) return null;
+        return sharedNodes.pick(subject);
     }
 
     /**
@@ -864,6 +880,11 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const id = prWake ? prWake.id : store.newId('tsk');
         const existing = prWake ? await db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND subject = $2 AND project_id = $3', [id, subject, project]) : null;
         if (existing?.job_id) return existing;
+        // OpenVibe's shared nodes (plan new 269, off by default): no machine named and none of their own, so the task is
+        // pinned to a shared node; its retries and next turns follow the pin there. A benchmark run never goes there.
+        // A PR wake sent again (its reply was lost) is the same Run job: it keeps the node its row was written with.
+        if (existing) pin = existing.pin || null;
+        else if (!pin && !(args && args.kind === 'bench')) pin = await sharedPin(subject);
         const at = store.now();
         const claims = await claimFiles(subject, attachmentIds);
         const turnId = claims.length ? (messageId || store.newId('msg')) : null;
@@ -1831,13 +1852,19 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
      * stop at once, and the job having ended already (409) needs no retry.
      */
     async function stopTask(row, { confirmCancel = false } = {}) {
-        const out = await stopJob(row, { confirmCancel });
+        if (!row || !row.id) return { error: 'no such task' };
+        // A benchmark task stopped on purpose stops its matrix: the cells still waiting for a slot are withdrawn first,
+        // so the slot this stop frees never starts another task of it (plan 276). A stop Run must confirm writes nothing
+        // before Run confirms it, so there the cells are withdrawn right after Run's answer instead (stopJob).
+        if (!confirmCancel) await withdrawBench(row);
+        const benchBefore = confirmCancel ? await benchLive(row) : null;
+        const out = await stopJob(row, { confirmCancel, benchBefore });
         // Do not invert the binding -> task lock order: the stop above has committed before the binding is ended.
         if (out && !out.error && out.row && out.row.outcome === 'stopped' && prBindings?.stopWake) await prBindings.stopWake(row.id);
         return out;
     }
 
-    async function stopJob(row, { confirmCancel }) {
+    async function stopJob(row, { confirmCancel, benchBefore = null }) {
         if (!row || !row.id) return { error: 'no such task' };
         // Claim the particular live job before contacting Run. Its terminal evidence can land during the
         // POST; it must not dispatch a successor before we know whether Run accepted the Stop.
@@ -1877,6 +1904,19 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         if (!claim.deadline) return claim;
         const failure = {};
         const job = await requestRunCancel(row, failure);
+        // A stop Run accepted withdraws the matrix's waiting cells, even past Run's cancelled event, a cell still being
+        // handed off included (its worker stops the task it makes); a task of it that started during the cancel is
+        // stopped too. A job Run no longer has (404) is closed as stopped below, so its matrix is withdrawn as well. One
+        // the caller must retry, or one that stopped nothing (the job had ended: 409 or a finished reply), withdraws nothing.
+        if (confirmCancel) {
+            const cancelled = !!job && job.state !== 'queued' && (!TERMINAL.has(job.state) || job.state === 'cancelled');
+            if (cancelled || failure.status === 404) {
+                await withdrawBench(row, { cancelled });
+                if (cancelled && benchBefore) {
+                    for (const late of (await benchLive(row)).values()) if (!benchBefore.has(late.id) && late.job_id) await stopTask(late);
+                }
+            }
+        }
         if (!job || job.state === 'queued') {
             const current = await releaseStopRequest(row, claim.deadline);
             if (current && current.job_id === row.job_id && current.outcome === 'stopped') return { row: current };
@@ -1930,6 +1970,58 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
     }
 
+    /**
+     * The person stopped or cancelled this benchmark task: the cells of its matrix that have not started are withdrawn
+     * (bench-queue slots.withdraw). Nothing for a task that is not a benchmark's, and nothing for one that has already
+     * ended: a Stop or Cancel that stops nothing (answered "already ended") leaves the matrix running. `cancelled`: Run
+     * confirmed this stop cancelled the live job, so the matrix is withdrawn even when the task has ended since, and so
+     * are its cells being handed off right now (the slot this stop freed). → how many were withdrawn.
+     */
+    async function withdrawBench(row, { cancelled = false } = {}) {
+        const ref = asObject(row && row.actor_ref);
+        const session = ref && ref.bench && typeof ref.bench === 'object' ? ref.bench.session : null;
+        if (!row || !row.subject || session == null || session === '') return 0;
+        return store.tx(async () => {
+            await benchSlots.lock(db, row.subject);
+            const current = await db.maybe('SELECT state FROM run_tasks WHERE id = $1 AND subject = $2', [row.id, row.subject]);
+            if (!current || (TERMINAL.has(current.state) && !cancelled)) return 0;
+            return benchSlots.withdraw(db, row.subject, session, { inFlight: cancelled, now: store.now() });
+        });
+    }
+
+    /** The live tasks of this benchmark task's matrix, by id (an empty map for a task that is not a benchmark's). */
+    async function benchLive(row) {
+        const ref = asObject(row && row.actor_ref);
+        const session = ref && ref.bench && typeof ref.bench === 'object' ? ref.bench.session : null;
+        if (!row || !row.subject || session == null || session === '') return new Map();
+        const rows = await db.many(`SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref->'bench'->>'session' = $2 AND id <> $3`,
+            [row.subject, String(session), row.id]);
+        return new Map(rows.filter((r) => !TERMINAL.has(r.state)).map((r) => [r.id, r]));
+    }
+
+    /**
+     * A task whose start stopped after its row was written and before Run had its job (the process stopped, or the
+     * start threw): it ends as could not start, as start() ends one Run refused, so nothing counts it as live. Only a
+     * row still queued without a job is changed. → the row as it is now.
+     */
+    async function failUnsent(row, why) {
+        const at = store.iso();
+        const failed = await store.tx(async () => {
+            const updated = await db.maybe(`UPDATE run_tasks SET state = 'failed', error = $2, outcome = 'unfinished', outcome_note = $3, end_state = CASE WHEN goal IS NOT NULL THEN 'failed' ELSE end_state END, finished_at = $4::timestamptz, updated_at = $5
+                WHERE id = $1 AND job_id IS NULL AND state = 'queued' RETURNING *`, [row.id, why, `the task could not start: ${why}`, at, store.now()]);
+            if (updated) await taskOutbox.emitTask(updated, 'queued');
+            return updated;
+        });
+        if (!failed) return db.maybe('SELECT * FROM run_tasks WHERE id = $1', [row.id]);
+        const first = await db.maybe('SELECT id FROM codes_attempts WHERE task_id = $1 AND n = 1', [row.id]);
+        if (first) await attemptStore.end(first.id, { state: 'failed', reason: 'error', finished_at: at });
+        const ref = asObject(failed.actor_ref);
+        if (benchAttemptEnded && ref && ref.bench) {
+            await benchAttemptEnded(failed).catch((e) => log.warn(`[Codes] benchmark publish failed for task ${failed.id}: ${String(e && e.message).slice(0, 200)}`));
+        }
+        return failed;
+    }
+
     async function latestProject(subject) {
         const row = await db.maybe('SELECT project_id FROM run_tasks WHERE subject = $1 ORDER BY created_at DESC LIMIT 1', [subject]);
         return row ? row.project_id : null;
@@ -1959,7 +2051,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
     }
 
     return {
-        start, attachWakeJob, rejectWake, wakeRejected, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, cancelTask, stopTask, proof: taskProof,
+        start, attachWakeJob, rejectWake, wakeRejected, refresh, applyJob, applyEvent, recordState, afterEnd, continueTask, cancelTask, stopTask, withdrawBench, failUnsent, proof: taskProof,
         latestProject, present, who, attempts: attemptStore, setConductor, attachBindings, attachApprovals, fundTurn, stopHoldsWork,
         freePlacement, freeRelease, freeAfterFailedSubmit, freeAttach, freeAttachKey, freeJobEvent,
         attachRaces(r) { raceSideEnded = r ? (row) => r.onTaskEnded(row) : null; },
