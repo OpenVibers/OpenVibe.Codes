@@ -19,7 +19,8 @@
  * - the free minutes they used on OpenVibe's shared nodes (codes_free_minute_holds, plan new 269): per UTC day, what
  *   each job held and used, and the one lock row per person that keeps two starts from taking the last minute;
  * - the tasks they queued for their own worker and what it reported (codes_bridge_tasks, plan new 268), with the
- *   answers kept for the worker's retries (codes_bridge_requests): never a claim;
+ *   answers kept for the worker's retries (codes_bridge_requests): never a claim; and the harnesses that connected to it,
+ *   with what each said it supports (codes_bridge_harnesses);
  * - telemetry samples that name them: the SDK covers telemetry_samples itself (telemetry.json, then subject NULL).
  *
  * Export carries the tasks whole, and the task-keyed rows as session-lines.json, attempts.json and proof.json.
@@ -121,6 +122,10 @@ const TABLES = [
         columns: ['id', 'kind', 'role', 'instruction', 'allowed_paths', 'idempotency_key', 'state', 'revision', 'lease_expires_at', 'progress', 'result', 'created_at', 'updated_at'],
     },
     { table: 'codes_bridge_requests', subject: 'subject', file: 'bridge-requests.json', order: 'created_at', columns: ['request_id', 'op', 'response', 'created_at'] },
+    {
+        table: 'codes_bridge_harnesses', subject: 'subject', file: 'bridge-harnesses.json', order: 'first_seen_at',
+        columns: ['instance', 'kind', 'name', 'version', 'transport', 'protocol_version', 'resume', 'cancel', 'subagents', 'scheduler', 'owns_schedule', 'first_seen_at', 'last_seen_at'],
+    },
 ];
 
 // The rows that hang under a person's tasks: exported under the task, erased before it.

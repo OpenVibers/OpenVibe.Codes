@@ -86,6 +86,8 @@ async function startNetworkStub() {
             VALUES ($1, $2, 'build', 'builder', $3, 'claimed', 1, $4, 1, 1)`, [`brt_${ids.ulid()}`, subject, `${subject} bridge task`, 'f'.repeat(64)]);
         await db.exec(`INSERT INTO codes_bridge_requests (subject, request_id, op, response, created_at)
             VALUES ($1, 'claim-1', 'claim', '{"leases":[]}'::jsonb, 1)`, [subject]);
+        await db.exec(`INSERT INTO codes_bridge_harnesses (subject, instance, kind, transport, protocol_version, resume, cancel, subagents, scheduler, owns_schedule, first_seen_at, last_seen_at)
+            VALUES ($1, 'laptop-hermes', 'hermes', 'streamable-http', '2025-06-18', 'unsupported', true, false, 'self', true, 1, 1)`, [subject]);
     }
     const deliver = async (event, { secret = SECRET } = {}) => {
         const body = JSON.stringify({ event, seq: 1 });
@@ -167,6 +169,9 @@ async function startNetworkStub() {
             const kept = part.body.files.find((x) => x.name === 'bridge-requests.json');
             assert.ok(kept, 'bridge-requests.json is in the export');
             assert.deepStrictEqual(kept.content.map((r) => r.request_id), ['claim-1'], 'Ada’s kept answer only');
+            const harnesses = part.body.files.find((x) => x.name === 'bridge-harnesses.json');
+            assert.ok(harnesses, 'bridge-harnesses.json is in the export');
+            assert.deepStrictEqual(harnesses.content.map((r) => [r.instance, r.resume, r.owns_schedule]), [['laptop-hermes', 'unsupported', true]], 'Ada’s harness only');
         });
 
         await check('a deletion erases them, keeps everyone else’s, and confirms once', async () => {
@@ -193,6 +198,7 @@ async function startNetworkStub() {
                 ['codes_run_tokens', 'subject', [bo]], ['codes_user_settings', 'subject', [bo]], ['codes_model_plans', 'subject', [bo]], ['codes_outbox', 'subject', [bo]],
                 ['codes_knowledge', 'subject', [bo]], ['codes_free_minute_holds', 'subject', [bo]], ['codes_free_minute_people', 'subject', [bo]],
                 ['codes_bridge_tasks', 'subject', [bo]], ['codes_bridge_requests', 'subject', [bo]],
+                ['codes_bridge_harnesses', 'subject', [bo]],
             ]) {
                 const left = (await db.many(`SELECT ${key} FROM ${table}`)).map((r) => r[key]);
                 assert.deepStrictEqual(left, who, `${table}: only Bo’s row is left`);
