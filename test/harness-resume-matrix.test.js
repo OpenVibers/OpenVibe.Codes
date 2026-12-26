@@ -908,7 +908,9 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
     await check('PR wake after main: the claimed follow-up keeps the PR evidence in the prompt and the person\'s words as brief_text', async () => {
         const { boot } = require('./helpers/boot');
         const submitted = [];
-        const t = await boot({ env: { CODES_PR_FOLLOW_ENABLED: '1' }, run: {
+        // Every wake first reads the PR from GitHub (main, AW-07): here it is open and merges the task's branch.
+        const github = { async pullRequestNow() { return { state: 'open', head_ref: 'e6-wake', head_same_repo: true }; } };
+        const t = await boot({ github, env: { CODES_PR_FOLLOW_ENABLED: '1' }, run: {
             enabled: true,
             async submit(o) { submitted.push(o); return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2W${submitted.length}`, state: 'queued' }; },
             async read() { throw new Error('not used'); },

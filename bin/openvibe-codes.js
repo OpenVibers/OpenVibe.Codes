@@ -29,10 +29,17 @@ const USAGE = `openvibe-codes ${VERSION} — code with any agent, from your term
   openvibe-codes setup [--profile <actor>] [--agents a,b] [--login own|locker|exchange]
                                        get this machine ready for an actor in one step: installs the agents, makes the
                                        actor's own home, its Locker key, and says what is ready and what is left
-  openvibe-codes doctor [--profile <actor>] [--offline]   every agent here: installed, signed in, ready, and the one
-                                       command that fixes what is missing; for OpenCode and Codex, the version in use
-                                       beside the newest linux-x64 release (--offline: GitHub is not asked)
-  openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root)
+  openvibe-codes doctor [--profile <actor>] [--offline] [--prune]   every agent here: installed, signed in, ready,
+                                       the one command that fixes what is missing, its version and the newest build
+                                       (npm's; for OpenCode and Codex, the newest linux-x64 release), never asked with
+                                       --offline, and the older npm versions kept on disk; --prune removes the older
+                                       ones no running job uses
+      --options                        also check that each installed agent still takes the options Codes starts it
+                                       with (its own --help; no model call, nothing spent)
+  openvibe-codes install <agent…> | --all     install agents into this runner's own folder (never global, never root),
+                                       beside any copy a running job uses
+  openvibe-codes upgrade <agent…> [--to <version>]   a new version beside the old one, checked with no keys, then
+                                       switched in one step: jobs already running keep the version they started on
   openvibe-codes upgrade-build opencode|codex [--to <version>] [--check]   the newest release with a linux-x64 build,
                                        checked against its digest and run once with no keys, then switched in one step
                                        beside the old one: jobs already running keep the version they started on
@@ -106,6 +113,8 @@ function parse(argv) {
         else if (a === '--no-handoff') opts.handoff = false;
         else if (a === '--no-install') opts.install = false;
         else if (a === '--all') opts.all = true;
+        else if (a === '--prune') opts.prune = true;
+        else if (a === '--options') opts.options = true;
         else if (a === '--check') opts.check = true;
         else if (a === '--offline') opts.offline = true;
         else if (a === '--help' || a === '-h') opts.help = true;
@@ -288,6 +297,21 @@ async function main() {
         }
         return bad ? 1 : 0;
     }
+    if (cmd === 'upgrade') {
+        if (!o._.length) { out('which agents? openvibe-codes upgrade claude-code codex …  [--to <version>]'); return 1; }
+        // An option this command does not know (`--to=2.1.0`, a typo) or `--to` with nothing after it would otherwise
+        // fall back to npm's latest: refuse, and change nothing.
+        const unknown = Object.keys(o).filter((key) => !['_', 'json', 'to', 'profile', 'forAgent'].includes(key));
+        if (unknown.length) { out(`upgrade does not know --${unknown[0]}: openvibe-codes upgrade <agent…> [--to <version>]`); return 1; }
+        if ('to' in o && (typeof o.to !== 'string' || !o.to || o.to.startsWith('--'))) { out('--to needs a version (like 2.1.325); nothing was changed'); return 1; }
+        let bad = 0;
+        for (const id of o._) {
+            const r = provision.upgrade(id, env, { to: 'to' in o ? o.to : null, log: (m) => { if (!o.json) out(dim(m)); } });
+            if (o.json) out(JSON.stringify({ id, ...r })); else out(`${r.ok ? '✔' : '✗'} ${id}${r.ok ? ` ${r.from ? `${r.from} → ` : ''}${r.to}` : ` ${r.error}`}`);
+            if (!r.ok) bad++;
+        }
+        return bad ? 1 : 0;
+    }
     if (cmd === 'upgrade-build') {
         // OpenCode and Codex's standalone build: their release builds, never their own updater over the live copy.
         if (!o._.length) { out('which agents? openvibe-codes upgrade-build opencode codex  [--to <version>] [--check]'); return 1; }
@@ -349,29 +373,67 @@ async function main() {
                 out(dim('  then set OPENVIBE_CODES_LOGIN_<AGENT>=locker:<item id> and OPENVIBE_LOCKER_TOKEN for the runs'));
             }
         }
-        const rows = provision.doctor(adaptersFor(env), env, { logins: probeLogins({ home: env.HOME, env }) });
+        // Old versions go only when asked (--prune), and only those no running process uses (harness-updates.md).
+        const pruned = cmd === 'doctor' && o.prune ? provision.prune(env) : null;
+        // The newest build is asked only by doctor, and not --offline: setup has just installed it. OpenCode and Codex's
+        // newest is their newest linux-x64 release (upgraded with upgrade-build), so npm is not asked for them.
+        const releases = require('../harness/release-upgrade');
+        const asks = cmd === 'doctor' && !o.offline;
+        const cache = new Map();
+        const rows = provision.doctor(adaptersFor(env), env, { logins: probeLogins({ home: env.HOME, env }) })
+            .map((r) => ({ ...r, versions: provision.versions(r.id, env, { latest: asks && !releases.SOURCES[r.id], cache }) }));
         // OpenCode and Codex: the version in use beside the newest linux-x64 release (`doctor` only; `setup` and
         // `--offline` never ask GitHub). Read-only: the upgrade is the command it names, run by a person.
-        if (cmd === 'doctor' && !o.offline) {
-            const { releaseStatus } = require('../harness/release-upgrade');
+        if (asks) {
             await Promise.all(rows.filter((r) => r.installed).map(async (r) => {
-                const s = await releaseStatus(r.id, env, { where: r.where });
+                const s = await releases.releaseStatus(r.id, env, { where: r.where });
                 if (s) r.release = s;
             }));
         }
-        if (o.json) { out(JSON.stringify({ profile: env.OPENVIBE_CODES_PROFILE || null, agents: rows }, null, 2)); return 0; }
+        const failed = !!(pruned && !pruned.ok);
+        // --options: each installed agent against the arguments Codes really starts it with. Not a pass unless every
+        // option is in its help: one it no longer lists, or a help that cannot be read, makes doctor exit 1.
+        const options = cmd === 'doctor' && o.options ? await require('../harness/invocation').checkOptions(adaptersFor(env), env) : null;
+        const optionsOk = !options || options.every((r) => r.ok === true);
+        if (o.json) { out(JSON.stringify({ profile: env.OPENVIBE_CODES_PROFILE || null, agents: rows, ...(pruned ? { pruned } : {}), ...(options ? { options } : {}) }, null, 2)); return failed || !optionsOk ? 1 : 0; }
         if (env.OPENVIBE_CODES_PROFILE) out(dim(`actor ${env.OPENVIBE_CODES_PROFILE} · ${env.OPENVIBE_CODES_PROFILE_DIR}`));
         for (const r of rows) {
             out(`${r.ready ? '✔' : r.installed ? '◐' : '·'} ${r.id.padEnd(16)} ${r.ready ? dim(`ready · ${r.login} login`) : dim(r.fix || '')}`);
             const s = r.release;
-            if (!s) continue;
-            const used = s.in_use ? `version ${s.in_use}` : 'version unknown';
-            const newest = !s.newest ? `newest linux-x64 build unknown (${s.error})`
-                : s.upgrade ? `newest linux-x64 build ${s.newest}: ${s.upgrade}`
-                    : s.in_use === s.newest ? 'the newest linux-x64 build' : `newer than the newest linux-x64 build (${s.newest})`;
-            out(`  ${''.padEnd(16)} ${s.upgrade ? `${dim(used + ' · ')}${newest}` : dim(`${used} · ${newest}`)}`);
+            if (s) {
+                const used = s.in_use ? `version ${s.in_use}` : 'version unknown';
+                const newest = !s.newest ? `newest linux-x64 build unknown (${s.error})`
+                    : s.upgrade ? `newest linux-x64 build ${s.newest}: ${s.upgrade}`
+                        : s.in_use === s.newest ? 'the newest linux-x64 build' : `newer than the newest linux-x64 build (${s.newest})`;
+                out(`  ${''.padEnd(16)} ${s.upgrade ? `${dim(used + ' · ')}${newest}` : dim(`${used} · ${newest}`)}`);
+            }
+            const v = r.versions;
+            if (!v || (!v.current && !v.older.length)) continue;
+            // The release line above already names the version in use; a release build's link is not an npm version.
+            const parts = [];
+            if (!s && v.current) parts.push(`version ${v.current}${v.in_place ? ' (installed in place)' : ''}`);
+            else if (!s && !releases.SOURCES[r.id]) parts.push('no version linked');
+            if (v.newest) parts.push(v.upgrade ? `newest ${v.newest}: ${v.upgrade}` : 'up to date');
+            if (v.older.length) parts.push(`older on disk: ${v.older.join(', ')}${pruned ? '' : ' (openvibe-codes doctor --prune)'}`);
+            if (parts.length) out(dim(`  ${' '.repeat(16)} ${parts.join(' · ')}`));
         }
-        return rows.some((r) => r.ready) ? 0 : 1;
+        if (pruned && !pruned.ok) out(`✗ ${pruned.error}`);
+        for (const a of (pruned && pruned.agents) || []) {
+            for (const v of a.removed) out(`removed ${a.id} ${v}`);
+            for (const k of a.kept) out(`kept ${a.id} ${k.version}: ${k.why}`);
+        }
+        if (pruned && pruned.ok && !pruned.agents.some((a) => a.removed.length || a.kept.length)) out(dim('no older versions to remove'));
+        if (options) {
+            out('options Codes starts each agent with:');
+            if (!options.length) out(dim('  no agent installed here to check'));
+            for (const r of options) {
+                const v = r.version ? ` ${r.version}` : '';
+                if (r.ok) out(`✔ ${r.id.padEnd(16)} ${dim(`all ${r.checked.length} options known to ${r.bin}${v}`)}`);
+                else if (r.ok === false) out(`✗ ${r.id.padEnd(16)} not in ${r.bin}${v}'s help: ${r.missing.join(' ')} ${dim(`· update it (openvibe-codes install ${r.id}) or tell OpenVibe`)}`);
+                else out(`? ${r.id.padEnd(16)} ${dim(`not checked: ${r.reason}`)}`);
+            }
+        }
+        return failed || !optionsOk || !rows.some((r) => r.ready) ? 1 : 0;
     }
 
     if (cmd === 'agents') {
@@ -393,13 +455,15 @@ async function main() {
         const where = sandboxEnv(env);
         const rows = await probeWithUsage({ home: where.HOME, env: where });
         if (o.forAgent) {
-            for (const r of rows) out(agentOut.line({ event: 'login', id: r.id, installed: !!r.installed, signed_in: !!r.signed_in, windows: r.windows || [] }));
+            // A credit that expires goes as its own field: the fleet never reads it as a window's reset.
+            for (const r of rows) out(agentOut.line({ event: 'login', id: r.id, installed: !!r.installed, signed_in: !!r.signed_in, windows: r.windows || [], ...(r.credit_expiry ? { credit_expiry: r.credit_expiry } : {}) }));
             return 0;
         }
         if (o.json) { out(JSON.stringify(rows, null, 2)); return 0; }
         for (const r of rows) {
             const windows = r.windows.length ? r.windows.map((w) => `${w.name}${w.used != null ? (w.limit === 100 ? ` ${w.used}% used` : ` ${w.used}/${w.limit}`) : ''}${w.resets_at ? ` (resets ${w.resets_at})` : ''}`).join(', ') : (r.usage_note || '');
-            out(`${r.installed ? '✔' : '·'} ${r.id.padEnd(16)} ${r.signed_in ? 'signed in' : 'not signed in'}${windows ? dim(' · ' + windows) : ''}`);
+            const credits = (r.credit_expiry || []).map((c) => `${c.name}${c.balance != null ? ` ${c.balance}${c.currency ? ` ${c.currency}` : ''} left` : ''}, expires ${c.expires_at} (no reset)`).join(', ');
+            out(`${r.installed ? '✔' : '·'} ${r.id.padEnd(16)} ${r.signed_in ? 'signed in' : 'not signed in'}${windows ? dim(' · ' + windows) : ''}${credits ? dim(' · ' + credits) : ''}`);
         }
         return 0;
     }

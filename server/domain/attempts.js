@@ -437,6 +437,22 @@ function createAttempts({ store, config = {}, log = console, harnesses = null })
         if (reason === 'budget' && ['usd', 'tokens'].includes(ending.budget_hit)) {
             return { outcome: 'unfinished', note: budgetNote(ending) };
         }
+        // The worker the job ran on restarted mid-job (plan 59, run-tasks.js workerRestarted): nothing the agent did was
+        // wrong, so the same agent goes on with the same model and effort, in the same conversation when its session is
+        // known, else from the start. Never another agent. A worker that keeps restarting needs a person.
+        if (ending.state === 'interrupted') {
+            const restarts = upto.filter((a) => a.state === 'interrupted').length;
+            if (restarts > maxContinues) {
+                return { outcome: 'unfinished', note: `the worker restarted ${restarts} times during this task; it needs a person` };
+            }
+            const session = ending.session || null;
+            return {
+                kind: session ? 'continue' : 'restart', agent: ending.agent, model: ending.model, session,
+                ...(ending.effort ? { effort: ending.effort } : {}),
+                prompt: String(task.prompt || '') + continuationNote(ending, 'stopped when its worker restarted'),
+                why: session ? 'carried on in the same conversation after the worker restarted' : 'started again on the same agent after the worker restarted',
+            };
+        }
         if (step.action === 'done') return { outcome: 'done', note: 'the task finished' };
         if (step.action === 'stop') return { outcome: 'stopped', note: 'the task was stopped on purpose' };
         if (step.action === 'wait') return { outcome: null, note: null };

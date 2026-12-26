@@ -23,6 +23,7 @@
 const { roomFor, windowFull, FULL_PCT, MIN_BALANCE_USD } = require('../../engine/router');
 const { readBalances } = require('../../engine/balance');
 const { serviceAuth } = require('openvibe-contracts');
+const { isCreditExpiry, budgetOf } = require('../../engine/credit-expiry');
 
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const AGENT = /^[a-z0-9-]{1,40}$/;
@@ -34,34 +35,75 @@ const iso = (value) => {
     if (value == null || value === '') return null;
     const numeric = Number(value);
     const ms = Number.isFinite(numeric) && numeric > 0 ? (numeric < 1e12 ? numeric * 1000 : numeric) : Date.parse(String(value));
-    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+    // Past what a date can hold (±8.64e15 ms) is no time: toISOString would throw and lose the whole answer with it.
+    return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : null;
 };
+// A number, or null: only a number or a string that spells one counts (false, a blank string or [] is no 0).
 const num = (value) => {
+    if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
     const n = Number(value);
-    return value == null || value === '' || !Number.isFinite(n) ? null : n;
+    return Number.isFinite(n) ? n : null;
 };
 const str = (value, max) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null);
 
-/** One reported window, with only the four things a person may see (a label, two numbers, a time). */
+/**
+ * One reported window, with only what a person may see: a label, two numbers, when it resets and when it was read (the
+ * provider's answer, engine/usage.js; null when the machine did not say, and then the reading's age is unknown). A credit
+ * grant that expires (engine/credit-expiry.js) is no window: its date is when what is left is lost, not a reset, and kept
+ * here it would read to the planner and the page as a plan about to free up.
+ */
 function windowOf(w) {
-    if (!w || typeof w !== 'object' || Array.isArray(w)) return null;
+    if (!w || typeof w !== 'object' || Array.isArray(w) || isCreditExpiry(w)) return null;
     const used = num(w.used ?? w.used_percent ?? w.percent_used);
     const limit = num(w.limit ?? w.total ?? w.max);
     let pct = num(w.pct);
     if (pct == null && used != null && limit != null && limit > 0) pct = Math.round((used / limit) * 100);
     const name = str(w.name ?? w.label ?? w.id ?? w.window, 40);
     if (name == null && used == null && limit == null && pct == null) return null;
-    return { name: name || 'window', used, limit, pct: pct == null ? null : Math.round(pct), resets_at: iso(w.resets_at ?? w.reset_at ?? w.resets) };
+    return { name: name || 'window', used, limit, pct: pct == null ? null : Math.round(pct), resets_at: iso(w.resets_at ?? w.reset_at ?? w.resets), read_at: iso(w.read_at) };
 }
 
-/** The windows of one agent, merged across machines by name: the fullest reading wins (a stale machine never hides one). */
-function mergeWindows(lists) {
+/**
+ * The windows an agent reported, as stored: its plan windows; or, when it reported no plan window, its credits as the
+ * budget they are (what each has used, no reset), so a spent credit still reads as full and never as "no limit".
+ */
+function windowsOfEntry(list) {
+    const items = Array.isArray(list) ? list : [];
+    const plan = items.map(windowOf).filter(Boolean);
+    return (plan.length ? plan : items.map((w) => windowOf(budgetOf(w))).filter(Boolean)).slice(0, 10);
+}
+
+// How old a plan reading may be and still say what is left now (W3-USAGE-04): the spare planner refreshes the fleet every
+// 10 minutes (refreshAsService) and the machine's usage cache keeps an answer 10 minutes (engine/usage.js TTL_MS).
+const READING_MAX_AGE_MS = 30 * 60_000;
+// How far ahead of Codes' clock a machine's reading time may be (clock skew); anything further is not a real time.
+const READ_SKEW_MS = 60_000;
+
+/** Whether a window's reading is known and fresh at `now`: it says when it was read, that time is readable, not in the
+ *  future and at most READING_MAX_AGE_MS old, and the window has not reset since (a reading past its reset is unknown). */
+function freshWindow(w, now) {
+    if (!w || typeof w.read_at !== 'string') return false;
+    const at = Date.parse(w.read_at);
+    if (!Number.isFinite(at) || at - now > READ_SKEW_MS || now - at > READING_MAX_AGE_MS) return false;
+    return !(w.resets_at && !(Date.parse(w.resets_at) > now));
+}
+
+/** The windows of one agent, merged across machines by name. A known, fresh reading beats one that is not (a stale or
+ *  undated reading, however full, never hides a fresh one, nor a stale empty one a fresh full one); among readings
+ *  equally fresh the fullest wins (a machine never hides a fuller account), then the newest. */
+function mergeWindows(lists, now = Date.now()) {
     const by = new Map();
+    const rank = (w) => [freshWindow(w, now) ? 1 : 0, w.pct ?? -1, Date.parse(w.read_at || '') || 0];
+    const better = (a, b) => {
+        const [x, y] = [rank(a), rank(b)];
+        for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] > y[i];
+        return false;
+    };
     for (const list of lists) {
         for (const w of list || []) {
             if (!w) continue;
             const seen = by.get(w.name);
-            if (!seen || (w.pct ?? -1) > (seen.pct ?? -1)) by.set(w.name, w);
+            if (!seen || better(w, seen)) by.set(w.name, w);
         }
     }
     return [...by.values()];
@@ -173,7 +215,7 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
                 await db.exec('DELETE FROM codes_machine_fleet WHERE subject = $1 AND machine = $2', [subject, machine]);
                 for (const entry of m.fleet) {
                     if (!entry || !AGENT.test(String(entry.agent || ''))) continue;
-                    const windows = (Array.isArray(entry.windows) ? entry.windows : []).map(windowOf).filter(Boolean).slice(0, 10);
+                    const windows = windowsOfEntry(entry.windows);
                     await db.exec(
                         `INSERT INTO codes_machine_fleet (subject, machine, node_id, name, agent, installed, signed_in, windows, online, reported_at, updated_at)
                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::timestamptz, now())
@@ -216,7 +258,7 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
 
     /**
      * Per harness id, the best state across the person's machines — what the router reads. An agent is usable when at
-     * least one machine has it installed and signed in with room; its windows are the fullest reading across machines.
+     * least one machine has it installed and signed in with room; its windows are the freshest, then fullest, reading across machines.
      * A pay-per-token agent also carries its balance, when one was read: an agent whose money is nearly gone may not
      * take a job (the router's rule), so the reading belongs with the rest of its state.
      */
@@ -227,11 +269,13 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         for (const machine of machines) {
             for (const a of machine.agents) {
                 const cur = out[a.agent] || (out[a.agent] = {
-                    installed: false, signed_in: false, windows: [], machines: [], _lists: [], _room: false, _best: null,
+                    installed: false, signed_in: false, windows: [], machines: [], _lists: [], _ready: [], _room: false, _best: null,
                 });
                 cur.installed = cur.installed || a.installed;
                 cur.signed_in = cur.signed_in || a.signed_in;
                 cur._lists.push(a.windows);
+                // Only a machine that could take a job for it now says what its plan has left for one.
+                if (a.installed && a.signed_in && machine.online) cur._ready.push(a.windows);
                 const room = a.installed && a.signed_in && !a.windows.some((w) => windowFull(w, now()));
                 cur._room = cur._room || room;
                 cur.machines.push({ machine: machine.id, node_id: machine.node_id, name: machine.name, online: machine.online, room });
@@ -239,13 +283,14 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             }
         }
         for (const [agent, row] of Object.entries(out)) {
-            row.windows = mergeWindows(row._lists);
+            row.windows = mergeWindows(row._lists, now());
+            row.signed_in_windows = mergeWindows(row._ready, now());
             row.machine = row._best || (row.machines[0] && row.machines[0].machine) || null;
             const account = money[agent];
             row.balance_usd = account ? account.usd : null;
             row.balance_at = account ? account.at : null;
             row.room = row._room || roomFor({ [agent]: row }, agent, now());
-            delete row._lists; delete row._best;
+            delete row._lists; delete row._ready; delete row._best;
         }
         return out;
     }
@@ -276,6 +321,9 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
             return {
                 agent, name: (offer && offer.name) || agent, state, installed: row.installed, signed_in: row.signed_in,
                 windows: row.windows, machines: row.machines, machine: row.machine, used,
+                // What the spare planner reads: only the windows of its online machines where it is installed and signed
+                // in, each with when it was read (a signed-out or offline machine's reading never stands in for them).
+                signed_in_windows: row.signed_in_windows,
                 balance_usd: row.balance_usd ?? null, balance_at: row.balance_at ?? null,
             };
         });
@@ -316,7 +364,23 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         try { return await refresh(subject, token, { asService: true }); } catch (e) { return { ok: false, problem: { status: e.status || 503 } }; }
     }
 
-    return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
+    /**
+     * Whether the person has any machine paired at Bot, read now as Codes itself (bot.machine.read): true or false from
+     * Bot's own list, which also names a machine whose Link has reported no fleet yet (codes_machine_fleet has no row
+     * of it). null when it cannot be told: no client secret or Bot, a Bot that does not answer, or an answer with no list.
+     */
+    async function hasMachines(subject) {
+        if (!serviceTokens || !USER.test(String(subject || ''))) return null;
+        try {
+            const doc = await read(await serviceTokens.getToken(), subject);
+            return Array.isArray(doc.machines) ? doc.machines.some(Boolean) : null;
+        } catch (e) {
+            log.warn(`[Codes] the machines of ${subject} could not be read: ${String((e && e.message) || e).slice(0, 200)}`);
+            return null;
+        }
+    }
+
+    return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, hasMachines, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
 }
 
-module.exports = { createFleet, stateOf, windowOf, mergeWindows, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
+module.exports = { createFleet, stateOf, windowOf, windowsOfEntry, mergeWindows, freshWindow, READING_MAX_AGE_MS, READ_SKEW_MS, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
