@@ -159,6 +159,10 @@ Behind `CODES_AI_CATALOG` (off by default), the model pickers read OpenVibe.AI's
 
 Race mode records a finished comparison at OpenVibe.Bench's `POST /api/v1/matches` with Codes' Network service token for audience `openvibe.bench`, scope `bench.judgement.cast` (the same capability Bench requires on the route). Network must grant it to the `codes` client. An absent grant (`invalid_scope`, or Bench's 401/403) is not an error: the race runs, the match is skipped once with `[Codes] race … match skipped: …`, and the race page says it was not recorded.
 
+### Benchmark runs and the model that answered
+
+A verified benchmark run that Codes publishes to OpenVibe.Bench (`POST /api/v1/runs`, [server/domain/bench-publisher.js](server/domain/bench-publisher.js)) keeps `model` as the model that was asked for. Its `route` also carries the proof of who answered: `requested_model`, `received_models` (each model a final answer named, after any hand-off: `resolved_model` or `reported_model`; the model a harness was asked to run, which most adapters copy onto their result, is not proof), `received_model` (set only when every task names the same one), `model_matched` and `receipts` (one `{ task_id, model, receipt_id }` per task). `model_matched` is `true` only when every task names the asked model (a provider prefix, a dated snapshot, or the `@revision` of OpenVibe.AI's exact id when none was asked for count as the same model; an asked revision must be the one that answered). It is `false` when any task names another model, and `null` when this cannot be told (a routed request: `auto` or one of AI's policy aliases such as `openvibe/balanced`; or a task whose answer named no model). A `false` run is still published, and it logs `[Codes] benchmark run … asked for … but was answered by …`. Tested in [test/bench-receipts.test.js](test/bench-receipts.test.js).
+
 ### Telemetry
 
 Each HTTP request is aggregated by route template, method and status class, never by raw URL. Once a minute one `http.request` sample per key, plus the active-requests, p95 latency and event-loop-lag gauges, is written to this service's own `telemetry_samples` table (openvibe-sdk 0.46 telemetry, the `platform.telemetry-sample@1` shape, migration 0006); rows older than 14 days are deleted daily. `/shared` files, static assets, health, readiness and `/metrics` are not counted. It is wired in [server/app.js](server/app.js), which mounts openvibe-sdk's `telemetryMiddleware` (a no-op until init), and [server/index.js](server/index.js), which calls `telemetry.init()` at production start and runs the 14-day retention and the flush on stop.
@@ -190,7 +194,7 @@ Reporting a vulnerability: [SECURITY.md](SECURITY.md).
 Part of the [OpenVibe network](https://openvibe.network). Built in the open by [OpenVibers](https://github.com/OpenVibers).
 
 <!-- versions:start -->
-- openvibe-contracts: v0.501.0
+- openvibe-contracts: v0.503.0
 - openvibe-sdk: v0.249.0
-- openvibe-shared: v4.525.0
+- openvibe-shared: v4.526.0
 <!-- versions:end -->
