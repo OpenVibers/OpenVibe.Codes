@@ -112,8 +112,8 @@ async function startNetworkStub() {
         await check('every table that names a person is covered, task-keyed or exempted with a reason', async () => {
             const missing = await uncovered(db, {
                 // The task-keyed rows are exported and erased by Codes' own extraExport/extraErase (by task_id, before
-                // the task), and most have no foreign key to run_tasks: openvibe-sdk 0.249 names such tables in
-                // `tables`, keeping `taskKeyed` for children whose ON DELETE CASCADE link the schema proves
+                // the task), and most have no foreign key to run_tasks: they are { table, handles: ['task_id'] } in
+                // `tables` (openvibe-sdk 0.256), keeping `taskKeyed` for children whose ON DELETE CASCADE link the schema proves
                 // (COVERAGE in server/account-data.js splits TASK_KEYED that way).
                 tables: COVERAGE.tables,
                 taskKeyed: COVERAGE.taskKeyed,
@@ -142,9 +142,10 @@ async function startNetworkStub() {
                     [parent.table, parent.subject]), `${parent.table} has its owner column ${parent.subject}`);
             }
             // Every task-keyed table is either a proven child or named as rows this service's own export and erase
-            // handle; none is left as a bare task-keyed name, and none is both.
+            // handle, by the task_id column its erase goes by; none is left as a bare name, and none is both.
+            assert.ok(COVERAGE.tables.every((t) => t && typeof t === 'object'), 'no bare name in COVERAGE.tables');
             const linked = new Set(COVERAGE.taskKeyed.map((l) => l.table));
-            const handled = new Set(COVERAGE.tables.filter((t) => typeof t === 'string'));
+            const handled = new Set(COVERAGE.tables.filter((t) => !t.subject && Array.isArray(t.handles) && t.handles.includes('task_id')).map((t) => t.table));
             for (const k of TASK_KEYED) {
                 assert.ok(linked.has(k.table) !== handled.has(k.table), `${k.table}: a proven child or service-handled, exactly one`);
                 assert.strictEqual(linked.has(k.table), Boolean(k.key && k.parent), `${k.table}: declared a child only with key and parent`);

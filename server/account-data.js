@@ -149,10 +149,11 @@ const TASK_KEYED = [
 // What uncovered() is told about these rows (plan W3-RIGHTS-01). A table counts as a task child only where the
 // schema proves it: an entry with key and parent names a foreign key to an owned table declared ON DELETE CASCADE.
 // The others have no such key (task_id is a plain column), so what covers them is this module's own extraExport and
-// extraErase, which find their rows through run_tasks.subject: they are named in `tables` as rows the service
-// handles, never as task-keyed by name alone (the stricter openvibe-sdk uncovered() refuses a bare taskKeyed name).
+// extraErase, which find their rows through run_tasks.subject and go by task_id: they are named in `tables` as rows
+// the service handles, with the column its erase goes by ({ table, handles: ['task_id'] }), never by name alone
+// (openvibe-sdk 0.256 uncovered() refuses a bare name in `tables` as in `taskKeyed`).
 const COVERAGE = Object.freeze({
-    tables: [...TABLES, ...TASK_KEYED.filter((k) => !k.parent).map((k) => k.table)],
+    tables: [...TABLES, ...TASK_KEYED.filter((k) => !k.parent).map((k) => ({ table: k.table, handles: ['task_id'] }))],
     taskKeyed: TASK_KEYED.filter((k) => k.parent).map(({ table, key, parent }) => ({ table, key, parent })),
 });
 
