@@ -14,6 +14,9 @@
  *                                uploading page's script can navigate to the preview; refresh and back work)
  *   GET  /memory/import/preview/:token  that preview, to the person who uploaded it, until it expires
  *   POST /memory/import/:id/commit  the candidates the person ticked, and the draft is gone
+ *   POST /memory/import      a portable file: written at once, or (CODES_MEMORY_PORTABLE_REVIEW) previewed by the store
+ *   GET  /memory/import/portable/:token  that review: one tick per item, conflicts side by side
+ *   POST /memory/import/portable/:token  the ticked indexes and the file's fingerprint, or Discard all
  *   GET  /memory/remove      what one source's removal would take away, and the one form that does it
  *   POST /memory/remove      everything from one source, gone (the store's own delete)
  *   POST /memory/items/:id/edit      the note's text and kind
@@ -116,6 +119,8 @@ const PROBLEMS = {
     'import.invalid': 'That file is not an export this page reads.',
     'import.expired': 'That preview has expired. Drop the export again.',
     'import.not_found': 'That preview is no longer here.',
+    'memory.file_changed': 'That is not the file you reviewed. Import it again.',
+    'memory.store_changed': 'Your memory changed since the review. Import the file again.',
     'input.too_large': 'That upload is too large. Export only the assistant’s data.',
 };
 const problemWord = (e) => PROBLEMS[String((e && e.code) || '')] || 'Your memory could not be changed. Try again in a moment.';
@@ -126,10 +131,14 @@ const SOURCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 const IMPORT_ID = /^mimp_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
+const REVIEW_TTL = 30 * 60 * 1000;  // a portable review is held this long, one per person
+const REVIEW_MAX = 50;              // and at most this many at once (each holds a file of up to 25 MB)
+const PORTABLE_ITEMS = 10000;       // the most items a portable file holds (OpenVibe.AI's own limit), each a tick
 
 function createMemoryRoutes(ctx, kit) {
     const { page, wrap, header, pill, flash, sameOrigin, viewer, form, signIn } = kit;
     const { sso, memory } = ctx;
+    const portableReview = Boolean(ctx.config?.memory?.portableReview);
     const router = asyncRouter();
     // An export is raw bytes (one multipart form from the page, or a zip in a test); the store parses it, not Codes.
     const importBody = express.raw({
@@ -178,6 +187,35 @@ function createMemoryRoutes(ctx, kit) {
         if (Date.now() > hit.expiresAt) { removePreview(token); return null; }
         return hit;
     }
+
+    // A portable review: the file and the store's preview, held for the person who chose it until they keep or
+    // discard it. The commit sends the same file back with the ticked indexes and the preview's fingerprint.
+    const reviews = new Map();
+    function stashReview(owner, doc, out) {
+        const now = Date.now();
+        for (const [key, hit] of reviews) if (hit.owner === owner || hit.expiresAt < now) reviews.delete(key);
+        while (reviews.size >= REVIEW_MAX) reviews.delete(reviews.keys().next().value);
+        const token = crypto.randomBytes(18).toString('base64url');
+        reviews.set(token, { owner, doc, out, expiresAt: now + REVIEW_TTL });
+        return token;
+    }
+    function peekReview(req) {
+        const token = String(req.params.token || '');
+        const hit = reviews.get(token);
+        if (!hit || Date.now() > hit.expiresAt) { reviews.delete(token); return null; }
+        return hit.owner === String(viewer(req) || '') ? hit : null;
+    }
+    /** A review that is done keeps only its outcome (never the file), so the same request sent again answers it. */
+    function settleReview(hit, message) {
+        hit.settled = message;
+        hit.doc = null;
+        hit.out = null;
+        return message;
+    }
+
+    // Keep selected posts one field per ticked item, up to the store's 10 000; the page's ordinary form parser stops at
+    // 1 000 fields, so a large file could never be kept.
+    const reviewForm = express.urlencoded({ extended: false, limit: '1mb', parameterLimit: PORTABLE_ITEMS + 10 });
 
     const importUpload = (req, res, next) => importBody(req, res, (err) => {
         if (!err) return next();
@@ -357,6 +395,64 @@ function createMemoryRoutes(ctx, kit) {
             + '<p class="c4-hint"><a href="/memory?tab=import">Back to the walkthroughs</a>. The ticked notes go into your memory, '
             + 'never back to the assistant.</p></form>';
         res.set('Cache-Control', 'no-store');
+        return page(req, res, title, wrap(head + flash(req) + '<section class="c4-card">' + form + '</section>'));
+    }
+
+    /**
+     * The portable review: every item of the file with its own tick. New notes and ones already there start ticked;
+     * one that disagrees with a note you have starts unticked and shows both texts side by side. The form carries the
+     * ticked indexes and the file's fingerprint; the file itself stays on the server.
+     */
+    function portablePage(req, res, token, out) {
+        const title = 'Review the file';
+        const head = header(title, 'Nothing is kept until you press Keep selected.');
+        const items = out.items.filter((item) => item && Number.isInteger(item.index) && item.change !== 'skip');
+        const byIndex = new Map(items.map((item) => [item.index, item]));
+        const skipped = out.items.length - items.length;
+        const meta = (item) => {
+            const ref = item.source_ref || {};
+            const place = ref.path ? ' · ' + ref.path + (ref.heading ? ' “' + ref.heading + '”' : '') : '';
+            return '<small>' + esc(kindName(item.kind) + ' · ' + sourceName(item.source) + ' · ' + scopeName(item.scope) + place) + '</small>';
+        };
+        const tick = (item, checked) => '<input type="checkbox" id="keep-' + item.index + '" name="keep" value="' + item.index + '"' + (checked ? ' checked' : '') + '>';
+        const side = (label, texts) => '<span class="c4-conflict-side"><small>' + esc(label) + '</small>'
+            + texts.map((t) => '<span>' + esc(t) + '</span>').join('') + '</span>';
+        const row = (item) => {
+            if (item.change === 'conflict') {
+                const stored = (Array.isArray(item.stored) ? item.stored : item.existing ? [item.existing] : []).map((o) => String((o && o.text) || ''));
+                const others = (Array.isArray(item.alternatives) ? item.alternatives : []).map((i) => byIndex.get(i)).filter(Boolean).map((o) => String(o.text || ''));
+                return '<label class="c4-check" for="keep-' + item.index + '">' + tick(item, false)
+                    + '<span><span class="c4-conflict-pair">'
+                    + (stored.length ? side('In your memory', stored) : side('Also in this file', others))
+                    + side('In the file', [String(item.text || '')]) + '</span>' + meta(item) + '</span></label>';
+            }
+            return '<label class="c4-check" for="keep-' + item.index + '">' + tick(item, true)
+                + '<span>' + esc(item.text) + meta(item) + '</span></label>';
+        };
+        const group = (change, heading, hint) => {
+            const list = items.filter((item) => item.change === change);
+            if (!list.length) return '';
+            return '<h3>' + esc(heading) + ' <span class="c4-muted">' + list.length + '</span></h3>'
+                + '<p class="c4-hint">' + esc(hint) + '</p><div class="c4-checks">' + list.map(row).join('') + '</div>';
+        };
+        res.set('Cache-Control', 'no-store');
+        if (!items.length) {
+            return page(req, res, title, wrap(head + '<section class="c4-card"><h2>Nothing to import</h2>'
+                + '<p class="c4-hint">Every item in that file was empty or only a secret.</p>'
+                + '<p><a class="c4-button" href="/memory?tab=export">Back to Export</a></p></section>'));
+        }
+        const counts = items.length + (items.length === 1 ? ' note' : ' notes') + ' in the file'
+            + (skipped ? '; ' + skipped + ' left out because they were empty or only a secret' : '') + '.';
+        const action = '/memory/import/portable/' + encodeURIComponent(token);
+        const form = '<form class="c4-form" method="post" action="' + esc(action) + '">'
+            + '<input type="hidden" name="tab" value="export">'
+            + '<input type="hidden" name="file_hash" value="' + esc(out.file_hash) + '">'
+            + '<p class="c4-hint">' + esc(counts) + '</p>'
+            + group('conflict', 'Disagrees with your memory', 'Not ticked. If you keep one, both stay under Disagree until you choose.')
+            + group('new', 'New', 'Not in your memory yet.')
+            + group('same', 'Already in your memory', 'Keeping one adds this file as a place it came from.')
+            + '<div class="c4-actions"><button class="c4-button" type="submit">Keep selected</button>'
+            + '<button class="c4-opill c4-opill-quiet" type="submit" name="action" value="discard" formnovalidate>Discard all</button></div></form>';
         return page(req, res, title, wrap(head + flash(req) + '<section class="c4-card">' + form + '</section>'));
     }
 
@@ -629,8 +725,9 @@ function createMemoryRoutes(ctx, kit) {
             + '<form method="post" action="/memory/import"><input type="hidden" name="tab" value="export">'
             + '<div id="memory-import-picker"></div><p role="alert" id="memory-import-error" hidden></p>'
             + '<label class="c4-field"><span>Or paste the JSON</span><textarea id="memory-import-text" name="document" rows="8" spellcheck="false"></textarea></label>'
-            + '<button class="c4-button" type="submit">Import</button></form>'
-            + '<p class="c4-hint">A file over 25 MB is refused. Nothing is kept until you press Import.</p></section>';
+            + '<button class="c4-button" type="submit">' + (portableReview ? 'Review' : 'Import') + '</button></form>'
+            + '<p class="c4-hint">A file over 25 MB is refused. Nothing is kept until you press '
+            + (portableReview ? 'Keep selected on the next page' : 'Import') + '.</p></section>';
     }
 
     /** The confirmation page: what one source's removal would take, and the one form that does it. */
@@ -660,7 +757,8 @@ function createMemoryRoutes(ctx, kit) {
 
     // The writes: every one a same-origin form post, and every answer a redirect back to the tab it came from.
     const refuse = (req, res) => {
-        if (!viewer(req)) return res.redirect(303, '/auth/login?next=' + encodeURIComponent('/memory'));
+        // res.redirect answers undefined, so the gate answers res itself: the route stops here, before the store.
+        if (!viewer(req)) { res.redirect(303, '/auth/login?next=' + encodeURIComponent('/memory')); return res; }
         if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.');
         return null;
     };
@@ -692,12 +790,72 @@ function createMemoryRoutes(ctx, kit) {
         if (!raw.trim()) return back(req, res, 'export', '', 'Choose a file or paste the JSON first.');
         let doc;
         try { doc = JSON.parse(raw); } catch { return back(req, res, 'export', '', 'That is not JSON. Choose the file the Export tab downloaded.'); }
+        if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return back(req, res, 'export', '', 'That file is not an export this page reads.');
+        if (portableReview) {
+            try {
+                const out = await withToken(req, res, (token) => memory.previewFile(token, doc));
+                return res.redirect(303, '/memory/import/portable/' + stashReview(String(viewer(req) || ''), doc, out));
+            } catch (e) {
+                return back(req, res, 'export', '', problemWord(e));
+            }
+        }
         try {
             const out = await withToken(req, res, (token) => memory.importFile(token, doc));
             return back(req, res, 'export', 'Imported ' + out.imported + (out.imported === 1 ? ' note' : ' notes')
                 + ' (' + out.created + ' new, ' + out.deduped + ' already there' + (out.skipped ? ', ' + out.skipped + ' skipped' : '') + ').');
         } catch (e) {
             return back(req, res, 'export', '', problemWord(e));
+        }
+    });
+
+    // The review, to the person who chose the file, until it is kept, discarded or 30 minutes old.
+    router.get('/memory/import/portable/:token', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        const hit = peekReview(req);
+        if (!hit) return back(req, res, 'export', '', 'That review is no longer here. Import the file again.');
+        if (hit.settled) return back(req, res, 'export', hit.settled);
+        return portablePage(req, res, String(req.params.token), hit.out);
+    });
+
+    // Keep selected: the same file back to the store with the ticked indexes, the fingerprint the person saw and the
+    // store's revision. The store refuses a different file or a store that moved, and writes only what was ticked.
+    router.post('/memory/import/portable/:token', reviewForm, async (req, res) => {
+        if (refuse(req, res)) return;
+        const token = String(req.params.token || '');
+        const hit = peekReview(req);
+        if (!hit) return back(req, res, 'export', '', 'That review is no longer here. Import the file again.');
+        // The same review sent again (a double click, or a resubmit after the answer was lost) waits for the first and
+        // answers what it did: one review is one approval, and a kept file is never "no longer here".
+        if (hit.pending) await hit.pending.catch(() => {});
+        if (hit.settled) return back(req, res, 'export', hit.settled);
+        if (reviews.get(token) !== hit) return back(req, res, 'export', '', 'That review is no longer here. Import the file again.');
+        const body = req.body || {};
+        if (String(body.action || '') === 'discard') return back(req, res, 'export', settleReview(hit, 'Nothing was kept.'));
+        if (String(body.file_hash || '') !== hit.out.file_hash) {
+            reviews.delete(token);
+            return back(req, res, 'export', '', PROBLEMS['memory.file_changed']);
+        }
+        const shown = new Set(hit.out.items.filter((item) => item && item.change !== 'skip').map((item) => item.index));
+        const ticked = (body.keep == null ? [] : Array.isArray(body.keep) ? body.keep : [body.keep])
+            .map((v) => (/^\d{1,6}$/.test(String(v)) ? Number(v) : -1));
+        const keep = [...new Set(ticked.filter((i) => shown.has(i)))].sort((a, b) => a - b);
+        if (!keep.length) return back(req, res, 'export', settleReview(hit, 'Nothing was ticked, so nothing was kept.'));
+        const sent = withToken(req, res, (t) => memory.importFile(t, {
+            ...hit.doc, keep, file_hash: hit.out.file_hash, store_revision: hit.out.store_revision,
+        }));
+        hit.pending = sent;
+        try {
+            const out = await sent;
+            return back(req, res, 'export', settleReview(hit, 'Kept ' + out.imported + (out.imported === 1 ? ' note' : ' notes')
+                + ' (' + out.created + ' new, ' + out.deduped + ' already there'
+                + (out.left ? ', ' + out.left + ' left out' : '') + ').'
+                + (out.conflicts ? ' ' + out.conflicts + ' to settle under Disagree.' : '')));
+        } catch (e) {
+            // A temporary outage keeps the review for a retry; a refusal means it has to be done again.
+            if (e && e.status >= 400 && e.status < 500) reviews.delete(token);
+            return back(req, res, 'export', '', problemWord(e));
+        } finally {
+            hit.pending = null;
         }
     });
 

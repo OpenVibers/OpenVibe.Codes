@@ -23,6 +23,7 @@
 const { roomFor, windowFull, FULL_PCT, MIN_BALANCE_USD } = require('../../engine/router');
 const { readBalances } = require('../../engine/balance');
 const { serviceAuth } = require('openvibe-contracts');
+const { isCreditExpiry, budgetOf } = require('../../engine/credit-expiry');
 
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const AGENT = /^[a-z0-9-]{1,40}$/;
@@ -45,10 +46,14 @@ const num = (value) => {
 };
 const str = (value, max) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null);
 
-/** One reported window, with only what a person may see: a label, two numbers, when it resets and when it was read (the
- *  provider's answer, engine/usage.js; null when the machine did not say, and then the reading's age is unknown). */
+/**
+ * One reported window, with only what a person may see: a label, two numbers, when it resets and when it was read (the
+ * provider's answer, engine/usage.js; null when the machine did not say, and then the reading's age is unknown). A credit
+ * grant that expires (engine/credit-expiry.js) is no window: its date is when what is left is lost, not a reset, and kept
+ * here it would read to the planner and the page as a plan about to free up.
+ */
 function windowOf(w) {
-    if (!w || typeof w !== 'object' || Array.isArray(w)) return null;
+    if (!w || typeof w !== 'object' || Array.isArray(w) || isCreditExpiry(w)) return null;
     const used = num(w.used ?? w.used_percent ?? w.percent_used);
     const limit = num(w.limit ?? w.total ?? w.max);
     let pct = num(w.pct);
@@ -56,6 +61,16 @@ function windowOf(w) {
     const name = str(w.name ?? w.label ?? w.id ?? w.window, 40);
     if (name == null && used == null && limit == null && pct == null) return null;
     return { name: name || 'window', used, limit, pct: pct == null ? null : Math.round(pct), resets_at: iso(w.resets_at ?? w.reset_at ?? w.resets), read_at: iso(w.read_at) };
+}
+
+/**
+ * The windows an agent reported, as stored: its plan windows; or, when it reported no plan window, its credits as the
+ * budget they are (what each has used, no reset), so a spent credit still reads as full and never as "no limit".
+ */
+function windowsOfEntry(list) {
+    const items = Array.isArray(list) ? list : [];
+    const plan = items.map(windowOf).filter(Boolean);
+    return (plan.length ? plan : items.map((w) => windowOf(budgetOf(w))).filter(Boolean)).slice(0, 10);
 }
 
 // How old a plan reading may be and still say what is left now (W3-USAGE-04): the spare planner refreshes the fleet every
@@ -200,7 +215,7 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
                 await db.exec('DELETE FROM codes_machine_fleet WHERE subject = $1 AND machine = $2', [subject, machine]);
                 for (const entry of m.fleet) {
                     if (!entry || !AGENT.test(String(entry.agent || ''))) continue;
-                    const windows = (Array.isArray(entry.windows) ? entry.windows : []).map(windowOf).filter(Boolean).slice(0, 10);
+                    const windows = windowsOfEntry(entry.windows);
                     await db.exec(
                         `INSERT INTO codes_machine_fleet (subject, machine, node_id, name, agent, installed, signed_in, windows, online, reported_at, updated_at)
                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::timestamptz, now())
@@ -349,7 +364,23 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         try { return await refresh(subject, token, { asService: true }); } catch (e) { return { ok: false, problem: { status: e.status || 503 } }; }
     }
 
-    return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
+    /**
+     * Whether the person has any machine paired at Bot, read now as Codes itself (bot.machine.read): true or false from
+     * Bot's own list, which also names a machine whose Link has reported no fleet yet (codes_machine_fleet has no row
+     * of it). null when it cannot be told: no client secret or Bot, a Bot that does not answer, or an answer with no list.
+     */
+    async function hasMachines(subject) {
+        if (!serviceTokens || !USER.test(String(subject || ''))) return null;
+        try {
+            const doc = await read(await serviceTokens.getToken(), subject);
+            return Array.isArray(doc.machines) ? doc.machines.some(Boolean) : null;
+        } catch (e) {
+            log.warn(`[Codes] the machines of ${subject} could not be read: ${String((e && e.message) || e).slice(0, 200)}`);
+            return null;
+        }
+    }
+
+    return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, hasMachines, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
 }
 
-module.exports = { createFleet, stateOf, windowOf, mergeWindows, freshWindow, READING_MAX_AGE_MS, READ_SKEW_MS, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
+module.exports = { createFleet, stateOf, windowOf, windowsOfEntry, mergeWindows, freshWindow, READING_MAX_AGE_MS, READ_SKEW_MS, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };

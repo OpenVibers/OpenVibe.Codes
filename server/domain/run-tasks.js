@@ -33,6 +33,7 @@ const { RunError } = require('./run-client');
 const { chain, budget } = require('../../engine');
 const { parseArgs } = require('../../harness/job');
 const childReport = require('./child-report');
+const benchSlots = require('./bench-queue').slots;
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
 /**
@@ -215,6 +216,7 @@ function usageOf(result) {
 function createRunTasks({ store, run, config, log = console, userSettings = null, sessions = null, outbox = null, runTokens = null, connections = null, attempts = null, proof = null, benchAttemptEnded = null, conductor = null, fleet = null, notices = null, placementContext = null, harnesses = null, knowledge = null, report = null, sharing = null, attachments: filesStore = null, modelPlans = null, goalVerifier = null, raceSideEnded = null, freeMinutes = null }) {
     const db = store.db;
     const who = (row) => ({ subject: row.subject, project: row.project_id });
+    const sharedNodes = require('./shared-nodes').createSharedNodes({ config });
     // Lazily, so a caller that only reads tasks does not need the session/outbox modules (and there is no cycle).
     const sessionLines = sessions || require('./session-lines').createSessionLines({ store, config, log, media: require('../media').createMedia({ config, log }) });
     const taskOutbox = outbox || require('../events/outbox').createOutbox({ store, log, baseUrl: config && config.baseUrl });
@@ -262,6 +264,19 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             if (!name) name = row.name || row.machine || null;
         }
         return agents.size ? { name, agents: [...agents] } : null;
+    }
+
+    /**
+     * The shared node for a person's task (plan new 269, domain/shared-nodes.js): only while shared placement is on, and
+     * only when Bot was read now and lists no machine of theirs. The stored fleet alone is not enough: it has no row of
+     * a machine whose Link has not reported yet. Machines that cannot be read place nothing there.
+     */
+    async function sharedPin(subject) {
+        if (!sharedNodes.enabled || !fleet || typeof fleet.hasMachines !== 'function') return null;
+        const f = await fleetFor(subject);
+        if (!f || typeof f !== 'object' || Object.keys(f).length) return null;
+        if (await fleet.hasMachines(subject) !== false) return null;
+        return sharedNodes.pick(subject);
     }
 
     /**
@@ -812,6 +827,11 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const id = prWake ? prWake.id : store.newId('tsk');
         const existing = prWake ? await db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND subject = $2 AND project_id = $3', [id, subject, project]) : null;
         if (existing?.job_id) return existing;
+        // OpenVibe's shared nodes (plan new 269, off by default): no machine named and none of their own, so the task is
+        // pinned to a shared node; its retries and next turns follow the pin there. A benchmark run never goes there.
+        // A PR wake sent again (its reply was lost) is the same Run job: it keeps the node its row was written with.
+        if (existing) pin = existing.pin || null;
+        else if (!pin && !(args && args.kind === 'bench')) pin = await sharedPin(subject);
         const at = store.now();
         const claims = await claimFiles(subject, attachmentIds);
         const turnId = claims.length ? (messageId || store.newId('msg')) : null;
@@ -1457,8 +1477,19 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         return db.one(`INSERT INTO codes_task_messages (id, task_id, n, text, state) VALUES ($1, $2, $3, $4, 'queued') RETURNING *`,
             [store.newId('msg'), row.id, Number(n.n), text]);
     }
+    /**
+     * The owner wrote to the conversation and the write was taken (plan 273): an archived conversation comes back to the
+     * list, unless the owner archived it after writing (askedAt, when the write was sent, on the app's clock like the
+     * archive's own time). Only the owner's write passes askedAt: a service's write, an automatic carry-on, a refused
+     * or a no-op press never reopens it.
+     */
+    async function reopenFor(taskId, askedAt) {
+        if (!askedAt) return;
+        await db.exec('UPDATE run_tasks SET archived_at = NULL WHERE id = $1 AND archived_at IS NOT NULL AND archived_at <= $2::timestamptz', [taskId, askedAt]);
+    }
+
     /** A message to the task: it waits while an attempt is live, and carries the task on when nothing runs. */
-    async function messageTask(row, { note = null } = {}) {
+    async function messageTask(row, { note = null, askedAt = null } = {}) {
         if (!row || !row.id) return { error: 'no such task' };
         const clean = cleanMessage(note);
         if (clean.error) return { error: clean.error };
@@ -1467,13 +1498,15 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         const live = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
         if (live) {
             const message = await queueMessage(row, clean.text);
+            await reopenFor(row.id, askedAt);
             log.info(`[Codes] task ${row.id}: a message waits for the next attempt`);
             return { queued: true, message, attempt: live, row };
         }
-        const carried = await continueTask(row, { note: clean.text });
+        const carried = await continueTask(row, { note: clean.text, askedAt });
         if (carried.live) {
             // An attempt started between the check and the carry-on: the message waits after all.
             const message = await queueMessage(carried.row || row, clean.text);
+            await reopenFor(row.id, askedAt);
             return { queued: true, message, attempt: carried.attempt, row: carried.row || row };
         }
         return carried;
@@ -1487,7 +1520,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
      * continue after a crash, a wrap-up, another manual press — that attempt is returned, and no second one is started
      * beside it. Two sessions on one worktree would fight over the same files.
      */
-    async function continueTask(row, { note = null, agent = null, model = null, effort = null, attachmentIds = [], messageId = null } = {}) {
+    async function continueTask(row, { note = null, agent = null, model = null, effort = null, attachmentIds = [], messageId = null, askedAt = null } = {}) {
         if (!row || !row.id) return { error: 'no such task' };
         const attempts = await attemptStore.list(row.id);
         const ending = attempts[attempts.length - 1];
@@ -1545,6 +1578,15 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             if (!current) return { error: 'no such task' };
             if (!TERMINAL.has(current.state)) return { error: 'the task is still running' };
             if (current.outcome === 'stopped') return { error: 'the task was stopped on purpose' };
+            // A benchmark task carried on takes one of the person's three benchmark slots (plan 276): the same lock and
+            // count the waiting cells are started under, so a Continue never makes a fourth one live.
+            const ref = asObject(current.actor_ref);
+            if (ref && ref.bench) {
+                await benchSlots.lock(db, current.subject);
+                if (await benchSlots.active(db, current.subject) >= benchSlots.limit) {
+                    return { error: `at most ${benchSlots.limit} of your benchmark tasks run at once: carry this one on when one of them ends`, code: 'codes.bench_concurrency_limit' };
+                }
+            }
             // A message sent while the last attempt ran rides this one: taken here, in the attempt's own
             // transaction, so exactly one attempt carries each message.
             const waiting = await takeMessages(row.id);
@@ -1563,7 +1605,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
                 [row.id, store.now()]);
             return { row: current };
         });
-        if (locked.error) { await freeRelease(free); return { error: locked.error }; }
+        if (locked.error) { await freeRelease(free); return { error: locked.error, ...(locked.code ? { code: locked.code } : {}) }; }
         // The work so far is read from the row as it was locked, never from the caller's earlier read: an attempt that
         // started and ended in between (another press, a slow upstream above) left newer work, and its receipt, held
         // clone or diff is what this attempt must pick up. The row is queued now, so nothing changes it before the job.
@@ -1589,6 +1631,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         }
         if (free.hold) await freeMinutes.attach(free.hold.id, job.id);
         await attemptStore.bind(attempt.id, { job_id: job.id, state: 'queued' });
+        // The next attempt started: the owner's write was taken, so an archived conversation comes back (reopenFor).
+        await reopenFor(row.id, askedAt);
         const updated = await db.one('UPDATE run_tasks SET job_id = $2, updated_at = $3 WHERE id = $1 RETURNING *', [row.id, job.id, store.now()]);
         await taskOutbox.emitTask(updated, row.state);
         return { attempt, job, row: updated };

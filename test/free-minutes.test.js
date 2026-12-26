@@ -85,11 +85,14 @@ const REPO = 'https://github.com/Octocat/Hello-World';
             holds = await holdsOf(cara.subject);
             assert.deepStrictEqual(holds.map((h) => [h.state, Number(h.used_ms)]), [['settled', 5 * MIN]], 'the first hold settled at what ran; the retry held nothing');
 
-            // The owner's next turn: a 429 with the reason, no new attempt and no job.
+            // The owner's next turn: a 429 with the reason, no new attempt and no job. The conversation was archived
+            // (plan 273): a refused write is not taken, so it stays out of the list.
             const attempts = await count('SELECT count(*)::int AS n FROM codes_attempts WHERE task_id = $1', [first.id]);
+            await db.exec('UPDATE run_tasks SET archived_at = $2::timestamptz WHERE id = $1', [first.id, new Date(t0).toISOString()]);
             const res = await t.get(`/api/v1/tasks/${first.id}/continue`, { as: cara, json: { note: 'go on' } });
             assert.strictEqual(res.status, 429, res.text);
             assert.strictEqual(res.json().code, 'codes.free_minutes_used');
+            assert.ok((await rowOf(first.id)).archived_at, 'a refused write leaves an archived conversation archived');
             assert.strictEqual(await count('SELECT count(*)::int AS n FROM codes_attempts WHERE task_id = $1', [first.id]), attempts, 'no new attempt');
             assert.strictEqual(calls.length, sends, 'no job');
             assert.strictEqual((await rowOf(first.id)).state, 'failed', 'the task stays as it was');

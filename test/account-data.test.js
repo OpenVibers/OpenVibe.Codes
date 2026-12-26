@@ -95,8 +95,10 @@ async function startNetworkStub() {
     try {
         await check('every table that names a person is covered, task-keyed or exempted with a reason', async () => {
             const missing = await uncovered(db, {
-                tables: TABLES,
-                taskKeyed: TASK_KEYED.map((k) => k.table),
+                // The task-keyed rows are exported and erased by Codes' own extraExport/extraErase (by task_id, before
+                // the task), and most have no foreign key to run_tasks: openvibe-sdk 0.249 names such tables in
+                // `tables`, keeping `taskKeyed` for children whose ON DELETE CASCADE link the schema proves.
+                tables: [...TABLES, ...TASK_KEYED.map((k) => k.table)],
                 exempt: {
                     account_data_events: 'the ledger of requests itself: which export and deletion Codes applied',
                     event_outbox: 'no person column (the SDK outbox keeps envelopes); dropped with the console in 0002 anyway',

@@ -170,7 +170,16 @@ function load(env = process.env) {
         },
 
         // OpenVibe.Run (plan T16): a coding task on the person's own machine is a Run job Codes starts for them.
-        run: { url: trim(env.CODES_RUN_URL || neighbour('http://127.0.0.1:4920')) },
+        // sharedPlacement (plan new 269, domain/shared-nodes.js): a task of a person with no machine of their own may be
+        // pinned to one of the shared nodes in CODES_SHARED_NODES. Off by default, and only with the daily free minutes set.
+        run: { url: trim(env.CODES_RUN_URL || neighbour('http://127.0.0.1:4920')), sharedPlacement: bool(env.CODES_SHARED_PLACEMENT) },
+        // A hosted coding job (plan 271): one on OpenVibe's own Run workers, never the person's machine. Off unless the
+        // owner turns it on; every job needs a dollar budget no larger than maxUsd and a time no longer than maxMinutes.
+        hosted: {
+            enabled: bool(env.CODES_HOSTED_JOBS),
+            maxUsd: Math.max(0, Number(env.CODES_HOSTED_MAX_USD) || 2),
+            maxMinutes: Math.max(1, Math.min(90, int(env.CODES_HOSTED_MAX_MINUTES, 30))),
+        },
 
         // GitHub (Codes C4b): the repository search behind the Home picker, and the CI and merge state beside a task's
         // pull request. Read-only, public answers; the token only raises GitHub's limits and is never shown or logged.
@@ -190,6 +199,9 @@ function load(env = process.env) {
         know: { lessons: String(env.CODES_KNOW_LESSONS || env.OPENVIBE_CODES_LESSONS || '').trim() },
         // The task's timeline (stage C2): how many automatic continues one task may have before it needs a person.
         task: { maxContinues: Math.max(0, int(env.CODES_TASK_MAX_CONTINUES, 2)) },
+        // The Memory page's portable import shows a review (one tick per item, conflicts side by side) before
+        // anything is written. Off by default: it needs OpenVibe.AI's import preview.
+        memory: { portableReview: bool(env.CODES_MEMORY_PORTABLE_REVIEW) },
         // The task bridge (plan new 268): owner-scoped tasks a person's own worker claims on a lease. Off unless set.
         // Claims are an HMAC under CODES_TASK_BRIDGE_SECRET (32+ characters), so a retried claim answers the same claims
         // after a restart; switched on without it, every bridge route answers 503.
