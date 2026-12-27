@@ -14,6 +14,7 @@ const STATE_BUCKET = Object.freeze({
     running: 'running',
     succeeded: 'done',
     failed: 'failed',
+    conflict: 'failed',
     cancelled: 'failed',
     expired: 'failed',
 });
@@ -54,9 +55,33 @@ function stepsOf(row) {
     return result.log.filter((line) => line && typeof line === 'object' && line.t === 'tool').length;
 }
 
+// The feed can be more specific without changing codes.task@1 or introducing a sixth bucket.
+// Match a terminal diagnostic, not a prompt, an intermediate tool log or a mention in prose.
+function feedState(row, presented) {
+    const state = presented.state;
+    if (row.outcome === 'stopped' || row.outcome === 'done') return state;
+    let reason;
+    if (row.state === 'failed') {
+        // A failed Run job can retain a preceding attempt's result; only use its own error.
+        reason = presented.error;
+    } else if (row.state === 'succeeded') {
+        // Returning a result exits zero even on harness failure. The presenter defaults a
+        // missing ok field to false; only an explicitly unsuccessful receipt is evidence.
+        const receipt = parse(row.result);
+        if (receipt?.ok === false) reason = receipt.error || receipt.summary;
+    }
+    if (typeof reason !== 'string') return state;
+    const diagnostic = reason.trim().replace(/^run\.job\.failed:\s*/i, '');
+    if (/^merge conflict[.!]?$/i.test(diagnostic)
+        || /^CONFLICT \(content\): Merge conflict in [^\r\n]+$/.test(diagnostic)
+        || /(?:^|\n)Automatic merge failed; fix conflicts and then commit the result\.$/.test(diagnostic)) return 'conflict';
+    return state;
+}
+
 function toItem(row, presented) {
     const result = presented.result || {};
-    const bucket = bucketFor(presented.state);
+    const state = feedState(row, presented);
+    const bucket = bucketFor(state);
     const agent = Array.isArray(result.agents) && result.agents.length ? result.agents.join(', ') : presented.agent;
     const summary = result.summary || presented.error || '';
     return {
@@ -66,7 +91,7 @@ function toItem(row, presented) {
         title: plain(row.prompt || presented.id, 160) || presented.id,
         summary: summary ? plain(summary, 400) : null,
         bucket,
-        state: presented.state,
+        state,
         agent: agent ? plain(agent, 80) : null,
         cost_usd: typeof result.cost_usd === 'number' && Number.isFinite(result.cost_usd) ? result.cost_usd : null,
         steps: stepsOf(row),
