@@ -286,9 +286,17 @@ const asParams = (values) => new URLSearchParams(values);
         console.log('reviewed service sync: opt-in, distinct owner/source, unchecked selection, malformed/stale/disconnected/legacy, cancel, overlapping requests and owner/review drift across a session refresh pass');
 
         // A mounted synthetic page uses the production stylesheet, keyboard and touch, without any external requests.
-        if (process.env.CHROME_BIN) {
-            const { chromium } = require('playwright');
-            const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, args: ['--no-sandbox'] });
+        // Playwright is optional here, as in memory-page-chrome.test.js: without it or Chrome this part says it is skipped.
+        let playwright = null;
+        try { playwright = require('playwright'); } catch {
+            try { playwright = require(process.env.PLAYWRIGHT_MODULE || 'playwright-core'); } catch { playwright = null; }
+        }
+        const chrome = process.env.CHROME_BIN || '/usr/bin/google-chrome';
+        if (process.env.OV_SKIP_BROWSER === '1' || !playwright || !fs.existsSync(chrome)) {
+            console.log('mounted review: skipped (no Playwright or Chrome; set CHROME_BIN and PLAYWRIGHT_MODULE)');
+        } else {
+            const { chromium } = playwright;
+            const browser = await chromium.launch({ executablePath: chrome, args: ['--no-sandbox'] });
             try {
                 for (const width of [390, 1280]) for (const theme of ['light', 'dark']) {
                     const ctx = await browser.newContext({ viewport: { width, height: 900 }, hasTouch: width === 390 });
