@@ -110,7 +110,7 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
     page.use('/workbench', (_req, res, next) => { res.set({ 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex' }); next(); });
     page.get('/workbench', async (req, res) => {
         if (!await guard(req, res)) return;
-        const q = { site: String(req.query.site || ''), author: String(req.query.author || ''), status: STATUS[req.query.status] || req.query.status === 'all' ? String(req.query.status) : 'unfinished', before: req.query.before };
+        const q = { site: String(req.query.site || ''), author: String(req.query.author || ''), status: Object.hasOwn(STATUS, String(req.query.status)) || req.query.status === 'all' ? String(req.query.status) : 'unfinished', before: req.query.before };
         const [l, f] = [await workbench.list({ ...q, status: q.status === 'all' ? undefined : q.status }), await workbench.filters()];
         const pick = (name, label, rows, value) => `<label>${label}<select name="${name}">${rows.map(([v, t]) => `<option value="${esc(v)}"${v === value ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
         const more = l.next ? `<p><a class="c4-button" href="/workbench?${esc(new URLSearchParams({ site: q.site, author: q.author, status: q.status, before: l.next }).toString())}">Older notes</a></p>` : '';

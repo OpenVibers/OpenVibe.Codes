@@ -124,6 +124,76 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             assert.deepStrictEqual(log[0], { actor_name: 'Bob', what: 'deleted', detail: 'The box covers the timeline.' }, 'the log outlives it');
         });
 
+        await check('a picture sent twice at once, or while its note is deleted, leaves no copy in Media that nobody keeps', async () => {
+            const was = t.ctx.workbenchMedia.put;
+            let entered = 0, arrived = null, open = null;
+            const gate = new Promise((r) => { open = r; });
+            t.ctx.workbenchMedia.put = async (o) => { const r = await was(o); entered++; if (arrived) arrived(); await gate; return r; };
+            const until = (n) => new Promise((r) => { arrived = () => { if (entered >= n) r(); }; arrived(); });
+            const put = (note, id) => call(people.bob, 'PUT', `/notes/${note}/pictures/${id}`, { body: WEBP, headers: { 'content-type': 'image/webp' } });
+            try {
+                await call(people.bob, 'PUT', `/notes/${ID(40)}`, { json: { note: NOTE() } });
+                await call(people.bob, 'PUT', `/notes/${ID(41)}`, { json: { note: NOTE() } });
+                const twice = [put(ID(40), 'pic_40000000'), put(ID(40), 'pic_40000000')], late = put(ID(41), 'pic_41000000');
+                await until(3);
+                assert.strictEqual((await call(people.ada, 'DELETE', `/notes/${ID(41)}`)).status, 200);
+                open();
+                assert.deepStrictEqual((await Promise.all(twice)).map((r) => r.status).sort(), [200, 201], 'kept once, and said so once');
+                const l = await late;
+                assert.deepStrictEqual([l.status, l.json().code], [404, 'workbench.not_found'], 'a picture for a note deleted meanwhile is not kept');
+                const rows = await t.ctx.store.db.many('SELECT media_id FROM workbench_pictures');
+                assert.deepStrictEqual([...kept.keys()], rows.map((r) => r.media_id), 'every object in Media is a picture of a note');
+            } finally { t.ctx.workbenchMedia.put = was; open(); }
+        });
+
+        await check('when Media does not take a picture away, the note and the picture stay, and asking again finishes it', async () => {
+            const was = t.ctx.workbenchMedia.remove;
+            let away = true;
+            t.ctx.workbenchMedia.remove = async (id, subject) => { if (away) throw Object.assign(new Error('Media answered HTTP 503'), { status: 503, busy: true }); return await was(id, subject); };
+            const put = (id) => call(people.bob, 'PUT', `/notes/${ID(42)}/pictures/${id}`, { body: WEBP, headers: { 'content-type': 'image/webp' } });
+            try {
+                await call(people.bob, 'PUT', `/notes/${ID(42)}`, { json: { note: NOTE() } });
+                const before = kept.size;
+                await put('pic_42000000'); await put('pic_42000001');
+                const one = await call(people.bob, 'DELETE', `/notes/${ID(42)}/pictures/pic_42000001`);
+                assert.deepStrictEqual([one.status, one.json().code], [503, 'workbench.media']);
+                const all = await call(people.bob, 'DELETE', `/notes/${ID(42)}`);
+                assert.deepStrictEqual([all.status, all.json().code], [503, 'workbench.media'], 'not "deleted" while its pictures are still in Media');
+                assert.strictEqual((await call(people.bob, 'GET', `/notes/${ID(42)}`)).json().pictures.length, 2);
+                away = false;
+                assert.strictEqual((await call(people.bob, 'DELETE', `/notes/${ID(42)}`)).status, 200);
+                assert.strictEqual((await call(people.bob, 'GET', `/notes/${ID(42)}`)).status, 404);
+                assert.strictEqual(kept.size, before, 'nothing of it is left in Media');
+            } finally { t.ctx.workbenchMedia.remove = was; }
+        });
+
+        await check('a picture Media cannot give is a 404 or a 503 that says so, not a 500', async () => {
+            const was = t.ctx.workbenchMedia.bytes;
+            await call(people.bob, 'PUT', `/notes/${ID(43)}`, { json: { note: NOTE() } });
+            await call(people.bob, 'PUT', `/notes/${ID(43)}/pictures/pic_43000000`, { body: WEBP, headers: { 'content-type': 'image/webp' } });
+            try {
+                t.ctx.workbenchMedia.bytes = async () => { throw Object.assign(new Error('that picture is gone'), { status: 404 }); };
+                const gone = await call(people.ada, 'GET', `/notes/${ID(43)}/pictures/pic_43000000`);
+                assert.deepStrictEqual([gone.status, gone.json().code], [404, 'workbench.not_found']);
+                t.ctx.workbenchMedia.bytes = async () => { throw Object.assign(new Error('Media is busy'), { busy: true, retryAfter: 5 }); };
+                const busy = await call(people.ada, 'GET', `/notes/${ID(43)}/pictures/pic_43000000`);
+                assert.deepStrictEqual([busy.status, busy.json().code], [503, 'workbench.media']);
+            } finally { t.ctx.workbenchMedia.bytes = was; }
+        });
+
+        await check('a deleted note is not brought back by a device that sends it late', async () => {
+            await call(people.bob, 'PUT', `/notes/${ID(44)}`, { json: { note: NOTE() } });
+            assert.strictEqual((await call(people.ada, 'DELETE', `/notes/${ID(44)}`)).status, 200);
+            const edit = await call(people.bob, 'PUT', `/notes/${ID(44)}`, { json: { note: NOTE({ want: 'queued while it was deleted' }), revision: 1 } });
+            assert.deepStrictEqual([edit.status, edit.json().code], [410, 'workbench.deleted']);
+            assert.strictEqual((await call(people.bob, 'PUT', `/notes/${ID(44)}`, { json: { note: NOTE() } })).status, 410, 'nor by the first send, retried');
+            assert.ok(!(await call(people.ada, 'GET', '/notes?limit=50')).json().notes.some((n) => n.id === ID(44)));
+        });
+
+        await check('the list page takes any status in its address', async () => {
+            for (const s of ['toString', '__proto__', 'constructor']) assert.strictEqual((await t.get(`/workbench?status=${s}`, { as: people.ada })).status, 200, s);
+        });
+
         await check('a note that is none is refused, and a page\'s text is never more than text', async () => {
             const bad = async (note) => (await call(people.bob, 'PUT', `/notes/${ID(30)}`, { json: { note } })).status;
             assert.deepStrictEqual(await Promise.all([bad({}), bad(NOTE({ page: { url: 'javascript:alert(1)' } })), bad(NOTE({ marks: [{ id: 'm1', n: 1, kind: 'sticker' }] })), bad(NOTE({ marks: Array.from({ length: 61 }, (_, i) => ({ id: `m${i}`, n: i + 1, kind: 'pin' })) })), bad(NOTE({ marks: [{ id: 'm1', n: 1, kind: 'pin' }, { id: 'm1', n: 2, kind: 'pin' }] }))]), [422, 422, 422, 422, 422]);

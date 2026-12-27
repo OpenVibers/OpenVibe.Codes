@@ -84,6 +84,8 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
         return await store.tx(async () => {
             const old = await db.maybe('SELECT * FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
             if (!old) {
+                // Its id was a note somebody deleted: a device that sends it late (a queued change, a retry) does not bring it back.
+                if (await db.maybe("SELECT 1 AS x FROM workbench_log WHERE note_id = $1 AND what = 'deleted' LIMIT 1", [id])) throw fail(410, 'workbench.deleted', 'this note was deleted');
                 await db.exec(`INSERT INTO workbench_notes (id, author, author_name, site, repository, url, title, note, places, created_at, updated_at)
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $10)`, [id, who.subject, who.name, c.site, repositoryOf(c.note.page.url), c.note.page.url, c.title, JSON.stringify(c.note), c.places, at]);
                 await logged(who, id, 'wrote', c.title);
@@ -173,10 +175,21 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
     async function remove(who, id) {
         const row = await found(id);
         if (!mayChange(who, row)) throw fail(403, 'workbench.not_yours', 'only its writer and the owner delete a note');
-        const pictures = await db.many('SELECT media_id, owner FROM workbench_pictures WHERE note_id = $1', [id]);
-        await store.tx(async () => { await db.exec('DELETE FROM workbench_notes WHERE id = $1', [id]); await logged(who, id, 'deleted', row.title); });
-        for (const p of pictures) await media.remove(p.media_id, p.owner).catch((e) => log.warn(`[workbench] a deleted note's picture is still in Media: ${String(e && e.message).slice(0, 120)}`));
-        return { id, deleted: true };
+        // Its pictures leave Media first; a picture Media did not take away keeps the note, so asking again finishes it. The
+        // note goes in the same transaction that sees it has no picture left, and a picture kept meanwhile waits for that
+        // lock (addPicture), so none is left behind in Media.
+        for (let round = 0; ; round++) {
+            const gone = await store.tx(async () => {
+                if (!await db.maybe('SELECT id FROM workbench_notes WHERE id = $1 FOR UPDATE', [id])) return true;
+                if (await db.maybe('SELECT id FROM workbench_pictures WHERE note_id = $1 LIMIT 1', [id])) return false;
+                await db.exec('DELETE FROM workbench_notes WHERE id = $1', [id]);
+                await logged(who, id, 'deleted', row.title);
+                return true;
+            });
+            if (gone) return { id, deleted: true };
+            if (round >= 3) throw fail(503, 'workbench.media', 'the note\'s pictures could not be taken away now; try again in a moment');
+            for (const p of await db.many('SELECT id, media_id, owner FROM workbench_pictures WHERE note_id = $1', [id])) await dropPicture(p, 'the note was not deleted');
+        }
     }
 
     const TYPES = { 'image/webp': (b) => b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP', 'image/png': (b) => b.subarray(0, 8).toString('hex') === '89504e470d0a1a0a', 'image/jpeg': (b) => b.subarray(0, 3).toString('hex') === 'ffd8ff' };
@@ -191,21 +204,50 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
         if (Number(have.n) >= MAX.pictures) throw fail(422, 'workbench.pictures', `a note holds up to ${MAX.pictures} pictures`);
         let put;
         try { put = await media.put({ bytes, mime, name: `${pictureId}.${mime.slice(6)}`, kind: 'screenshot', subject: row.author }); } catch (e) { log.warn(`[workbench] picture not kept: ${String(e && e.message).slice(0, 160)}`); throw fail(503, 'workbench.media', 'the picture could not be kept now; it is still on your device'); }
-        await db.exec('INSERT INTO workbench_pictures (id, note_id, media_id, owner, name, mime, bytes, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING', [pictureId, id, put.id, row.author, line(name, 80) || 'Picture', mime, bytes.length, now()]);
-        return { id: pictureId, created: true };
+        // Looked at again now that Media has it: the note may be deleted meanwhile, or the same picture kept by a request
+        // sent twice (a retry after a timeout). Then this copy leaves Media again and is never a second, unseen one.
+        let created;
+        try {
+            created = await store.tx(async () => {
+                if (!await db.maybe('SELECT id FROM workbench_notes WHERE id = $1 FOR UPDATE', [id])) throw fail(404, 'workbench.not_found', 'there is no such note');
+                const twin = await db.maybe('SELECT note_id FROM workbench_pictures WHERE id = $1', [pictureId]);
+                if (twin) { if (twin.note_id !== id) throw fail(409, 'workbench.picture', 'that picture belongs to another note'); return false; }
+                const have2 = await db.one('SELECT count(*) AS n FROM workbench_pictures WHERE note_id = $1', [id]);
+                if (Number(have2.n) >= MAX.pictures) throw fail(422, 'workbench.pictures', `a note holds up to ${MAX.pictures} pictures`);
+                const r = await db.maybe('INSERT INTO workbench_pictures (id, note_id, media_id, owner, name, mime, bytes, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING RETURNING id', [pictureId, id, put.id, row.author, line(name, 80) || 'Picture', mime, bytes.length, now()]);
+                if (!r) throw fail(409, 'workbench.picture', 'that picture is being kept by another request; send it again');
+                return true;
+            });
+        } catch (e) { await dropPicture({ media_id: put.id, owner: row.author }, 'a copy nobody keeps').catch(() => {}); throw e; }
+        if (!created) await dropPicture({ media_id: put.id, owner: row.author }, 'a copy nobody keeps').catch(() => {});
+        return { id: pictureId, created };
+    }
+    /** The object leaves Media, then its row; a row is only given up once Media no longer holds the bytes. */
+    async function dropPicture(p, why) {
+        try { await media.remove(p.media_id, p.owner); } catch (e) {
+            if (!(e && (e.status === 404 || e.status === 410))) {
+                log.warn(`[workbench] a picture is still in Media (${why}): ${String(e && e.message).slice(0, 120)}`);
+                throw fail(503, 'workbench.media', 'the picture could not be taken away now; try again in a moment');
+            }
+        }
+        if (p.id) await db.exec('DELETE FROM workbench_pictures WHERE id = $1', [p.id]);
     }
     async function removePicture(who, id, pictureId) {
         const row = await found(id);
         if (!mayChange(who, row)) throw fail(403, 'workbench.not_yours', 'only its writer and the owner take a picture away');
-        const p = PICTURE.test(String(pictureId)) ? await db.maybe('DELETE FROM workbench_pictures WHERE id = $1 AND note_id = $2 RETURNING media_id, owner', [pictureId, id]) : null;
-        if (p) await media.remove(p.media_id, p.owner).catch((e) => log.warn(`[workbench] a removed picture is still in Media: ${String(e && e.message).slice(0, 120)}`));
+        const p = PICTURE.test(String(pictureId)) ? await db.maybe('SELECT id, media_id, owner FROM workbench_pictures WHERE id = $1 AND note_id = $2', [pictureId, id]) : null;
+        if (p) await dropPicture(p, 'it was not taken away');
         return { id: pictureId, deleted: true };
     }
     /** The bytes, through Codes: a staff member's page never gets an address that works for somebody else. */
     async function picture(id, pictureId) {
         const p = ID.test(String(id)) && PICTURE.test(String(pictureId)) ? await db.maybe('SELECT * FROM workbench_pictures WHERE id = $1 AND note_id = $2', [pictureId, id]) : null;
         if (!p) throw fail(404, 'workbench.not_found', 'there is no such picture');
-        return { mime: p.mime, bytes: await media.bytes(p.media_id, p.owner) };
+        try { return { mime: p.mime, bytes: await media.bytes(p.media_id, p.owner) }; } catch (e) {
+            if (e && (e.status === 404 || e.status === 410)) throw fail(404, 'workbench.not_found', 'that picture is gone');
+            log.warn(`[workbench] a picture could not be read from Media: ${String(e && e.message).slice(0, 120)}`);
+            throw fail(503, 'workbench.media', 'the picture cannot be shown now; try again in a moment');
+        }
     }
 
     return { save, list, filters, read, same, comment, setStatus, remove, addPicture, removePicture, picture };
