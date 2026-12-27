@@ -13,7 +13,7 @@
  *   POST   /api/v1/workbench/notes/:id/status           { status: 'done' | 'open' }
  *   POST   /api/v1/workbench/notes/:id/comments         { text }
  *   PUT    /api/v1/workbench/notes/:id/pictures/:pic    the file itself; ?name=
- *   GET    /api/v1/workbench/notes/:id/pictures/:pic    the file itself
+ *   GET, DELETE …/pictures/:pic                         the file itself; gone for good
  *   GET    /workbench, /workbench/:id                          the pages; POST /workbench/:id for a comment or its status
  *
  * One guard stands before every route. It takes the Companion's token (its own issuer, the scope `workbench`; it carries
@@ -90,6 +90,7 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         const r = await workbench.addPicture(req.staff, req.params.id, req.params.pic, { bytes: Buffer.isBuffer(req.body) ? req.body : null, mime: String(req.get('content-type') || '').split(';')[0].trim(), name: req.query.name });
         res.status(r.created ? 201 : 200).json(r);
     }));
+    api.delete('/workbench/notes/:id/pictures/:pic', run(async (req, res) => res.json(await workbench.removePicture(req.staff, req.params.id, req.params.pic))));
     api.get('/workbench/notes/:id/pictures/:pic', run(async (req, res) => {
         const p = await workbench.picture(req.params.id, req.params.pic);
         res.set({ 'Content-Type': p.mime, 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'inline', 'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Security-Policy': "default-src 'none'; sandbox" }).send(p.bytes);

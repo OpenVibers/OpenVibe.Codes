@@ -194,6 +194,13 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
         await db.exec('INSERT INTO workbench_pictures (id, note_id, media_id, owner, name, mime, bytes, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING', [pictureId, id, put.id, row.author, line(name, 80) || 'Picture', mime, bytes.length, now()]);
         return { id: pictureId, created: true };
     }
+    async function removePicture(who, id, pictureId) {
+        const row = await found(id);
+        if (!mayChange(who, row)) throw fail(403, 'workbench.not_yours', 'only its writer and the owner take a picture away');
+        const p = PICTURE.test(String(pictureId)) ? await db.maybe('DELETE FROM workbench_pictures WHERE id = $1 AND note_id = $2 RETURNING media_id, owner', [pictureId, id]) : null;
+        if (p) await media.remove(p.media_id, p.owner).catch((e) => log.warn(`[workbench] a removed picture is still in Media: ${String(e && e.message).slice(0, 120)}`));
+        return { id: pictureId, deleted: true };
+    }
     /** The bytes, through Codes: a staff member's page never gets an address that works for somebody else. */
     async function picture(id, pictureId) {
         const p = ID.test(String(id)) && PICTURE.test(String(pictureId)) ? await db.maybe('SELECT * FROM workbench_pictures WHERE id = $1 AND note_id = $2', [pictureId, id]) : null;
@@ -201,7 +208,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
         return { mime: p.mime, bytes: await media.bytes(p.media_id, p.owner) };
     }
 
-    return { save, list, filters, read, same, comment, setStatus, remove, addPicture, picture };
+    return { save, list, filters, read, same, comment, setStatus, remove, addPicture, removePicture, picture };
 }
 
 /** A tree with its keys in order: jsonb gives them back in its own. */

@@ -23,7 +23,7 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
     Object.assign(t.ctx.workbenchMedia, { put: async ({ bytes, subject }) => { if (refuse) throw new Error('away'); const id = `med_${kept.size}`; kept.set(id, { bytes, subject }); return { id }; }, bytes: async (id, subject) => { assert.strictEqual(kept.get(id).subject, subject); return kept.get(id).bytes; }, remove: async (id) => { kept.delete(id); } });
     const token = (u, scope = 'dock workbench') => t.network.dockToken(u, { scope });
     const call = (u, method, path, o = {}) => t.get(`/api/v1/workbench${path}`, { method, bearer: typeof u === 'string' ? u : token(u), ...o });
-    const EVERY = [['GET', '/me'], ['GET', '/notes'], ['GET', '/filters'], ['POST', '/same'], ['GET', `/notes/${ID(1)}`], ['PUT', `/notes/${ID(1)}`], ['DELETE', `/notes/${ID(1)}`], ['POST', `/notes/${ID(1)}/status`], ['POST', `/notes/${ID(1)}/comments`], ['PUT', `/notes/${ID(1)}/pictures/pic_12345678`], ['GET', `/notes/${ID(1)}/pictures/pic_12345678`]];
+    const EVERY = [['GET', '/me'], ['GET', '/notes'], ['GET', '/filters'], ['POST', '/same'], ['GET', `/notes/${ID(1)}`], ['PUT', `/notes/${ID(1)}`], ['DELETE', `/notes/${ID(1)}`], ['POST', `/notes/${ID(1)}/status`], ['POST', `/notes/${ID(1)}/comments`], ['PUT', `/notes/${ID(1)}/pictures/pic_12345678`], ['GET', `/notes/${ID(1)}/pictures/pic_12345678`], ['DELETE', `/notes/${ID(1)}/pictures/pic_12345678`]];
     const all = (fn) => Promise.all(EVERY.map(fn));
 
     try {
@@ -116,6 +116,7 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             assert.deepStrictEqual([got.status, got.headers.get('content-type'), got.headers.get('x-content-type-options'), got.buffer.equals(WEBP)], [200, 'image/webp', 'nosniff', true]);
             assert.strictEqual((await call(people.ada, 'GET', `/notes/${ID(2)}/pictures/pic_12345678`)).status, 404, 'only through its own note');
             assert.ok(!(await call(people.ada, 'GET', `/notes/${ID(1)}`)).text.includes('med_'), 'no address of it leaves Codes');
+            assert.strictEqual((await put(people.bob, WEBP, 'image/webp', 'pic_42345678')).status, 201); assert.strictEqual((await call(people.bob, 'DELETE', `/notes/${ID(1)}/pictures/pic_42345678`)).status, 200); assert.strictEqual(kept.size, 1, 'one picture taken away, the other stays');
             refuse = true; assert.strictEqual((await put(people.bob, WEBP, 'image/webp', 'pic_32345678')).status, 503); refuse = false;
             assert.strictEqual((await call(people.bob, 'DELETE', `/notes/${ID(1)}`)).status, 200); assert.strictEqual(kept.size, 0);
             assert.strictEqual((await call(people.bob, 'GET', `/notes/${ID(1)}`)).status, 404);
