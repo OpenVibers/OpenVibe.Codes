@@ -746,10 +746,13 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                             state: 'waiting', session: used.session, model: used.model, machine: machineOf(next.job),
                             started_at: updated.started_at || null,
                         });
-                        // The turn's job still finished on the machine: it is the machine's last job for this agent.
+                        // The turn's job still finished on the machine: it is the machine's last job for the agent
+                        // that ran the turn, which failover may have made another than the attempt's lead agent. Read
+                        // from this job's own result: the row's may still be the turn before's when this one sent none.
                         await attemptStore.noteLastJob({
-                            ...waiting, state: ATTEMPT_STATE[state] || 'failed', finished_at: updated.finished_at || store.iso(),
-                        });
+                            ...waiting, agent: await turnAgentOf(current, current.job_id, result), job_id: current.job_id,
+                            state: ATTEMPT_STATE[state] || 'failed', finished_at: updated.finished_at || store.iso(),
+                        }, { turn: true });
                     } else {
                         let why = reasonOf(state, updated.error);
                         const interrupted = workerRestarted(state, updated.error, updated.started_at, next.result);
@@ -1771,6 +1774,14 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
      * the job, nothing is written and { error, retry: true } is returned, so the caller can try again; Run no longer
      * having the job (404) or it having ended already (409) counts as cancelled.
      */
+    /** The agent that ran a conductor's turn (its job `jobId`), from the job's own result and the turn's row. */
+    async function turnAgentOf(task, jobId, result) {
+        const turn = jobId
+            ? await db.maybe('SELECT agent FROM codes_conductor_messages WHERE task_id = $1 AND job_id = $2 ORDER BY n DESC LIMIT 1', [task.id, jobId])
+            : null;
+        return require('./conductor').turnAgent(result, turn, task);
+    }
+
     async function stopTask(row, { confirmCancel = false } = {}) {
         if (!row || !row.id) return { error: 'no such task' };
         // A benchmark task stopped on purpose stops its matrix: the cells still waiting for a slot are withdrawn first,
@@ -1806,12 +1817,24 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
                     finished_at = COALESCE(finished_at, $3::timestamptz), updated_at = $4 WHERE id = $1 RETURNING *`,
                 [row.id, 'the task was stopped on purpose', store.iso(), store.now()]);
             await taskOutbox.emitTask(updated, current.state);
-            return { row: updated };
+            // A conductor's turn that was still live when it was stopped (an idle conductor has none: its last turn
+            // already ended, and that ending stays its machine's last job).
+            const turnJob = current.kind === 'conductor' && current.job_id && !TERMINAL.has(current.state) ? current.job_id : null;
+            return { row: updated, turnJob };
         });
         if (stopped.error) return stopped;
         // Do not invert the binding -> task lock order while writing the local Stop above.
         if (prBindings?.stopWake) await prBindings.stopWake(row.id);
-        if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
+        const stoppedAt = store.iso();
+        if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: stoppedAt });
+        // The stopped turn is its machine's last job for the agent that ran it, even when Run's cancelled event never
+        // comes (end() records nothing for a conductor's attempt: its lead agent need not be the turn's).
+        if (running && stopped.turnJob) {
+            await attemptStore.noteLastJob({
+                ...running, agent: await turnAgentOf(stopped.row, stopped.turnJob, null), job_id: stopped.turnJob,
+                state: 'stopped', finished_at: stoppedAt,
+            }, { turn: true });
+        }
         return { row: stopped.row, attempt: running || null };
     }
 

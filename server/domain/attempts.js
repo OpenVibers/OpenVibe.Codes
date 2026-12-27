@@ -18,7 +18,7 @@
  *     create({ task, …, followUpOf })  one attempt; the same followUpOf answers the same attempt (the fence)
  *     bind(id, { job_id, state })     the Run job of an attempt
  *     end(id, { state, reason, … })   an attempt ended: its state, its reason, its cost
- *     noteLastJob(attempt)            its machine's last finished job for its agent (best-effort)
+ *     noteLastJob(attempt, { turn })  its machine's last finished job for its agent (best-effort; a conductor: turns only)
  *     decide({ task, attempts, ending, result })  the engine's decision, as a plan
  *     present(attempt)                the attempt as the API shows it
  */
@@ -194,16 +194,21 @@ function createAttempts({ store, config = {}, log = console, harnesses = null })
 
     /**
      * The last finished job on the attempt's machine for its agent (codes_machine_last_jobs): what Ready says ran
-     * there. A conductor's turn ends here too, though its attempt waits for the next message. Best-effort: it runs in
-     * its own savepoint, so a failed write is a log line and never undoes or fails the attempt's own ending. The task
-     * row is read FOR SHARE, so an account deletion either goes first (no task, no row) or erases this row after it.
+     * there. Best-effort: it runs in its own savepoint, so a failed write is a log line and never undoes or fails the
+     * attempt's own ending. The task row is read FOR SHARE, so an account deletion either goes first (no task, no row)
+     * or erases this row after it.
+     *
+     * A conductor's last jobs are its turns, never its attempt: the one attempt carries the conductor's lead agent while
+     * each turn may run on another (failover), and its end (a Stop, often while idle) is no job's end. So only a turn
+     * (`turn: true`, with the agent that ran it) is recorded for a conductor; its attempt's end() records nothing.
      */
-    async function noteLastJob(row) {
+    async function noteLastJob(row, { turn = false } = {}) {
         if (!row || !row.machine || !row.agent || !row.finished_at || !row.task_id) return false;
         try {
             return await store.tx(async () => {
-                const task = await db.maybe('SELECT subject FROM run_tasks WHERE id = $1 FOR SHARE', [row.task_id]);
+                const task = await db.maybe('SELECT subject, kind FROM run_tasks WHERE id = $1 FOR SHARE', [row.task_id]);
                 if (!task || !task.subject) return false;
+                if (task.kind === 'conductor' && !turn) return false;
                 await db.exec(
                     `INSERT INTO codes_machine_last_jobs (subject, machine, agent, task_id, job_id, state, finished_at, updated_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, now())
