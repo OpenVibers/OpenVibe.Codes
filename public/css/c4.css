@@ -111,6 +111,7 @@
 .c4-checks{display:grid;gap:10px;margin-top:10px}
 .c4-check{display:flex;align-items:flex-start;gap:10px;border:1px solid var(--c4-line);border-radius:10px;padding:12px;cursor:pointer;min-height:64px}
 .c4-check input{margin-top:3px;accent-color:var(--c4-accent);flex:none;width:18px;height:18px;min-height:0}
+.c4-service-review .c4-check{border:0;border-bottom:1px solid var(--c4-line);border-radius:0;padding-inline:0}.c4-service-review .c4-check>span{min-width:0;overflow-wrap:anywhere;color:var(--c4-ink);font-size:14px}.c4-service-review .c4-actions{flex-wrap:wrap}
 .c4-check span{display:grid;gap:4px}.c4-check small{color:var(--c4-muted);font-size:12px;line-height:1.4}
 .c4-subhead{font-size:13px;margin:18px 0 0;color:var(--c4-ink)}
 .c4-hint{margin:8px 0 0;font-size:12px;color:var(--c4-muted);line-height:1.5}

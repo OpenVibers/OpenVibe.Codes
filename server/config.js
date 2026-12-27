@@ -201,7 +201,8 @@ function load(env = process.env) {
         task: { maxContinues: Math.max(0, int(env.CODES_TASK_MAX_CONTINUES, 2)) },
         // The Memory page's portable import shows a review (one tick per item, conflicts side by side) before
         // anything is written. Off by default: it needs OpenVibe.AI's import preview.
-        memory: { portableReview: bool(env.CODES_MEMORY_PORTABLE_REVIEW) },
+        memory: { portableReview: bool(env.CODES_MEMORY_PORTABLE_REVIEW),
+            reviewedServiceSync: bool(env.CODES_MEMORY_REVIEWED_SERVICE_SYNC) },
         // The task bridge (plan new 268): owner-scoped tasks a person's own worker claims on a lease. Off unless set.
         // Claims are an HMAC under CODES_TASK_BRIDGE_SECRET (32+ characters), so a retried claim answers the same claims
         // after a restart; switched on without it, every bridge route answers 503.
