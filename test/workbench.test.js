@@ -206,6 +206,15 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             assert.strictEqual((await t.get(`/workbench/${ID(2)}`, { as: people.ada, form: { do: 'comment', text: 'From my phone' }, headers: { origin: 'https://openvibe.codes' } })).status, 303);
             assert.strictEqual((await call(people.bob, 'GET', `/notes/${ID(2)}`)).json().comments.pop().text, 'From my phone');
         });
+        await check('an account that is deleted takes its notes, comments and pictures along; the history keeps no name', async () => {
+            const db = t.ctx.store.db, mail = require('../server/account-data').create({ db, log: { log() {}, warn() {}, error() {} } });
+            assert.strictEqual((await call(people.bob, 'POST', `/notes/${ID(2)}/comments`, { json: { text: 'Bob was here' } })).status, 201);
+            const before = Number((await db.one('SELECT count(*) AS n FROM workbench_log')).n);
+            await mail.erase([people.bob.subject]);
+            const left = await db.one("SELECT (SELECT count(*) FROM workbench_notes WHERE author = $1) + (SELECT count(*) FROM workbench_comments WHERE author = $1) + (SELECT count(*) FROM workbench_log WHERE actor = $1 OR actor_name = 'Bob') AS n", [people.bob.subject]);
+            assert.strictEqual(Number(left.n), 0); assert.strictEqual(Number((await db.one('SELECT count(*) AS n FROM workbench_log')).n), before, 'what happened is still there');
+            assert.strictEqual((await call(people.ada, 'GET', `/notes/${ID(2)}`)).status, 200, "somebody else's note stays");
+        });
     } finally { await t.close(); }
 
     await check('the staff list is Network\'s, kept for seconds, and never an old one when Network is away', async () => {

@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS workbench_comments_of_note ON workbench_comments (not
 CREATE TABLE IF NOT EXISTS workbench_log (
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     at         bigint NOT NULL,
-    actor      text COLLATE "C" NOT NULL,
+    actor      text COLLATE "C",   -- empty once that account is deleted
     actor_name text NOT NULL,
     note_id    text COLLATE "C",
     what       text COLLATE "C" NOT NULL,
