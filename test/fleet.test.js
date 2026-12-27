@@ -341,6 +341,21 @@ const answer = (doc) => ({ ok: true, status: 200, json: async () => doc });
             assert.equal(laptop.agents.find((a) => a.agent === 'codex').last_job.task_id, 'tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2B2', 'other agents keep theirs');
         });
 
+        await check('a start that never reached the machine (no Run job) is not its last job', async () => {
+            const attempts = createAttempts({ store, harnesses: { get: () => null } });
+            const task = 'tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2F6';
+            await store.db.exec(`INSERT INTO run_tasks (id, subject, project_id, repo, prompt, agent, state, machine, created_at, updated_at)
+                VALUES ($1, $2, 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1', 'https://github.com/a/b', 'fix it', 'codex', 'queued', 'dev_ada_laptop', 1, 2)`, [task, SUBJECT]);
+            await store.db.exec(`INSERT INTO codes_attempts (id, task_id, n, agent, machine, state)
+                VALUES ('att_F6', $1, 1, 'codex', 'dev_ada_laptop', 'queued')`, [task]);
+            const before = await store.db.one("SELECT * FROM codes_machine_last_jobs WHERE subject = $1 AND machine = 'dev_ada_laptop' AND agent = 'codex'", [SUBJECT]);
+            // As run-tasks does when Run refuses the submit: the attempt fails at once, with no job.
+            const row = await attempts.end('att_F6', { state: 'failed', reason: 'refused', finished_at: '2026-10-30T12:30:00Z' });
+            assert.equal(row.state, 'failed', 'the attempt itself still ends');
+            const after = await store.db.one("SELECT * FROM codes_machine_last_jobs WHERE subject = $1 AND machine = 'dev_ada_laptop' AND agent = 'codex'", [SUBJECT]);
+            assert.deepStrictEqual(after, before, 'the job that really ran stays the last one');
+        });
+
         await check('Ready says the last job when the agent is nearly at its limit too', async () => {
             const last_job = { task_id: 'tsk_x', job_id: null, state: 'failed', finished_at: '2026-10-30T11:45:00.000Z' };
             const r = readiness([

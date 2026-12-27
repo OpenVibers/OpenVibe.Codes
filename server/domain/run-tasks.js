@@ -707,12 +707,17 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             if (TERMINAL.has(current.state) && current.state !== state) return current;
             const changed = current.state !== state;
             const startedAt = next.startedAt || (next.job && next.job.timings && next.job.timings.started_at) || null;
-            const finishedAt = next.finishedAt || (next.job && next.job.timings && next.job.timings.finished_at) || (TERMINAL.has(state) ? store.iso() : null);
+            // Codes dates an ending it learns of without Run's time only once: a repeat of the same ending (the stream
+            // and the signed event, a redelivery, Run's cancelled receipt after a Stop) keeps the time already written.
+            const finishedAt = next.finishedAt || (next.job && next.job.timings && next.job.timings.finished_at) || (TERMINAL.has(state) && changed ? store.iso() : null);
             const result = next.result === undefined ? null : next.result;
             const error = next.error === undefined ? null : next.error;
+            // A conductor's row carries the turn before's result into the next turn. A turn whose job ends without a
+            // result of its own must not keep it: onTurnEnd reads the row as this turn's (its agent, session, summary).
+            const dropResult = current.kind === 'conductor' && changed && TERMINAL.has(state) && result == null;
             const updated = await db.one(
                 `UPDATE run_tasks SET state = $2,
-                    result = COALESCE($3::jsonb, result),
+                    result = CASE WHEN $10 THEN NULL ELSE COALESCE($3::jsonb, result) END,
                     error = COALESCE($4, error),
                     started_at = COALESCE($5::timestamptz, started_at),
                     finished_at = COALESCE($6::timestamptz, finished_at),
@@ -720,7 +725,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                     model_plan = COALESCE($8::jsonb, model_plan),
                     role_runs = COALESCE($9::jsonb, role_runs)
                  WHERE id = $1 RETURNING *`,
-                [current.id, state, result == null ? null : JSON.stringify(result), error, startedAt, finishedAt, store.now(), result?.model_plan ? JSON.stringify(result.model_plan) : null, result?.role_runs ? JSON.stringify(result.role_runs) : null],
+                [current.id, state, result == null ? null : JSON.stringify(result), error, startedAt, finishedAt, store.now(), result?.model_plan ? JSON.stringify(result.model_plan) : null, result?.role_runs ? JSON.stringify(result.role_runs) : null, dropResult],
             );
             if (changed) {
                 await taskOutbox.emitTask(updated, current.state);
@@ -742,17 +747,22 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                     // A conductor's attempt outlives every turn: the same session is resumed by the next message, so
                     // its end is not the attempt's end — it waits for the person.
                     if (current.kind === 'conductor') {
+                        // A stopped conductor's attempt has ended for good: Run's late receipt never sets it waiting.
                         const waiting = await attemptStore.bind(attempt.id, {
-                            state: 'waiting', session: used.session, model: used.model, machine: machineOf(next.job),
+                            state: ENDED.has(attempt.state) ? null : 'waiting', session: used.session, model: used.model, machine: machineOf(next.job),
                             started_at: updated.started_at || null,
                         });
                         // The turn's job still finished on the machine: it is the machine's last job for the agent
                         // that ran the turn, which failover may have made another than the attempt's lead agent. Read
                         // from this job's own result: the row's may still be the turn before's when this one sent none.
-                        await attemptStore.noteLastJob({
-                            ...waiting, agent: await turnAgentOf(current, current.job_id, result), job_id: current.job_id,
-                            state: ATTEMPT_STATE[state] || 'failed', finished_at: updated.finished_at || store.iso(),
-                        }, { turn: true });
+                        // Only the first word of an ending is the job's end: a repeat of it (a second observer, Run's
+                        // receipt after a Stop that already recorded it) is no new job and writes nothing.
+                        if (changed) {
+                            await attemptStore.noteLastJob({
+                                ...waiting, agent: await turnAgentOf(current, current.job_id, result), job_id: current.job_id,
+                                state: ATTEMPT_STATE[state] || 'failed', finished_at: updated.finished_at || store.iso(),
+                            }, { turn: true });
+                        }
                     } else {
                         let why = reasonOf(state, updated.error);
                         const interrupted = workerRestarted(state, updated.error, updated.started_at, next.result);
@@ -1807,6 +1817,9 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
                 for (const late of (await benchLive(row)).values()) if (!benchBefore.has(late.id) && late.job_id) await stopTask(late);
             }
         }
+        // One time for the stop: the task's end, its attempt's and the machine's last job are the same moment, so Run's
+        // late cancelled receipt (which keeps the task's time) re-dates none of them.
+        const stoppedAt = store.iso();
         const stopped = await store.tx(async () => {
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
             if (!current) return { error: 'no such task' };
@@ -1815,7 +1828,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
                 `UPDATE run_tasks SET state = 'cancelled', outcome = 'stopped', outcome_note = $2,
                     end_state = CASE WHEN goal IS NOT NULL THEN 'dropped' ELSE end_state END,
                     finished_at = COALESCE(finished_at, $3::timestamptz), updated_at = $4 WHERE id = $1 RETURNING *`,
-                [row.id, 'the task was stopped on purpose', store.iso(), store.now()]);
+                [row.id, 'the task was stopped on purpose', stoppedAt, store.now()]);
             await taskOutbox.emitTask(updated, current.state);
             // A conductor's turn that was still live when it was stopped (an idle conductor has none: its last turn
             // already ended, and that ending stays its machine's last job).
@@ -1825,7 +1838,6 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         if (stopped.error) return stopped;
         // Do not invert the binding -> task lock order while writing the local Stop above.
         if (prBindings?.stopWake) await prBindings.stopWake(row.id);
-        const stoppedAt = store.iso();
         if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: stoppedAt });
         // The stopped turn is its machine's last job for the agent that ran it, even when Run's cancelled event never
         // comes (end() records nothing for a conductor's attempt: its lead agent need not be the turn's).

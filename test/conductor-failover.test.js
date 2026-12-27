@@ -248,13 +248,27 @@ const HOUR = 3600_000;
             const r = await rowOf(id);
             const codexJob = r.job_id;
             // The machine went away: Run says failed and sends no result, so the row still holds Claude Code's.
-            const updated = await t.ctx.tasks.applyEvent(r, { state: 'failed', job: { id: codexJob, state: 'failed' }, error: 'the machine went away' });
-            await t.ctx.tasks.afterEnd(updated.id);
+            const failed = async () => {
+                const updated = await t.ctx.tasks.applyEvent(await rowOf(id), { state: 'failed', job: { id: codexJob, state: 'failed' }, error: 'the machine went away' });
+                await t.ctx.tasks.afterEnd(updated.id);
+            };
+            await failed();
             const last = await lastJobs();
             assert.strictEqual(last.codex.job_id, codexJob);
             assert.strictEqual(last.codex.state, 'failed');
             assert.strictEqual(last['claude-code'].job_id, claudeJob, 'Claude Code\'s finished turn is not overwritten by Codex\'s failure');
             assert.strictEqual(last['claude-code'].state, 'done');
+            const turn = (await messagesOf(id))[1];
+            assert.strictEqual(turn.job_id, codexJob);
+            assert.strictEqual(turn.agent, 'codex', 'the turn keeps the agent it ran on: its job sent no result naming another');
+            assert.doesNotMatch(String(turn.switch_note || ''), /instead of/, 'no "your machine ran Claude Code instead" for a job that said nothing');
+            assert.strictEqual(turn.session, null, 'nor Claude Code\'s session filed under Codex');
+            // The stream and the signed event both observe the same ending, a minute apart: the second changes nothing.
+            const realNow = Date.now;
+            Date.now = () => realNow() + 60_000;
+            try { await failed(); } finally { Date.now = realNow; }
+            assert.deepStrictEqual(await lastJobs(), last, 'the second observation neither relabels nor re-dates a last job');
+            assert.strictEqual((await messagesOf(id))[1].agent, 'codex');
         });
 
         await check('stopping a running turn: the agent that runs it has it as its last job, stopped; the lead agent\'s stays', async () => {
@@ -273,15 +287,52 @@ const HOUR = 3600_000;
             assert.strictEqual(last.codex.task_id, id);
             assert.strictEqual(last.codex.state, 'stopped');
             assert.deepStrictEqual(last['claude-code'], before['claude-code'], 'Claude Code ran nothing here');
-            // Run's cancelled event late, then twice, then a "succeeded" that lost the race with the stop.
+            // Run's cancelled event late (no timings, the clock moved on), then twice, then a "succeeded" that lost
+            // the race with the stop.
             const late = async (state, result) => t.ctx.tasks.applyEvent(await rowOf(id), { state, job: { id: turnJob, state, ...(result ? { result } : {}) }, error: null });
-            await late('cancelled');
-            await late('cancelled');
-            await late('succeeded', { ok: true, summary: 'late', log: [{ t: 'agent', agent: 'claude-code', session: 'sess_late' }] });
+            const stoppedAt = (await rowOf(id)).finished_at;
+            const realNow = Date.now;
+            Date.now = () => realNow() + 120_000;
+            try {
+                await late('cancelled');
+                await late('cancelled');
+                await late('succeeded', { ok: true, summary: 'late', log: [{ t: 'agent', agent: 'claude-code', session: 'sess_late' }] });
+            } finally { Date.now = realNow; }
             const after = await lastJobs();
-            assert.strictEqual(after.codex.job_id, turnJob);
-            assert.strictEqual(after.codex.state, 'stopped', 'a late finish never revives the stopped turn');
+            assert.deepStrictEqual(after.codex, last.codex, 'a late receipt neither revives nor re-dates the stopped turn');
             assert.deepStrictEqual(after['claude-code'], before['claude-code'], 'nor writes it under the lead agent');
+            assert.strictEqual(new Date((await rowOf(id)).finished_at).toISOString(), new Date(stoppedAt).toISOString(), 'the task keeps the time it was stopped');
+            const attempt = await db.one('SELECT state FROM codes_attempts WHERE task_id = $1', [id]);
+            assert.strictEqual(attempt.state, 'stopped', 'nor waits again for a message: the stop is final');
+        });
+
+        await check('a late cancelled receipt of a stopped turn never displaces a newer job on the same machine and agent', async () => {
+            report(95, 30);
+            await refresh();
+            const a = (await post('/api/v1/conductor', { folder: '/home/ada/late-a', machine: NODE, model: 'opus', safety: 'ask' })).json().task.id;
+            assert.strictEqual(calls.at(-1).args.agent, 'codex');
+            const aJob = (await rowOf(a)).job_id;
+            const realNow = Date.now;
+            try {
+                // Later than anything before it in this file: the stop is Codex's last job.
+                Date.now = () => realNow() + 10 * 60_000;
+                assert.strictEqual((await post(`/api/v1/conductor/${a}/stop`, {})).status, 200);
+                assert.strictEqual((await lastJobs()).codex.job_id, aJob);
+                // A minute later another conductor's Codex turn finishes on the machine: it is Codex's last job.
+                Date.now = () => realNow() + 11 * 60_000;
+                const b = (await post('/api/v1/conductor', { folder: '/home/ada/late-b', machine: NODE, model: 'opus', safety: 'ask' })).json().task.id;
+                assert.strictEqual(calls.at(-1).args.agent, 'codex');
+                const bJob = (await rowOf(b)).job_id;
+                await endTurn(b, { agent: 'codex', session: 'thr_late_b' });
+                const newer = await lastJobs();
+                assert.strictEqual(newer.codex.job_id, bJob);
+                // Two minutes later Run's cancelled receipt for the stopped turn arrives, without timings, twice.
+                Date.now = () => realNow() + 12 * 60_000;
+                const receipt = async () => t.ctx.tasks.applyEvent(await rowOf(a), { state: 'cancelled', job: { id: aJob, state: 'cancelled' }, error: null });
+                await receipt();
+                await receipt();
+                assert.deepStrictEqual(await lastJobs(), newer, 'the newer job stays the last one');
+            } finally { Date.now = realNow; }
         });
     } finally {
         await t.close();

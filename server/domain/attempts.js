@@ -203,7 +203,8 @@ function createAttempts({ store, config = {}, log = console, harnesses = null })
      * (`turn: true`, with the agent that ran it) is recorded for a conductor; its attempt's end() records nothing.
      */
     async function noteLastJob(row, { turn = false } = {}) {
-        if (!row || !row.machine || !row.agent || !row.finished_at || !row.task_id) return false;
+        // No Run job, no job on the machine: a start Run refused (or one stopped before it was sent) ran nothing there.
+        if (!row || !row.machine || !row.agent || !row.finished_at || !row.task_id || !row.job_id) return false;
         try {
             return await store.tx(async () => {
                 const task = await db.maybe('SELECT subject, kind FROM run_tasks WHERE id = $1 FOR SHARE', [row.task_id]);
