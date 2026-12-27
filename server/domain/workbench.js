@@ -9,6 +9,7 @@
  * kept apart here as there, and nothing from a page is ever drawn or run as anything but text.
  */
 const crypto = require('crypto');
+const { createWorkbenchSend } = require('./workbench-send');
 
 const ID = /^nt_[0-9a-z]{8,40}$/, PICTURE = /^pic_[0-9a-zA-Z-]{8,60}$/;
 const KINDS = new Set(['element', 'box', 'arrow', 'draw', 'pin', 'words']);
@@ -64,11 +65,11 @@ function clean(input) {
     return { note, title: line(first, 140) || `${marks.length} ${marks.length === 1 ? 'mark' : 'marks'}`, site: new URL(page.url).hostname, places: placesOf(page.url, marks) };
 }
 
-function createWorkbench({ store, media, repositoryOf = () => null, now = Date.now, log = console }) {
+function createWorkbench({ store, media, repositoryOf = () => null, staffOf = async () => null, now = Date.now, log = console }) {
     const { db } = store;
     const logged = (who, noteId, what, detail) => db.exec('INSERT INTO workbench_log (at, actor, actor_name, note_id, what, detail) VALUES ($1, $2, $3, $4, $5, $6)', [now(), who.subject, who.name, noteId, what, detail ? line(detail, 300) : null]);
     const mayChange = (who, row) => who.owner || row.author === who.subject;
-    const summary = (r) => ({ id: r.id, title: r.title, site: r.site, repository: r.repository, url: r.url, status: r.status, revision: r.revision, author: { subject: r.author, name: r.author_name }, marks: Number(r.marks) || 0, comments: Number(r.comments) || 0, created_at: new Date(Number(r.created_at)).toISOString(), updated_at: new Date(Number(r.updated_at)).toISOString() });
+    const summary = (r) => ({ id: r.id, title: r.title, site: r.site, repository: r.repository, url: r.url, status: r.status, pull_request: r.pull_request || null, revision: r.revision, author: { subject: r.author, name: r.author_name }, marks: Number(r.marks) || 0, comments: Number(r.comments) || 0, created_at: new Date(Number(r.created_at)).toISOString(), updated_at: new Date(Number(r.updated_at)).toISOString() });
     const COUNTS = 'jsonb_array_length(n.note->\'marks\') AS marks, (SELECT count(*) FROM workbench_comments c WHERE c.note_id = n.id) AS comments';
 
     async function found(id) {
@@ -98,6 +99,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
             await db.exec(`UPDATE workbench_notes SET note = $2::jsonb, title = $3, places = $4, url = $5, site = $6, repository = $7, revision = revision + 1, updated_at = $8 WHERE id = $1`,
                 [id, JSON.stringify(c.note), c.title, c.places, c.note.page.url, c.site, repositoryOf(c.note.page.url), at]);
             await logged(who, id, 'changed');
+            await send.changed(who, old, old.revision + 1);
             return { id, revision: old.revision + 1, created: false };
         });
     }
@@ -112,7 +114,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
         const m = /^(\d{10,16})\.(nt_[0-9a-z]{8,40})$/.exec(String(before || ''));
         if (m) { args.push(Number(m[1]), m[2]); where.push(`(n.updated_at, n.id) < ($${args.length - 1}, $${args.length})`); }
         args.push(n + 1);
-        const rows = await db.many(`SELECT n.id, n.author, n.author_name, n.site, n.repository, n.url, n.title, n.status, n.revision, n.created_at, n.updated_at, ${COUNTS}
+        const rows = await db.many(`SELECT n.id, n.author, n.author_name, n.site, n.repository, n.url, n.title, n.status, n.pull_request, n.revision, n.created_at, n.updated_at, ${COUNTS}
             FROM workbench_notes n ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY n.updated_at DESC, n.id DESC LIMIT $${args.length}`, args);
         const page = rows.slice(0, n), end = page[page.length - 1];
         return { notes: page.map(summary), next: rows.length > n ? `${end.updated_at}.${end.id}` : null };
@@ -130,7 +132,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
         const [pictures, comments, history] = [await db.many('SELECT id, name, mime, bytes FROM workbench_pictures WHERE note_id = $1 ORDER BY created_at, id', [id]),
             await db.many('SELECT id, author, author_name, text, created_at FROM workbench_comments WHERE note_id = $1 ORDER BY created_at, id LIMIT 500', [id]),
             await db.many('SELECT at, actor_name, what, detail FROM workbench_log WHERE note_id = $1 ORDER BY id DESC LIMIT 50', [id])];
-        return { ...summary({ ...row, marks: row.note.marks.length, comments: comments.length }), may_change: mayChange(who, row), note: row.note,
+        return { ...summary({ ...row, marks: row.note.marks.length, comments: comments.length }), may_change: mayChange(who, row), may_send: mayChange(who, row) && !!row.repository, sends_at_once: await send.direct(who), started: !!row.job, note: row.note,
             pictures: pictures.map((p) => ({ id: p.id, name: p.name, mime: p.mime, bytes: p.bytes })),
             comments: comments.map((c) => ({ id: c.id, author: { subject: c.author, name: c.author_name }, text: c.text, at: new Date(Number(c.created_at)).toISOString() })),
             history: history.reverse().map((h) => ({ at: new Date(Number(h.at)).toISOString(), who: h.actor_name, what: h.what, detail: h.detail })) };
@@ -141,7 +143,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
         let places;
         try { places = placesOf(pageOf({ url }).url, (Array.isArray(marks) ? marks : []).slice(0, MAX.marks).map((s) => ({ on: { selector: line(s, 400) } }))); } catch { return { notes: [] }; }
         if (!places.length) return { notes: [] };
-        const rows = await db.many(`SELECT n.id, n.author, n.author_name, n.site, n.repository, n.url, n.title, n.status, n.revision, n.created_at, n.updated_at, ${COUNTS}
+        const rows = await db.many(`SELECT n.id, n.author, n.author_name, n.site, n.repository, n.url, n.title, n.status, n.pull_request, n.revision, n.created_at, n.updated_at, ${COUNTS}
             FROM workbench_notes n WHERE n.status <> 'done' AND n.places && $1::text[] AND n.id <> $2 ORDER BY n.updated_at DESC LIMIT 10`, [places, String(except || '')]);
         return { notes: rows.map(summary) };
     }
@@ -166,7 +168,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
         if (!mayChange(who, row)) throw fail(403, 'workbench.not_yours', 'only its writer and the owner close a note; you can comment on it');
         if (row.status === status) return { id, status };
         await store.tx(async () => {
-            await db.exec('UPDATE workbench_notes SET status = $2, updated_at = $3, done_at = $4 WHERE id = $1', [id, status, now(), status === 'done' ? now() : null]);
+            await db.exec('UPDATE workbench_notes SET status = $2, updated_at = $3, done_at = $4, claim = NULL, claim_until = NULL, asked_by = NULL, approved_by = NULL, approved_rev = NULL WHERE id = $1', [id, status, now(), status === 'done' ? now() : null]);
             await logged(who, id, status === 'done' ? 'closed' : 'opened again');
         });
         return { id, status };
@@ -214,6 +216,8 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
                 if (twin) { if (twin.note_id !== id) throw fail(409, 'workbench.picture', 'that picture belongs to another note'); return false; }
                 const have2 = await db.one('SELECT count(*) AS n FROM workbench_pictures WHERE note_id = $1', [id]);
                 if (Number(have2.n) >= MAX.pictures) throw fail(422, 'workbench.pictures', `a note holds up to ${MAX.pictures} pictures`);
+                // A picture is part of what goes: like a changed word, it goes only when somebody who may send put it there.
+                await send.changed(who, await db.one('SELECT id, status FROM workbench_notes WHERE id = $1', [id]), row.revision);
                 const r = await db.maybe('INSERT INTO workbench_pictures (id, note_id, media_id, owner, name, mime, bytes, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING RETURNING id', [pictureId, id, put.id, row.author, line(name, 80) || 'Picture', mime, bytes.length, now()]);
                 if (!r) throw fail(409, 'workbench.picture', 'that picture is being kept by another request; send it again');
                 return true;
@@ -250,7 +254,8 @@ function createWorkbench({ store, media, repositoryOf = () => null, now = Date.n
         }
     }
 
-    return { save, list, filters, read, same, comment, setStatus, remove, addPicture, removePicture, picture };
+    const send = createWorkbenchSend({ store, found, logged, mayChange, words, now, comment, allowedNow: async (subject) => (subject ? await staffOf(subject) : null) });
+    return { save, list, filters, read, same, comment, setStatus, remove, addPicture, removePicture, picture, send };
 }
 
 /** A tree with its keys in order: jsonb gives them back in its own. */

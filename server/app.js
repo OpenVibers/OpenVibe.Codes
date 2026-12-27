@@ -393,7 +393,7 @@ async function createApp(opts = {}) {
     {
         ctx.workbenchMedia = require('./media').createMedia({ config, log });
         ctx.staff = require('./domain/staff').createStaff({ config });
-        ctx.workbench = require('./domain/workbench').createWorkbench({ store, media: ctx.workbenchMedia, repositoryOf: require('./domain/site-repositories').repositoryOf, log });
+        ctx.workbench = require('./domain/workbench').createWorkbench({ store, media: ctx.workbenchMedia, repositoryOf: require('./domain/site-repositories').repositoryOf, staffOf: async (s) => { const p = await ctx.staff.of(s); return p && p.can('staff.console.access') ? p : null; }, log });
         ctx.workbenchRoutes = require('./http/workbench').createWorkbenchRoutes({ config, sso, staff: ctx.staff, workbench: ctx.workbench, shell: (...a) => ctx.chatShell(...a), log });
     }
     app.use('/api/v1', ctx.workbenchRoutes.api);

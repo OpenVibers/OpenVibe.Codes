@@ -43,7 +43,9 @@ function createStaff({ config, fetchImpl = (...a) => fetch(...a), now = Date.now
         const s = (await people()).get(String(subject || ''));
         return s ? { subject: s.subject, name: s.name, username: s.username, role: s.role, owner: s.owner, can: (c) => s.caps.has(c) } : null;
     }
-    return { of, forget() { kept = null; } };
+    /** Everybody on the list, for the owner's page of who may send a Workbench note. */
+    const all = async () => [...(await people()).values()].map((s) => ({ subject: s.subject, name: s.name, owner: s.owner, can: (c) => s.caps.has(c) }));
+    return { of, all, forget() { kept = null; } };
 }
 
 module.exports = { createStaff, KEEP_MS };
