@@ -168,7 +168,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         if (!mayChange(who, row)) throw fail(403, 'workbench.not_yours', 'only its writer and the owner close a note; you can comment on it');
         if (row.status === status) return { id, status };
         await store.tx(async () => {
-            await db.exec('UPDATE workbench_notes SET status = $2, updated_at = $3, done_at = $4, claim = NULL, claim_until = NULL, asked_by = NULL, approved_by = NULL, approved_rev = NULL WHERE id = $1', [id, status, now(), status === 'done' ? now() : null]);
+            await db.exec('UPDATE workbench_notes SET status = $2, updated_at = $3, done_at = $4, claim = NULL, claim_until = NULL, asked_by = NULL, approved_by = NULL, approved_rev = NULL, approved_at = NULL WHERE id = $1', [id, status, now(), status === 'done' ? now() : null]);
             await logged(who, id, status === 'done' ? 'closed' : 'opened again');
         });
         return { id, status };

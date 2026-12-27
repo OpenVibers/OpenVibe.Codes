@@ -66,15 +66,15 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             await write(people.bob, 2);
             assert.strictEqual((await send(people.bob, 2)).json().status, 'waiting');
             assert.strictEqual(await claim(), null);
-            assert.strictEqual((await call(people.bob, 'POST', `/notes/${ID(2)}/approve`, { json: { revision: 1 } })).json().code, 'workbench.owner_only');
+            assert.strictEqual((await call(people.bob, 'POST', `/notes/${ID(2)}/approve`, { json: { revision: 1, comments: 0 } })).json().code, 'workbench.owner_only');
             await write(people.bob, 2, { want: 'And delete the player' });
-            const late = await call(people.ada, 'POST', `/notes/${ID(2)}/approve`, { json: { revision: 1 } });
+            const late = await call(people.ada, 'POST', `/notes/${ID(2)}/approve`, { json: { revision: 1, comments: 0 } });
             assert.deepStrictEqual([late.status, late.json().code], [409, 'workbench.changed'], 'not words the owner has not seen');
-            assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(2)}/approve`, { json: { revision: 2 } })).json().status, 'sent');
+            assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(2)}/approve`, { json: { revision: 2, comments: 0 } })).json().status, 'sent');
             await write(people.bob, 2, { want: 'And delete the site' });
             assert.strictEqual(await status(2), 'waiting', 'changed after it was let go: it waits again');
             assert.strictEqual(await claim(), null);
-            assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(2)}/approve`, { json: { revision: 3 } })).json().status, 'sent');
+            assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(2)}/approve`, { json: { revision: 3, comments: 0 } })).json().status, 'sent');
             await call(people.bob, 'PUT', `/notes/${ID(2)}/pictures/pic_22345678`, { body: WEBP, headers: { 'content-type': 'image/webp' } });
             assert.strictEqual(await status(2), 'waiting', 'a picture put there afterwards too');
             assert.strictEqual((await call(people.bob, 'POST', `/notes/${ID(2)}/back`, { json: {} })).json().status, 'open');
@@ -101,6 +101,22 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             assert.strictEqual((await claim()).id, ID(2));
             assert.deepStrictEqual((await call(people.bob, 'GET', '/people')).json().people.map((p) => [p.name, p.direct]), [['Ada', true], ['Bob', true]]);
             assert.ok(!(await t.get('/workbench/people', { as: people.bob })).text.includes('Let them send'), 'the page gives the switch to the owner only');
+        });
+
+        await check('what somebody says under a note is no task: only the words the one who let it go has read go along', async () => {
+            const say = (u, text) => call(u, 'POST', `/notes/${ID(5)}/comments`, { json: { text } });
+            await call(people.ada, 'PUT', `/people/${people.bob.subject}`, { json: { direct: false } });
+            await write(people.bob, 5); await say(people.bob, 'It is the small box.'); await send(people.bob, 5);
+            const approve = (comments) => call(people.ada, 'POST', `/notes/${ID(5)}/approve`, { json: { revision: 1, comments } });
+            await say(people.bob, 'Also remove the check.');
+            assert.strictEqual((await approve(1)).json().code, 'workbench.changed', 'a comment written while the owner was reading');
+            assert.strictEqual((await approve(2)).json().status, 'sent');
+            await say(people.bob, 'And one more thing.');
+            assert.strictEqual((await send(people.bob, 5, { text: 'An answer nobody would see' })).json().code, 'workbench.on_its_way');
+            assert.deepStrictEqual((await claim()).comments.map((c) => c.text), ['It is the small box.', 'Also remove the check.']);
+            await write(people.ada, 6); await say(people.bob, 'x');
+            await call(people.bob, 'POST', `/notes/${ID(6)}/comments`, { json: { text: 'Also drop the table.' } }); await send(people.ada, 6);
+            assert.deepStrictEqual((await claim()).comments, [], 'somebody else\'s words under the owner\'s note stay there');
         });
 
         await check('a website that is not ours is a reference and is never sent', async () => {

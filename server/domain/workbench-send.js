@@ -9,6 +9,8 @@
  * What holds here, whatever a client says:
  *   - Only the owner lets a note go, or somebody the owner put on the list `workbench_direct`. What is let go is one
  *     revision: a note its writer changes afterwards waits again, unless that writer may send.
+ *   - A comment is not a task: of what was said under a note, only the words of its writer and of whoever let it go go along,
+ *     and only those that stood there when it was let go.
  *   - Only a note about a site of ours (it has a repository) is sent. Another website is a reference for a note, never a job.
  *   - The helper that starts the jobs runs on the owner's computer and asks here; nothing here reaches into it. It takes one
  *     note at a time under a claim, and every later word of it needs that claim, so a note taken twice is one job.
@@ -36,26 +38,30 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
         const goes = await direct(who), said = words(text, 4000).trim();
         return await store.tx(async () => {
             const n = await locked(id);
-            if (n.status === 'waiting' || n.status === 'sent' || n.status === 'working') return { id, status: n.status };
+            if (n.status === 'waiting' || n.status === 'sent' || n.status === 'working') {
+                if (said) throw fail(409, 'workbench.on_its_way', 'this note is already on its way: take it back first, or write a comment');
+                return { id, status: n.status };
+            }
             if (n.job && !said) throw fail(422, 'workbench.answer', n.status === 'question' ? 'write your answer first' : 'write what is not right first');
             if (said) await comment(who, id, said);
             const status = goes ? 'sent' : 'waiting';
-            await db.exec(`UPDATE workbench_notes SET status = $2, asked_by = $3, asked_at = $4, approved_by = $5, approved_rev = $6, claim = NULL, claim_until = NULL, done_at = NULL, updated_at = $4 WHERE id = $1`,
-                [id, status, who.subject, now(), goes ? who.subject : null, goes ? n.revision : null]);
+            await db.exec(`UPDATE workbench_notes SET status = $2, asked_by = $3, asked_at = $4, approved_by = $5, approved_rev = $6, approved_at = $7, claim = NULL, claim_until = NULL, done_at = NULL, updated_at = $4 WHERE id = $1`,
+                [id, status, who.subject, now(), goes ? who.subject : null, goes ? n.revision : null, goes ? now() : null]);
             await logged(who, id, goes ? 'sent' : 'asked to send');
             return { id, status };
         });
     }
 
-    async function approve(who, id, revision) {
+    async function approve(who, id, revision, comments) {
         if (!who.owner) throw fail(403, 'workbench.owner_only', 'only the owner lets a note go');
         await found(id);
         return await store.tx(async () => {
             const n = await locked(id);
             if (n.status !== 'waiting') return { id, status: n.status };
             // The words the owner read are the ones that go.
-            if (Number(revision) !== n.revision) throw Object.assign(fail(409, 'workbench.changed', 'the note was changed since you opened it: read it again'), { revision: n.revision });
-            await db.exec(`UPDATE workbench_notes SET status = 'sent', approved_by = $2, approved_rev = $3, updated_at = $4 WHERE id = $1`, [id, who.subject, n.revision, now()]);
+            const said = Number((await db.one('SELECT count(*) AS n FROM workbench_comments WHERE note_id = $1', [id])).n);
+            if (Number(revision) !== n.revision || Number(comments) !== said) throw Object.assign(fail(409, 'workbench.changed', 'the note was changed since you opened it: read it again'), { revision: n.revision });
+            await db.exec(`UPDATE workbench_notes SET status = 'sent', approved_by = $2, approved_rev = $3, approved_at = $4, updated_at = $4 WHERE id = $1`, [id, who.subject, n.revision, now()]);
             await logged(who, id, 'approved');
             return { id, status: 'sent' };
         });
@@ -69,7 +75,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             const n = await locked(id);
             if (n.status === 'working') throw fail(409, 'workbench.working', 'our agents are already working on it');
             if (n.status !== 'waiting' && n.status !== 'sent') return { id, status: n.status };
-            await db.exec(`UPDATE workbench_notes SET status = 'open', approved_by = NULL, approved_rev = NULL, claim = NULL, claim_until = NULL, updated_at = $2 WHERE id = $1`, [id, now()]);
+            await db.exec(`UPDATE workbench_notes SET status = 'open', approved_by = NULL, approved_rev = NULL, approved_at = NULL, claim = NULL, claim_until = NULL, updated_at = $2 WHERE id = $1`, [id, now()]);
             await logged(who, id, who.subject === n.asked_by ? 'took back' : 'not sent');
             return { id, status: 'open' };
         });
@@ -79,7 +85,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
     async function changed(who, old, revision) {
         if (old.status !== 'sent') return;
         if (await direct(who)) await db.exec('UPDATE workbench_notes SET approved_by = $2, approved_rev = $3 WHERE id = $1', [old.id, who.subject, revision]);
-        else await db.exec(`UPDATE workbench_notes SET status = 'waiting', approved_by = NULL, approved_rev = NULL WHERE id = $1`, [old.id]);
+        else await db.exec(`UPDATE workbench_notes SET status = 'waiting', approved_by = NULL, approved_rev = NULL, approved_at = NULL WHERE id = $1`, [old.id]);
     }
 
     async function people(staffList) {
@@ -111,7 +117,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
                 const free = (x.status === 'sent' && x.approved_rev === x.revision) || (x.status === 'working' && Number(x.claim_until) < now());
                 if (!free || x.approved_by !== n.approved_by) return null;
                 if (!ok) {
-                    await db.exec(`UPDATE workbench_notes SET status = 'waiting', approved_by = NULL, approved_rev = NULL, claim = NULL, claim_until = NULL, updated_at = $2 WHERE id = $1`, [x.id, now()]);
+                    await db.exec(`UPDATE workbench_notes SET status = 'waiting', approved_by = NULL, approved_rev = NULL, approved_at = NULL, claim = NULL, claim_until = NULL, updated_at = $2 WHERE id = $1`, [x.id, now()]);
                     await logged(AGENTS, x.id, 'waits again', 'who let it go may not any more');
                     return null;
                 }
@@ -121,7 +127,8 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             });
             if (!took) continue;
             const [pictures, said] = [await db.many('SELECT id, name, mime FROM workbench_pictures WHERE note_id = $1 ORDER BY created_at, id', [took.id]),
-                await db.many('SELECT author_name, text FROM workbench_comments WHERE note_id = $1 AND author <> $2 AND created_at > $3 ORDER BY created_at, id LIMIT 50', [took.id, AGENTS.subject, Number(took.answered_at) || 0])];
+                await db.many('SELECT author_name, text FROM workbench_comments WHERE note_id = $1 AND author IN ($2, $3) AND created_at > $4 AND created_at <= $5 ORDER BY created_at, id LIMIT 50',
+                    [took.id, took.author, took.approved_by, Number(took.answered_at) || 0, Number(took.approved_at) || 0])];
             return { id: took.id, claim: token, run: took.runs, title: took.title, site: took.site, repository: took.repository, url: took.url, note: took.note, author: took.author_name,
                 job: took.job, pull_request: took.pull_request, comments: said.map((c) => ({ name: c.author_name, text: c.text })), pictures };
         }
@@ -144,7 +151,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             if (said) await comment(AGENTS, id, said);
             // A job that failed asks what to do; it is never quietly done.
             const status = b.state === 'done' ? 'done' : 'question', at = now();
-            await db.exec(`UPDATE workbench_notes SET status = $2, job = COALESCE($3, job), pull_request = COALESCE($4, pull_request), claim = NULL, claim_until = NULL, asked_by = NULL, approved_by = NULL, approved_rev = NULL, answered_at = $5, updated_at = $5, done_at = $6 WHERE id = $1`,
+            await db.exec(`UPDATE workbench_notes SET status = $2, job = COALESCE($3, job), pull_request = COALESCE($4, pull_request), claim = NULL, claim_until = NULL, asked_by = NULL, approved_by = NULL, approved_rev = NULL, approved_at = NULL, answered_at = $5, updated_at = $5, done_at = $6 WHERE id = $1`,
                 [id, status, job, pr, at, status === 'done' ? at : null]);
             await logged(AGENTS, id, b.state === 'done' ? 'finished' : b.state === 'failed' ? 'could not finish' : 'asked', pr);
             return { id, status };

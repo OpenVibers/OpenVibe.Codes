@@ -15,7 +15,7 @@
  *   PUT    /api/v1/workbench/notes/:id/pictures/:pic    the file itself; ?name=
  *   GET, DELETE …/pictures/:pic                         the file itself; gone for good
  *   POST   /api/v1/workbench/notes/:id/send             { text? } → on its way, or waiting for the owner; text: the answer to a job
- *   POST   /api/v1/workbench/notes/:id/approve          { revision }; the owner
+ *   POST   /api/v1/workbench/notes/:id/approve          { revision, comments: how many the owner read }; the owner
  *   POST   /api/v1/workbench/notes/:id/back             taken back, or not let go
  *   GET    /api/v1/workbench/people, PUT …/people/:subject { direct }   who sends without asking; the owner
  *   POST   /api/v1/workbench/helper/claim               the helper on the owner's computer, with its own key: the next note
@@ -119,7 +119,7 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
     }));
 
     api.post('/workbench/notes/:id/send', small, run(async (req, res) => res.json(await workbench.send.ask(req.staff, req.params.id, { text: (req.body || {}).text }))));
-    api.post('/workbench/notes/:id/approve', small, run(async (req, res) => res.json(await workbench.send.approve(req.staff, req.params.id, (req.body || {}).revision))));
+    api.post('/workbench/notes/:id/approve', small, run(async (req, res) => res.json(await workbench.send.approve(req.staff, req.params.id, (req.body || {}).revision, (req.body || {}).comments))));
     api.post('/workbench/notes/:id/back', small, run(async (req, res) => res.json(await workbench.send.takeBack(req.staff, req.params.id))));
     const team = async () => (await staff.all()).filter((s) => s.can(CAPABILITY));
     api.get('/workbench/people', run(async (_req, res) => res.json({ people: await workbench.send.people(await team()) })));
@@ -154,7 +154,7 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         if (!n.repository) return n.may_change ? '<p class="wb-meta">This website is not ours: the note stays here as a reference and is not sent.</p>' : '';
         const say = (label, button) => form(`<label for="answer">${label}</label><textarea id="answer" name="text" rows="3" maxlength="4000" required></textarea>${press('send', button)}`);
         let inner = '';
-        if (n.status === 'waiting') inner = me.owner ? form(`<input type="hidden" name="revision" value="${n.revision}">${press('approve', 'Let it go to our agents')} ${press('back', 'Do not send it', true)}`) : `<p>It goes to our agents once the owner lets it go.</p>${n.may_change ? form(press('back', 'Take it back', true)) : ''}`;
+        if (n.status === 'waiting') inner = me.owner ? form(`<input type="hidden" name="revision" value="${n.revision}"><input type="hidden" name="comments" value="${n.comments.length}">${press('approve', 'Let it go to our agents')} ${press('back', 'Do not send it', true)}`) : `<p>It goes to our agents once the owner lets it go.</p>${n.may_change ? form(press('back', 'Take it back', true)) : ''}`;
         else if (n.status === 'sent') inner = `<p>On its way: an agent takes it as soon as one is free.</p>${n.may_change ? form(press('back', 'Take it back', true)) : ''}`;
         else if (n.status === 'working') inner = '<p>An agent is working on it. What it finds or changes comes back here.</p>';
         else if (n.may_send && n.started) inner = n.status === 'question' ? say('Your answer to the agents', 'Send the answer') : say('Not right? Say what is wrong', 'Send it back');
@@ -219,7 +219,7 @@ ${n.may_change ? `<form method="post" action="/workbench/${esc(n.id)}"><button c
         try {
             if (b.do === 'comment') await workbench.comment(me, req.params.id, b.text);
             else if (b.do === 'send') await workbench.send.ask(me, req.params.id, { text: b.text });
-            else if (b.do === 'approve') await workbench.send.approve(me, req.params.id, b.revision);
+            else if (b.do === 'approve') await workbench.send.approve(me, req.params.id, b.revision, b.comments);
             else if (b.do === 'back') await workbench.send.takeBack(me, req.params.id);
             else await workbench.setStatus(me, req.params.id, b.do);
             res.redirect(303, back);

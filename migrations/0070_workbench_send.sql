@@ -6,6 +6,7 @@ ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS asked_by      text COLLATE 
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS asked_at      bigint;
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS approved_by   text COLLATE "C";
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS approved_rev  integer;
+ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS approved_at   bigint;   -- what was said later was not read by whoever let it go
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS runs          integer NOT NULL DEFAULT 0;
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS claim         text COLLATE "C";
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS claim_until   bigint;
