@@ -115,6 +115,8 @@ const PROBLEMS = {
     'memory.discovery_changed': 'The source changed since you reviewed it. Review the notes again.',
     'memory.service_disconnected': 'The source connection changed. Review it again.',
     'memory.review_unconfirmed': 'The reviewed sync could not be confirmed. Review the source again before keeping anything.',
+    'memory.review_owner_changed': 'You are signed in as someone else now. Review the source again.',
+    'auth.identity_changed': 'You are signed in as someone else now. Nothing was sent; try again.',
     'memory.sharing_unavailable': 'Sharing is not configured on OpenVibe yet.',
     'share.not_found': 'That sharing setting is not there.',
     'share.exists': 'That store is already shared.',
@@ -243,6 +245,13 @@ function createMemoryRoutes(ctx, kit) {
         const hit = { nonce: crypto.randomBytes(18).toString('base64url'), expiresAt: now + REVIEW_TTL };
         serviceReviews.set(key, hit);
         return hit;
+    }
+    // A session refresh inside withToken can switch req.viewer to another person, and a newer review, a connection
+    // change or the clock can retire this one while the call waits. Each authenticated continuation (the first call
+    // and the retry after a refresh) and each answer is checked against the owner and the review captured at the start.
+    function currentServiceReview(req, owner, key, hit) {
+        if (String(viewer(req) || '') !== owner) throw Object.assign(new Error('Review owner changed'), { code: 'memory.review_owner_changed' });
+        if (serviceReviews.get(key) !== hit || Date.now() >= hit.expiresAt) throw Object.assign(new Error('Review no longer current'), { code: 'memory.discovery_changed' });
     }
     function readServiceReview(out, provider) {
         if (out?.read_only !== true || !Array.isArray(out.sources) || out.sources.length !== 1
@@ -950,11 +959,16 @@ function createMemoryRoutes(ctx, kit) {
         if (refuse(req, res)) return res;
         const provider = String(req.params.provider || '');
         if (!reviewedServiceSync || !SERVICES.includes(provider)) return back(req, res, 'services', '', 'Review-based sync is not available.');
+        const owner = String(viewer(req) || '');
         const key = serviceKey(req, provider);
         if (serviceChanges.has(key)) return back(req, res, 'services', '', 'The source connection is changing. Review it again afterwards.');
         const hit = beginServiceReview(key);
         try {
-            const out = await withToken(req, res, (token) => memory.discoverService(token, provider));
+            const out = await withToken(req, res, (token) => {
+                currentServiceReview(req, owner, key, hit);
+                return memory.discoverService(token, provider);
+            });
+            if (String(viewer(req) || '') !== owner) throw Object.assign(new Error('Review owner changed'), { code: 'memory.review_owner_changed' });
             if (serviceReviews.get(key) !== hit || Date.now() >= hit.expiresAt) return back(req, res, 'services', '', 'That review expired or was replaced. Review the source again.');
             const source = readServiceReview(out, provider);
             hit.hash = source.discovery_hash;
@@ -971,6 +985,7 @@ function createMemoryRoutes(ctx, kit) {
         if (refuse(req, res)) return res;
         const provider = String(req.params.provider || '');
         if (!reviewedServiceSync || !SERVICES.includes(provider)) return back(req, res, 'services', '', 'Review-based sync is not available.');
+        const owner = String(viewer(req) || '');
         const key = serviceKey(req, provider);
         const hit = serviceReviews.get(key);
         const body = req.body || {};
@@ -997,9 +1012,12 @@ function createMemoryRoutes(ctx, kit) {
         }
         try {
             const out = await withToken(req, res, (token) => {
-                if (serviceReviews.get(key) !== hit || Date.now() >= hit.expiresAt) throw Object.assign(new Error('Review no longer current'), { code: 'memory.discovery_changed' });
+                currentServiceReview(req, owner, key, hit);
                 return memory.syncService(token, provider, { keep, discovery_hash: hit.hash });
             });
+            // The store has answered for the owner's token. If the session now names someone else, their page is not
+            // told the owner's counts. (A review retired while the write was in flight still had its write confirmed.)
+            if (String(viewer(req) || '') !== owner) throw Object.assign(new Error('Review owner changed'), { code: 'memory.review_owner_changed' });
             return back(req, res, 'services', 'Synced ' + out.imported + (out.imported === 1 ? ' note' : ' notes') + ' from ' + provider
                 + (out.deduped ? ' (' + out.deduped + ' already there)' : '') + '.');
         } catch (e) {

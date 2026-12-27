@@ -25,6 +25,7 @@ const asParams = (values) => new URLSearchParams(values);
 (async () => {
     let current = discovery(), nextSync = null, hold = null, deferredDiscovery = null, deferredConnection = null;
     let clock = Date.now();
+    let refresh = null;
     const calls = [];
     const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
     const upstream = async (url, init) => {
@@ -32,6 +33,7 @@ const asParams = (values) => new URLSearchParams(values);
         assert.equal(u.origin, 'https://fixture.invalid', 'inert configured source only');
         const data = init.body ? JSON.parse(init.body) : null;
         calls.push({ path: u.pathname + u.search, method: init.method, token: init.headers.Authorization, body: data, redirect: init.redirect });
+        if (init.headers.Authorization === 'Bearer fixture-stale') return json({ code: 'auth.expired' }, 401);
         if (u.pathname === '/api/v1/memory/items') return json({ items: [] });
         if (u.pathname === '/api/v1/memory/services') return json({ providers: [
             { provider: 'mem0', name: 'mem0', connected: true, status: 'ok' },
@@ -68,13 +70,21 @@ const asParams = (values) => new URLSearchParams(values);
         const app = express();
         app.get('/css/c4.css', (_req, res) => res.type('css').send(fs.readFileSync(path.join(__dirname, '../public/css/c4.css'), 'utf8')));
         app.use(createMemoryRoutes({
-            config, sso: { asViewer: (req, _res, read) => read('fixture-' + (req.get('cookie') === 'fixture=owner' ? 'owner' : req.get('cookie'))) },
+            // The SDK's shape: a 401 refreshes the session once, which may name another person, and calls again.
+            config, sso: { asViewer: async (req, _res, read) => {
+                try { return await read('fixture-' + (req.get('cookie') === 'fixture=owner' ? 'owner' : req.get('cookie'))); } catch (err) {
+                    if (err.status !== 401 || !refresh) throw err;
+                    const next = refresh; refresh = null;
+                    await next(req);
+                    return read('fixture-' + req.fixtureWho);
+                }
+            } },
             memory: createMemory({ config, fetchImpl: upstream, log: { warn() {} } }),
         }, {
             page: (req, res, _title, body) => res.type('html').send('<!doctype html><html data-theme-mode="' + (req.query.theme === 'dark' ? 'dark' : 'light') + '"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/css/c4.css"><style>*{box-sizing:border-box}body{margin:0;font:16px system-ui}</style><main class="c4"><div class="c4-main">' + body + '</div></main></html>'),
             wrap: (body) => body, header: (title, sub) => '<header class="c4-title"><div><h1>' + title + '</h1><p>' + sub + '</p></div></header>',
             pill: (text) => text, flash: () => '', signIn: () => '', form: formBody(),
-            viewer: (req) => ({ owner: OWNER, other: OTHER, 'fixture=owner': OWNER })[req.get('cookie')] || null,
+            viewer: (req) => ({ owner: OWNER, other: OTHER, stale: OWNER, 'fixture=owner': OWNER })[req.fixtureWho || req.get('cookie')] || null,
             sameOrigin: (req) => !req.get('origin') || req.get('origin') === 'http://' + req.get('host'),
         }));
         app.use((err, _req, res, _next) => { errors.push(err); if (!res.headersSent) res.status(500).end(); });
@@ -233,8 +243,47 @@ const asParams = (values) => new URLSearchParams(values);
         const fresh = await submit(request, token);
         assert.match(flash(fresh), /Synced 0 notes/);
         assert.deepEqual(syncs().at(-1).body, { keep: [0], discovery_hash: NEXT });
+
+        // review-owner-and-generation-remain-current: the owner's access token expired, and the refreshed session names
+        // another person, or a newer review/connection change retired this one while the refresh waited.
+        const decisions = () => syncs().filter(c => c.token !== 'Bearer fixture-stale').length;
+        const reads = () => discoveries().filter(c => c.token !== 'Bearer fixture-stale').length;
+        token = await review(request);
+        let made = decisions();
+        refresh = (req) => { req.fixtureWho = 'other'; };
+        assert.match(flash(await submit(request, token, ['0'], { who: 'stale' })), /someone else/);
+        assert.equal(refresh, null, 'the refresh ran');
+        assert.equal(decisions(), made, 'no decision is sent with the next person\'s token');
+        assert.match(flash(await submit(request, token)), /no longer here/);
+        assert.equal(decisions(), made);
+        let read = reads();
+        refresh = (req) => { req.fixtureWho = 'other'; };
+        let drifted = await request(basePath + '/discover', { who: 'stale', form: {} });
+        assert.equal(drifted.status, 303);
+        assert.match(flash(drifted), /someone else/);
+        assert.equal(reads(), read, 'no source is read with the next person\'s token');
+        refresh = async (req) => { assert.match(flash(await request(basePath, { form: { account: 'fixture' } })), /connected/); req.fixtureWho = 'owner'; };
+        drifted = await request(basePath + '/discover', { who: 'stale', form: {} });
+        assert.equal(drifted.status, 303);
+        assert.match(flash(drifted), /changed|replaced/);
+        assert.equal(reads(), read, 'a discovery retired during the refresh is not read');
+        token = await review(request);
+        read = reads();
+        refresh = async (req) => { await review(request); req.fixtureWho = 'owner'; };
+        assert.match(flash(await submit(request, token, ['0'], { who: 'stale' })), /changed/);
+        assert.equal(decisions(), made, 'a review replaced during the refresh sends nothing');
+        token = await review(request);
+        refresh = (req) => { req.fixtureWho = 'owner'; };
+        assert.match(flash(await submit(request, token, ['0'], { who: 'stale' })), /Synced 0 notes/);
+        assert.equal(decisions(), made + 1, 'the same owner after a refresh still syncs once');
+        assert.equal(syncs().at(-1).token, 'Bearer fixture-owner');
+        refresh = (req) => { req.fixtureWho = 'owner'; };
+        const again = await request(basePath + '/discover', { who: 'stale', form: {} });
+        assert.equal(again.status, 200);
+        assert.match(await again.text(), /Fixture A/);
+        assert.equal(refresh, null);
         assert.deepEqual(errors, []);
-        console.log('reviewed service sync: opt-in, distinct owner/source, unchecked selection, malformed/stale/disconnected/legacy, cancel and overlapping requests pass');
+        console.log('reviewed service sync: opt-in, distinct owner/source, unchecked selection, malformed/stale/disconnected/legacy, cancel, overlapping requests and owner/review drift across a session refresh pass');
 
         // A mounted synthetic page uses the production stylesheet, keyboard and touch, without any external requests.
         if (process.env.CHROME_BIN) {
