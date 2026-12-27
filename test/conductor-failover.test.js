@@ -115,6 +115,9 @@ const HOUR = 3600_000;
     const post = (p, body) => t.get(p, { as: ada, json: body });
     const rowOf = async (id) => await db.one('SELECT * FROM run_tasks WHERE id = $1', [id]);
     const messagesOf = async (id) => await db.many('SELECT * FROM codes_conductor_messages WHERE task_id = $1 ORDER BY n ASC', [id]);
+    // The machine's last job per agent (codes_machine_last_jobs), as Ready reads it.
+    const lastJobs = async () => Object.fromEntries((await db.many('SELECT * FROM codes_machine_last_jobs WHERE subject = $1 AND machine = $2', [ada.subject, NODE]))
+        .map((j) => [j.agent, { job_id: j.job_id, task_id: j.task_id, state: j.state, finished_at: new Date(j.finished_at).toISOString() }]));
     const endTurn = async (id, { agent, session, summary = 'Done that.' }) => {
         const r = await rowOf(id);
         const doc = { id: r.job_id, state: 'succeeded', result: { ok: true, summary, log: [{ t: 'agent', agent, session }] } };
@@ -149,6 +152,10 @@ const HOUR = 3600_000;
         await check('the week frees: the next turn is Claude Code again, told what Codex did', async () => {
             await endTurn(taskId, { agent: 'codex', session: 'thr_codex_1', summary: 'Split the plan into three tasks.' });
             assert.strictEqual((await messagesOf(taskId))[0].session, 'thr_codex_1', 'Codex\'s session is kept on its turn');
+            const last = await lastJobs();
+            assert.deepStrictEqual(Object.keys(last), ['codex'], 'Codex ran the turn: only its last job is written, not the lead agent\'s');
+            assert.strictEqual(last.codex.job_id, (await messagesOf(taskId))[0].job_id);
+            assert.strictEqual(last.codex.state, 'done');
             report(12, 20);
             await refresh();
             const res = await post(`/api/v1/conductor/${taskId}/messages`, { text: 'carry on with the second task' });
@@ -168,7 +175,12 @@ const HOUR = 3600_000;
         });
 
         await check('near again: Codex resumes its own session and hears turn 2', async () => {
+            const before = (await lastJobs()).codex;
             await endTurn(taskId, { agent: 'claude-code', session: 'sess_claude_2', summary: 'Started the second task on OpenCode.' });
+            const last = await lastJobs();
+            assert.strictEqual(last['claude-code'].job_id, (await messagesOf(taskId))[1].job_id, 'Claude Code\'s turn is its last job');
+            assert.strictEqual(last['claude-code'].state, 'done');
+            assert.deepStrictEqual(last.codex, before, 'Codex\'s last job is still its own turn');
             report(95, 30);
             await refresh();
             await post(`/api/v1/conductor/${taskId}/messages`, { text: 'and the third' });
@@ -182,10 +194,14 @@ const HOUR = 3600_000;
         });
 
         await check('a runner too old to switch ran Claude Code: the turn says so, and the session stays with Claude Code', async () => {
+            const codexBefore = (await lastJobs()).codex;
             await endTurn(taskId, { agent: 'claude-code', session: 'sess_claude_2' });
             const m = (await messagesOf(taskId))[2];
             assert.strictEqual(m.agent, 'claude-code');
             assert.match(m.switch_note, /Update OpenVibe Link/);
+            const last = await lastJobs();
+            assert.strictEqual(last['claude-code'].job_id, m.job_id, 'the agent that really ran it, not the one asked');
+            assert.deepStrictEqual(last.codex, codexBefore, 'Codex was asked but did not run: its last job stays');
             report(10, 30);
             await refresh();
             await post(`/api/v1/conductor/${taskId}/messages`, { text: 'status?' });
@@ -202,6 +218,146 @@ const HOUR = 3600_000;
             assert.match(settings.text, /id="conductor"/);
             assert.match(settings.text, /<option value="codex" selected data-state="ok" data-badge="30% used"[^>]*>Codex<\/option>/, 'the fallback picker says what each agent is ready for');
             assert.match(settings.text, /name="fallback_model_1" value="gpt-5\.5"/);
+        });
+
+        await check('stopping an idle conductor leaves its last finished turn as the machine\'s last job', async () => {
+            await endTurn(taskId, { agent: 'claude-code', session: 'sess_claude_2' });
+            const before = await lastJobs();
+            assert.strictEqual(before['claude-code'].job_id, (await messagesOf(taskId))[3].job_id);
+            assert.strictEqual(before['claude-code'].state, 'done');
+            assert.strictEqual((await rowOf(taskId)).state, 'succeeded', 'idle: the turn ended, nothing runs');
+            const stopped = await post(`/api/v1/conductor/${taskId}/stop`, {});
+            assert.strictEqual(stopped.status, 200, stopped.text);
+            assert.strictEqual((await rowOf(taskId)).outcome, 'stopped');
+            assert.deepStrictEqual(await lastJobs(), before, 'no job ran or stopped: nothing is relabelled or re-dated');
+        });
+
+        await check('a turn that fails with no result of its own is its own agent\'s, not the agent of the result before it', async () => {
+            report(12, 30);
+            await refresh();
+            const res = await post('/api/v1/conductor', { folder: '/home/ada/third', machine: NODE, model: 'opus', safety: 'ask' });
+            assert.strictEqual(res.status, 201, res.text);
+            const id = res.json().task.id;
+            assert.strictEqual(calls.at(-1).args.agent, 'claude-code');
+            await endTurn(id, { agent: 'claude-code', session: 'sess_third_1' });
+            const claudeJob = (await messagesOf(id))[0].job_id;
+            report(95, 30);
+            await refresh();
+            await post(`/api/v1/conductor/${id}/messages`, { text: 'next' });
+            assert.strictEqual(calls.at(-1).args.agent, 'codex');
+            const r = await rowOf(id);
+            const codexJob = r.job_id;
+            // The machine went away: Run says failed and sends no result, so the row still holds Claude Code's.
+            const failed = async () => {
+                const updated = await t.ctx.tasks.applyEvent(await rowOf(id), { state: 'failed', job: { id: codexJob, state: 'failed' }, error: 'the machine went away' });
+                await t.ctx.tasks.afterEnd(updated.id);
+            };
+            await failed();
+            const last = await lastJobs();
+            assert.strictEqual(last.codex.job_id, codexJob);
+            assert.strictEqual(last.codex.state, 'failed');
+            assert.strictEqual(last['claude-code'].job_id, claudeJob, 'Claude Code\'s finished turn is not overwritten by Codex\'s failure');
+            assert.strictEqual(last['claude-code'].state, 'done');
+            const turn = (await messagesOf(id))[1];
+            assert.strictEqual(turn.job_id, codexJob);
+            assert.strictEqual(turn.agent, 'codex', 'the turn keeps the agent it ran on: its job sent no result naming another');
+            assert.doesNotMatch(String(turn.switch_note || ''), /instead of/, 'no "your machine ran Claude Code instead" for a job that said nothing');
+            assert.strictEqual(turn.session, null, 'nor Claude Code\'s session filed under Codex');
+            // The stream and the signed event both observe the same ending, a minute apart: the second changes nothing.
+            const realNow = Date.now;
+            Date.now = () => realNow() + 60_000;
+            try { await failed(); } finally { Date.now = realNow; }
+            assert.deepStrictEqual(await lastJobs(), last, 'the second observation neither relabels nor re-dates a last job');
+            assert.strictEqual((await messagesOf(id))[1].agent, 'codex');
+        });
+
+        await check('stopping a running turn: the agent that runs it has it as its last job, stopped; the lead agent\'s stays', async () => {
+            report(95, 30);
+            await refresh();
+            const res = await post('/api/v1/conductor', { folder: '/home/ada/other', machine: NODE, model: 'opus', safety: 'ask' });
+            assert.strictEqual(res.status, 201, res.text);
+            const id = res.json().task.id;
+            assert.strictEqual(calls.at(-1).args.agent, 'codex', 'the turn runs on Codex, the conductor is led by Claude Code');
+            const turnJob = (await rowOf(id)).job_id;
+            const before = await lastJobs();
+            const stopped = await post(`/api/v1/conductor/${id}/stop`, {});
+            assert.strictEqual(stopped.status, 200, stopped.text);
+            const last = await lastJobs();
+            assert.strictEqual(last.codex.job_id, turnJob, 'Run\'s cancelled event need not come: the stop records it');
+            assert.strictEqual(last.codex.task_id, id);
+            assert.strictEqual(last.codex.state, 'stopped');
+            assert.deepStrictEqual(last['claude-code'], before['claude-code'], 'Claude Code ran nothing here');
+            // Run's cancelled event late (no timings, the clock moved on), then twice, then a "succeeded" that lost
+            // the race with the stop.
+            const late = async (state, result) => t.ctx.tasks.applyEvent(await rowOf(id), { state, job: { id: turnJob, state, ...(result ? { result } : {}) }, error: null });
+            const stoppedAt = (await rowOf(id)).finished_at;
+            const realNow = Date.now;
+            Date.now = () => realNow() + 120_000;
+            try {
+                await late('cancelled');
+                await late('cancelled');
+                await late('succeeded', { ok: true, summary: 'late', log: [{ t: 'agent', agent: 'claude-code', session: 'sess_late' }] });
+            } finally { Date.now = realNow; }
+            const after = await lastJobs();
+            assert.deepStrictEqual(after.codex, last.codex, 'a late receipt neither revives nor re-dates the stopped turn');
+            assert.deepStrictEqual(after['claude-code'], before['claude-code'], 'nor writes it under the lead agent');
+            assert.strictEqual(new Date((await rowOf(id)).finished_at).toISOString(), new Date(stoppedAt).toISOString(), 'the task keeps the time it was stopped');
+            const attempt = await db.one('SELECT state FROM codes_attempts WHERE task_id = $1', [id]);
+            assert.strictEqual(attempt.state, 'stopped', 'nor waits again for a message: the stop is final');
+        });
+
+        await check('a Stop Run confirms with its own time: the task, its attempt and the machine\'s last job all end then', async () => {
+            report(95, 30);
+            await refresh();
+            const id = (await post('/api/v1/conductor', { folder: '/home/ada/run-time', machine: NODE, model: 'opus', safety: 'ask' })).json().task.id;
+            const turnJob = (await rowOf(id)).job_id;
+            // Run's cancelled reply carries the moment it really ended the job; Codes' own clock is 90 s on by then.
+            const ranUntil = new Date().toISOString();
+            const cancel = run.cancel;
+            const realNow = Date.now;
+            run.cancel = async (jobId) => { const j = jobs.get(jobId); j.state = 'cancelled'; j.timings = { finished_at: ranUntil }; return j; };
+            Date.now = () => realNow() + 90_000;
+            try {
+                assert.strictEqual((await post(`/api/v1/conductor/${id}/stop`, {})).status, 200);
+            } finally { run.cancel = cancel; Date.now = realNow; }
+            const row = await rowOf(id);
+            assert.strictEqual(row.outcome, 'stopped');
+            assert.strictEqual(new Date(row.finished_at).toISOString(), ranUntil, 'the task ends when Run ended its job');
+            const last = await lastJobs();
+            assert.strictEqual(last.codex.job_id, turnJob);
+            assert.strictEqual(last.codex.finished_at, ranUntil, 'the machine\'s last job ends then too');
+            const attempt = await db.one('SELECT state, finished_at FROM codes_attempts WHERE task_id = $1', [id]);
+            assert.strictEqual(attempt.state, 'stopped');
+            assert.strictEqual(new Date(attempt.finished_at).toISOString(), ranUntil, 'and so does its attempt: one time for the stop');
+        });
+
+        await check('a late cancelled receipt of a stopped turn never displaces a newer job on the same machine and agent', async () => {
+            report(95, 30);
+            await refresh();
+            const a = (await post('/api/v1/conductor', { folder: '/home/ada/late-a', machine: NODE, model: 'opus', safety: 'ask' })).json().task.id;
+            assert.strictEqual(calls.at(-1).args.agent, 'codex');
+            const aJob = (await rowOf(a)).job_id;
+            const realNow = Date.now;
+            try {
+                // Later than anything before it in this file: the stop is Codex's last job.
+                Date.now = () => realNow() + 10 * 60_000;
+                assert.strictEqual((await post(`/api/v1/conductor/${a}/stop`, {})).status, 200);
+                assert.strictEqual((await lastJobs()).codex.job_id, aJob);
+                // A minute later another conductor's Codex turn finishes on the machine: it is Codex's last job.
+                Date.now = () => realNow() + 11 * 60_000;
+                const b = (await post('/api/v1/conductor', { folder: '/home/ada/late-b', machine: NODE, model: 'opus', safety: 'ask' })).json().task.id;
+                assert.strictEqual(calls.at(-1).args.agent, 'codex');
+                const bJob = (await rowOf(b)).job_id;
+                await endTurn(b, { agent: 'codex', session: 'thr_late_b' });
+                const newer = await lastJobs();
+                assert.strictEqual(newer.codex.job_id, bJob);
+                // Two minutes later Run's cancelled receipt for the stopped turn arrives, without timings, twice.
+                Date.now = () => realNow() + 12 * 60_000;
+                const receipt = async () => t.ctx.tasks.applyEvent(await rowOf(a), { state: 'cancelled', job: { id: aJob, state: 'cancelled' }, error: null });
+                await receipt();
+                await receipt();
+                assert.deepStrictEqual(await lastJobs(), newer, 'the newer job stays the last one');
+            } finally { Date.now = realNow; }
         });
     } finally {
         await t.close();

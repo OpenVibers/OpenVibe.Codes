@@ -750,21 +750,26 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             if (RANK[state] < RANK[current.state] || TERMINAL.has(current.state)) return current;
             const changed = current.state !== state;
             const startedAt = next.startedAt || (next.job && next.job.timings && next.job.timings.started_at) || null;
-            const finishedAt = next.finishedAt || (next.job && next.job.timings && next.job.timings.finished_at) || (TERMINAL.has(state) ? store.iso() : null);
+            // Codes dates an ending it learns of without Run's time only once: a repeat of the same ending (the stream
+            // and the signed event, a redelivery, Run's cancelled receipt after a Stop) keeps the time already written.
+            const finishedAt = next.finishedAt || (next.job && next.job.timings && next.job.timings.finished_at) || (TERMINAL.has(state) && changed ? store.iso() : null);
             const result = next.result === undefined ? null : next.result;
             const error = next.error === undefined ? null : next.error;
+            // A conductor's row carries the turn before's result into the next turn. A turn whose job ends without a
+            // result of its own must not keep it: onTurnEnd reads the row as this turn's (its agent, session, summary).
+            const dropResult = current.kind === 'conductor' && changed && TERMINAL.has(state) && result == null;
             const updated = await db.one(
                 `UPDATE run_tasks SET state = $2,
-                    result = COALESCE($3::jsonb, result),
+                    result = CASE WHEN $10 THEN NULL ELSE COALESCE($3::jsonb, result) END,
                     error = COALESCE($4, error),
                     started_at = COALESCE($5::timestamptz, started_at),
                     finished_at = COALESCE($6::timestamptz, finished_at),
                     updated_at = $7,
                     model_plan = COALESCE($8::jsonb, model_plan),
                     role_runs = COALESCE($9::jsonb, role_runs),
-                    actor_cancel_job_id = CASE WHEN $10::boolean THEN NULL ELSE actor_cancel_job_id END
+                    actor_cancel_job_id = CASE WHEN $11::boolean THEN NULL ELSE actor_cancel_job_id END
                  WHERE id = $1 RETURNING *`,
-                [current.id, state, result == null ? null : JSON.stringify(result), error, startedAt, finishedAt, store.now(), result?.model_plan ? JSON.stringify(result.model_plan) : null, result?.role_runs ? JSON.stringify(result.role_runs) : null, TERMINAL.has(state)],
+                [current.id, state, result == null ? null : JSON.stringify(result), error, startedAt, finishedAt, store.now(), result?.model_plan ? JSON.stringify(result.model_plan) : null, result?.role_runs ? JSON.stringify(result.role_runs) : null, dropResult, TERMINAL.has(state)],
             );
             if (state === 'cancelled' && current.actor_cancel_job_id && current.actor_cancel_job_id === current.job_id && approvals) {
                 await approvals.stop(current.id, db);
@@ -789,10 +794,22 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                     // A conductor's attempt outlives every turn: the same session is resumed by the next message, so
                     // its end is not the attempt's end — it waits for the person.
                     if (current.kind === 'conductor') {
-                        await attemptStore.bind(attempt.id, {
-                            state: 'waiting', session: used.session, model: used.model, machine: machineOf(next.job),
+                        // A stopped conductor's attempt has ended for good: Run's late receipt never sets it waiting.
+                        const waiting = await attemptStore.bind(attempt.id, {
+                            state: ENDED.has(attempt.state) ? null : 'waiting', session: used.session, model: used.model, machine: machineOf(next.job),
                             started_at: updated.started_at || null,
                         });
+                        // The turn's job still finished on the machine: it is the machine's last job for the agent
+                        // that ran the turn, which failover may have made another than the attempt's lead agent. Read
+                        // from this job's own result: the row's may still be the turn before's when this one sent none.
+                        // Only the first word of an ending is the job's end: a repeat of it (a second observer, Run's
+                        // receipt after a Stop that already recorded it) is no new job and writes nothing.
+                        if (changed) {
+                            await attemptStore.noteLastJob({
+                                ...waiting, agent: await turnAgentOf(current, current.job_id, result), job_id: current.job_id,
+                                state: ATTEMPT_STATE[state] || 'failed', finished_at: updated.finished_at || store.iso(),
+                            }, { turn: true });
+                        }
                     } else {
                         let why = reasonOf(state, updated.error);
                         const interrupted = workerRestarted(state, updated.error, updated.started_at, next.result);
@@ -1884,7 +1901,8 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             await conductorTurns.closeTurns(row);
             const attempt = (await attemptStore.list(row.id))[0];
             if (attempt && !ENDED.has(attempt.state)) {
-                await attemptStore.end(attempt.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
+                // One time for the stop: the attempt ends when the task did (Run's time, or when Codes wrote the end).
+                await attemptStore.end(attempt.id, { state: 'stopped', reason: 'stopped', finished_at: row.finished_at || store.iso() });
             }
         }
         if (approvals) await approvals.stop(row.id, db);
@@ -1911,6 +1929,14 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
      * the job, returns { error, retry: true } so the caller tries again; Run no longer having the job (404) is a final
      * stop at once, and the job having ended already (409) needs no retry.
      */
+    /** The agent that ran a conductor's turn (its job `jobId`), from the job's own result and the turn's row. */
+    async function turnAgentOf(task, jobId, result) {
+        const turn = jobId
+            ? await db.maybe('SELECT agent FROM codes_conductor_messages WHERE task_id = $1 AND job_id = $2 ORDER BY n DESC LIMIT 1', [task.id, jobId])
+            : null;
+        return require('./conductor').turnAgent(result, turn, task);
+    }
+
     async function stopTask(row, { confirmCancel = false } = {}) {
         if (!row || !row.id) return { error: 'no such task' };
         // A benchmark task stopped on purpose stops its matrix: the cells still waiting for a slot are withdrawn first,
@@ -1958,7 +1984,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             return { deadline };
         });
         if (claim.closed) {
-            await endLiveAttempt(row.id);
+            await endLiveAttempt(row.id, claim.row && claim.row.finished_at);
             return { row: claim.row };
         }
         if (!claim.deadline) return claim;
@@ -2012,7 +2038,7 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             return await closeLocally(locked);
         });
         if (!closed) return null;
-        await endLiveAttempt(row.id);
+        await endLiveAttempt(row.id, closed.finished_at);
         return closed;
     }
 
@@ -2025,9 +2051,9 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         return await finishStop(cancelled);
     }
 
-    async function endLiveAttempt(taskId) {
+    async function endLiveAttempt(taskId, finishedAt = null) {
         const running = (await attemptStore.list(taskId)).slice().reverse().find((a) => !ENDED.has(a.state));
-        if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: store.iso() });
+        if (running) await attemptStore.end(running.id, { state: 'stopped', reason: 'stopped', finished_at: finishedAt || store.iso() });
     }
 
     /**

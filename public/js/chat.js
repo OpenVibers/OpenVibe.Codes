@@ -133,9 +133,16 @@
         // rows of its own shows Link's own list. A machine picked for another agent goes back to Auto.
         const whoSel = $('[data-ch-who]', form);
         const machineSel = $('[data-ch-machine]', form);
+        const officialSel = $('[data-ch-official]', form);
         function machinesForWho() {
             if (!whoSel || !machineSel) return;
             const agent = String(whoSel.value || '').split('|')[0];
+            if (officialSel) {
+                for (const opt of officialSel.options) {
+                    if (opt.dataset.agent) opt.hidden = !!agent && opt.dataset.agent !== agent;
+                }
+                if (officialSel.selectedOptions[0]?.hidden) officialSel.value = '';
+            }
             const own = (machineSel.dataset.chAgents || '').split(' ').includes(agent) ? agent : '';
             Array.from(machineSel.options).forEach((o) => { if (o.dataset.chFor != null) o.hidden = o.dataset.chFor !== own; });
             const cur = machineSel.selectedOptions[0];
