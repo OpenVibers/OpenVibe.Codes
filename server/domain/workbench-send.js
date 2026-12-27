@@ -38,30 +38,44 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
         const goes = await direct(who), said = words(text, 4000).trim();
         return await store.tx(async () => {
             const n = await locked(id);
+            if (!n.repository) throw fail(422, 'workbench.reference', 'this website is not ours: there is nothing our agents could change there');
             if (n.status === 'waiting' || n.status === 'sent' || n.status === 'working') {
                 if (said) throw fail(409, 'workbench.on_its_way', 'this note is already on its way: take it back first, or write a comment');
                 return { id, status: n.status };
             }
             if (n.job && !said) throw fail(422, 'workbench.answer', n.status === 'question' ? 'write your answer first' : 'write what is not right first');
-            if (said) await comment(who, id, said);
+            // The answer goes with it: let go no earlier than it was written.
+            const answer = said ? Date.parse((await comment(who, id, said)).at) : 0, at = Math.max(now(), answer);
             const status = goes ? 'sent' : 'waiting';
             await db.exec(`UPDATE workbench_notes SET status = $2, asked_by = $3, asked_at = $4, approved_by = $5, approved_rev = $6, approved_at = $7, claim = NULL, claim_until = NULL, done_at = NULL, updated_at = $4 WHERE id = $1`,
-                [id, status, who.subject, now(), goes ? who.subject : null, goes ? n.revision : null, goes ? now() : null]);
+                [id, status, who.subject, at, goes ? who.subject : null, goes ? n.revision : null, goes ? at : null]);
             await logged(who, id, goes ? 'sent' : 'asked to send');
             return { id, status };
         });
     }
 
-    async function approve(who, id, revision, comments) {
+    /**
+     * The pictures a note holds, as one value the owner's page carries back: another picture, one fewer, or another file kept
+     * under the same picture's id is another value. A count would not tell a picture swapped for another.
+     */
+    const version = (rows) => crypto.createHash('sha256').update(rows.map((r) => `${r.id} ${r.media_id}`).join('\n')).digest('hex').slice(0, 32);
+    const picturesOf = async (id) => version(await db.many('SELECT id, media_id FROM workbench_pictures WHERE note_id = $1 ORDER BY id', [id]));
+
+    /** `pictures` is the `pictures_version` of the note the owner read; left out, the owner saw no picture. */
+    async function approve(who, id, revision, comments, pictures) {
         if (!who.owner) throw fail(403, 'workbench.owner_only', 'only the owner lets a note go');
         await found(id);
         return await store.tx(async () => {
             const n = await locked(id);
             if (n.status !== 'waiting') return { id, status: n.status };
-            // The words the owner read are the ones that go.
-            const said = Number((await db.one('SELECT count(*) AS n FROM workbench_comments WHERE note_id = $1', [id])).n);
-            if (Number(revision) !== n.revision || Number(comments) !== said) throw Object.assign(fail(409, 'workbench.changed', 'the note was changed since you opened it: read it again'), { revision: n.revision });
-            await db.exec(`UPDATE workbench_notes SET status = 'sent', approved_by = $2, approved_rev = $3, approved_at = $4, updated_at = $4 WHERE id = $1`, [id, who.subject, n.revision, now()]);
+            if (!n.repository) throw fail(422, 'workbench.reference', 'this website is not ours: there is nothing our agents could change there');
+            // The words and the pictures the owner read are the ones that go.
+            const c = await db.one('SELECT count(*) AS n, max(created_at) AS last FROM workbench_comments WHERE note_id = $1', [id]);
+            const seen = pictures === undefined || pictures === null || pictures === '' ? version([]) : String(pictures);
+            if (Number(revision) !== n.revision || Number(comments) !== Number(c.n) || seen !== await picturesOf(id)) throw Object.assign(fail(409, 'workbench.changed', 'the note was changed since you opened it: read it again'), { revision: n.revision });
+            // Every comment read was written by then, and one written later is stamped after it (comment(), under this lock).
+            const at = Math.max(now(), Number(c.last) || 0);
+            await db.exec(`UPDATE workbench_notes SET status = 'sent', approved_by = $2, approved_rev = $3, approved_at = $4, updated_at = $4 WHERE id = $1`, [id, who.subject, n.revision, at]);
             await logged(who, id, 'approved');
             return { id, status: 'sent' };
         });
@@ -81,8 +95,14 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
         });
     }
 
-    /** Inside save()'s transaction, after a change: words nobody let go do not go. */
-    async function changed(who, old, revision) {
+    /** Inside save()'s or addPicture()'s transaction, after a change: words nobody let go do not go, nor a note about another website. */
+    async function changed(who, old, revision, repository = old.repository) {
+        if (old.status !== 'sent' && old.status !== 'waiting') return;
+        if (!repository) {
+            await db.exec(`UPDATE workbench_notes SET status = 'open', approved_by = NULL, approved_rev = NULL, approved_at = NULL WHERE id = $1`, [old.id]);
+            await logged(AGENTS, old.id, 'not sent', 'this website is not ours');
+            return;
+        }
         if (old.status !== 'sent') return;
         if (await direct(who)) await db.exec('UPDATE workbench_notes SET approved_by = $2, approved_rev = $3 WHERE id = $1', [old.id, who.subject, revision]);
         else await db.exec(`UPDATE workbench_notes SET status = 'waiting', approved_by = NULL, approved_rev = NULL, approved_at = NULL WHERE id = $1`, [old.id]);
@@ -116,6 +136,11 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
                 const x = await locked(n.id);
                 const free = (x.status === 'sent' && x.approved_rev === x.revision) || (x.status === 'working' && Number(x.claim_until) < now());
                 if (!free || x.approved_by !== n.approved_by) return null;
+                if (!x.repository) {
+                    await db.exec(`UPDATE workbench_notes SET status = 'open', approved_by = NULL, approved_rev = NULL, approved_at = NULL, claim = NULL, claim_until = NULL, updated_at = $2 WHERE id = $1`, [x.id, now()]);
+                    await logged(AGENTS, x.id, 'not sent', 'this website is not ours');
+                    return null;
+                }
                 if (!ok) {
                     await db.exec(`UPDATE workbench_notes SET status = 'waiting', approved_by = NULL, approved_rev = NULL, approved_at = NULL, claim = NULL, claim_until = NULL, updated_at = $2 WHERE id = $1`, [x.id, now()]);
                     await logged(AGENTS, x.id, 'waits again', 'who let it go may not any more');
@@ -162,7 +187,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
         if (n.status !== 'working' || !holds(n, token)) throw fail(409, 'workbench.claim', 'this note is not yours to read any more');
     }
 
-    return { ask, approve, takeBack, changed, people, setDirect, claim, report, claimed, direct };
+    return { ask, approve, takeBack, changed, people, setDirect, claim, report, claimed, direct, picturesOf };
 }
 
 module.exports = { createWorkbenchSend, AGENTS, CLAIM_MS, WORK_MS };

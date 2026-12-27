@@ -96,10 +96,11 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
             if (revision !== undefined && Number(revision) !== old.revision) throw Object.assign(fail(409, 'workbench.changed', 'the note was changed somewhere else meanwhile'), { revision: old.revision });
             const same = old.title === c.title && JSON.stringify(sorted(old.note)) === JSON.stringify(sorted(c.note));
             if (same) return { id, revision: old.revision, created: false };
+            const repository = repositoryOf(c.note.page.url);
             await db.exec(`UPDATE workbench_notes SET note = $2::jsonb, title = $3, places = $4, url = $5, site = $6, repository = $7, revision = revision + 1, updated_at = $8 WHERE id = $1`,
-                [id, JSON.stringify(c.note), c.title, c.places, c.note.page.url, c.site, repositoryOf(c.note.page.url), at]);
+                [id, JSON.stringify(c.note), c.title, c.places, c.note.page.url, c.site, repository, at]);
             await logged(who, id, 'changed');
-            await send.changed(who, old, old.revision + 1);
+            await send.changed(who, old, old.revision + 1, repository);
             return { id, revision: old.revision + 1, created: false };
         });
     }
@@ -132,7 +133,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         const [pictures, comments, history] = [await db.many('SELECT id, name, mime, bytes FROM workbench_pictures WHERE note_id = $1 ORDER BY created_at, id', [id]),
             await db.many('SELECT id, author, author_name, text, created_at FROM workbench_comments WHERE note_id = $1 ORDER BY created_at, id LIMIT 500', [id]),
             await db.many('SELECT at, actor_name, what, detail FROM workbench_log WHERE note_id = $1 ORDER BY id DESC LIMIT 50', [id])];
-        return { ...summary({ ...row, marks: row.note.marks.length, comments: comments.length }), may_change: mayChange(who, row), may_send: mayChange(who, row) && !!row.repository, sends_at_once: await send.direct(who), started: !!row.job, note: row.note,
+        return { ...summary({ ...row, marks: row.note.marks.length, comments: comments.length }), may_change: mayChange(who, row), may_send: mayChange(who, row) && !!row.repository, sends_at_once: await send.direct(who), started: !!row.job, note: row.note, pictures_version: await send.picturesOf(id),
             pictures: pictures.map((p) => ({ id: p.id, name: p.name, mime: p.mime, bytes: p.bytes })),
             comments: comments.map((c) => ({ id: c.id, author: { subject: c.author, name: c.author_name }, text: c.text, at: new Date(Number(c.created_at)).toISOString() })),
             history: history.reverse().map((h) => ({ at: new Date(Number(h.at)).toISOString(), who: h.actor_name, what: h.what, detail: h.detail })) };
@@ -152,8 +153,12 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         await found(id);
         const t = words(text, MAX.comment).trim();
         if (!t) throw fail(422, 'workbench.comment', 'write something first');
-        const c = { id: `cm_${crypto.randomBytes(12).toString('hex')}`, at: now() };
+        const c = { id: `cm_${crypto.randomBytes(12).toString('hex')}` };
         await store.tx(async () => {
+            // Stamped under the note's lock, after whatever let it go or answered it: a comment that waited for that lock is
+            // later than it, so it never counts as read by whoever let the note go.
+            const n = await db.one('SELECT approved_at, answered_at FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
+            c.at = Math.max(now(), Number(n.approved_at || 0) + 1, Number(n.answered_at || 0) + 1);
             await db.exec('INSERT INTO workbench_comments (id, note_id, author, author_name, text, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [c.id, id, who.subject, who.name, t, c.at]);
             await db.exec('UPDATE workbench_notes SET updated_at = $2 WHERE id = $1', [id, c.at]);
             await logged(who, id, 'commented');
@@ -217,7 +222,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
                 const have2 = await db.one('SELECT count(*) AS n FROM workbench_pictures WHERE note_id = $1', [id]);
                 if (Number(have2.n) >= MAX.pictures) throw fail(422, 'workbench.pictures', `a note holds up to ${MAX.pictures} pictures`);
                 // A picture is part of what goes: like a changed word, it goes only when somebody who may send put it there.
-                await send.changed(who, await db.one('SELECT id, status FROM workbench_notes WHERE id = $1', [id]), row.revision);
+                await send.changed(who, await db.one('SELECT id, status, repository FROM workbench_notes WHERE id = $1', [id]), row.revision);
                 const r = await db.maybe('INSERT INTO workbench_pictures (id, note_id, media_id, owner, name, mime, bytes, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING RETURNING id', [pictureId, id, put.id, row.author, line(name, 80) || 'Picture', mime, bytes.length, now()]);
                 if (!r) throw fail(409, 'workbench.picture', 'that picture is being kept by another request; send it again');
                 return true;

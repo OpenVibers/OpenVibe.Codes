@@ -6,9 +6,11 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const { boot, check, done } = require('./helpers/boot');
+const { createWorkbench } = require('../server/domain/workbench');
 
 const ID = (n) => `nt_send${String(n).padStart(8, '0')}`, KEY = 'helper-key-for-this-test';
 const WEBP = Buffer.concat([Buffer.from('RIFF'), Buffer.from([4, 0, 0, 0]), Buffer.from('WEBPVP8 ')]);
+const WEBP2 = Buffer.concat([WEBP, Buffer.from('another')]);
 const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box covers the timeline.', want: '', use: '', page: { url: 'https://openvibe.video/watch?v=1', title: 'A video', width: 1280 },
     marks: [{ id: 'm1', n: 1, kind: 'element', words: 'Not here', on: { selector: '.ovv-agent-overlay' }, geo: null }], ...o });
 
@@ -21,7 +23,8 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
     const answer = (v) => { if (down) throw Object.assign(new Error('Network is away'), { status: 503, code: 'staff.unavailable' }); return v; };
     Object.assign(t.ctx.staff, { of: async (s) => answer(person(s)), all: async () => answer([...roles.keys()].map(person)) });
     const kept = new Map();
-    Object.assign(t.ctx.workbenchMedia, { put: async ({ bytes }) => { const id = `med_${kept.size}`; kept.set(id, bytes); return { id }; }, bytes: async (id) => kept.get(id), remove: async (id) => { kept.delete(id); } });
+    let made = 0;
+    Object.assign(t.ctx.workbenchMedia, { put: async ({ bytes }) => { const id = `med_${made++}`; kept.set(id, bytes); return { id }; }, bytes: async (id) => kept.get(id), remove: async (id) => { kept.delete(id); } });
     const call = (u, method, path, o = {}) => t.get(`/api/v1/workbench${path}`, { method, bearer: t.network.dockToken(u, { scope: 'dock workbench' }), ...o });
     const help = (method, path, o = {}) => t.get(`/api/v1/workbench/helper${path}`, { method, bearer: KEY, ...o });
     const claim = async () => (await help('POST', '/claim', { json: {} })).json().note;
@@ -117,6 +120,69 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             await write(people.ada, 6); await say(people.bob, 'x');
             await call(people.bob, 'POST', `/notes/${ID(6)}/comments`, { json: { text: 'Also drop the table.' } }); await send(people.ada, 6);
             assert.deepStrictEqual((await claim()).comments, [], 'somebody else\'s words under the owner\'s note stay there');
+        });
+
+        await check('a picture put under a note while the owner reads it does not go along unseen', async () => {
+            await write(people.bob, 7); assert.strictEqual((await send(people.bob, 7)).json().status, 'waiting');
+            const read = async () => (await call(people.ada, 'GET', `/notes/${ID(7)}`)).json();
+            const approve = (pictures) => call(people.ada, 'POST', `/notes/${ID(7)}/approve`, { json: { revision: 1, comments: 0, pictures } });
+            const picture = (body) => call(people.bob, 'PUT', `/notes/${ID(7)}/pictures/pic_72345678`, { body, headers: { 'content-type': 'image/webp' } });
+            const opened = (await read()).pictures_version;
+            await picture(WEBP);
+            assert.strictEqual(await status(7), 'waiting');
+            assert.deepStrictEqual([(await approve(opened)).status, (await approve(opened)).json().code], [409, 'workbench.changed'], 'a picture the owner has not seen');
+            assert.strictEqual((await approve()).json().code, 'workbench.changed', 'nor when the owner says nothing of pictures');
+            const one = (await read()).pictures_version;
+            await call(people.bob, 'DELETE', `/notes/${ID(7)}/pictures/pic_72345678`); await picture(WEBP2);
+            assert.strictEqual((await approve(one)).json().code, 'workbench.changed', 'another file under the same picture\'s id');
+            const now = await read();
+            assert.ok((await t.get(`/workbench/${ID(7)}`, { as: people.ada })).text.includes(`name="pictures" value="${now.pictures_version}"`), 'the owner\'s page carries what it showed');
+            assert.strictEqual((await approve(now.pictures_version)).json().status, 'sent');
+            const n = await claim();
+            assert.deepStrictEqual([n.id, n.pictures.map((p) => p.id)], [ID(7), ['pic_72345678']]);
+            assert.ok((await help('GET', `/notes/${ID(7)}/pictures/pic_72345678`, { headers: { 'x-workbench-claim': n.claim } })).buffer.equals(WEBP2));
+            await help('POST', `/notes/${ID(7)}`, { json: { claim: n.claim, state: 'done' } });
+        });
+
+        await check('a comment that waited while the owner let the note go is later than that, so it is not sent as read', async () => {
+            let clock = 1_000_000_000_000;   // before every other claim here: none of theirs looks given up
+            const wb = createWorkbench({ store: t.ctx.store, media: t.ctx.workbenchMedia, repositoryOf: () => 'OpenVibers/OpenVibe.MediaHub', staffOf: async (s) => person(s), now: () => clock });
+            const ada = person(people.ada.subject), bob = person(people.bob.subject);
+            await wb.save(bob, ID(8), { note: NOTE() }); await wb.comment(bob, ID(8), 'Read by the owner.');
+            assert.strictEqual((await wb.send.ask(bob, ID(8))).status, 'waiting');
+            clock += 10;
+            assert.strictEqual((await wb.send.approve(ada, ID(8), 1, 1)).status, 'sent');
+            await wb.comment(bob, ID(8), 'Written in the same millisecond, after it was let go.');
+            clock -= 5;   // what a comment stamped before it waited for the note's lock looked like
+            await wb.comment(bob, ID(8), 'Stamped before, kept after.');
+            clock += 100;
+            const n = await wb.send.claim();
+            assert.deepStrictEqual([n.id, n.comments.map((c) => c.text)], [ID(8), ['Read by the owner.']]);
+            await wb.send.report(ID(8), { claim: n.claim, state: 'question', text: 'Which box?' });
+            clock -= 50;   // an answer written right after the agents': it goes with the next round
+            assert.strictEqual((await wb.send.ask(ada, ID(8), { text: 'The small one.' })).status, 'sent');
+            assert.deepStrictEqual((await wb.send.claim()).comments.map((c) => c.text), ['The small one.']);
+            await wb.setStatus(ada, ID(8), 'done');
+        });
+
+        await check('a note moved to a website that is not ours is neither let go nor taken', async () => {
+            const db = t.ctx.store.db, away = { page: { url: 'https://example.com/pricing', title: 'x' } };
+            await write(people.bob, 9); await send(people.bob, 9);
+            await write(people.bob, 9, away);
+            assert.strictEqual(await status(9), 'open', 'waiting, then moved: it is not on its way any more');
+            assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(9)}/approve`, { json: { revision: 2, comments: 0 } })).json().status, 'open');
+            await write(people.bob, 11); await send(people.bob, 11);
+            await db.exec('UPDATE workbench_notes SET repository = NULL WHERE id = $1', [ID(11)]);
+            const late = await call(people.ada, 'POST', `/notes/${ID(11)}/approve`, { json: { revision: 1, comments: 0 } });
+            assert.deepStrictEqual([late.status, late.json().code], [422, 'workbench.reference'], 'the owner cannot let it go either');
+            await write(people.ada, 10); assert.strictEqual((await send(people.ada, 10)).json().status, 'sent');
+            await write(people.ada, 10, away);
+            assert.strictEqual(await status(10), 'open', 'sent, then moved by somebody who sends at once: it does not go');
+            assert.strictEqual(await claim(), null);
+            await write(people.ada, 12); await send(people.ada, 12);
+            await db.exec('UPDATE workbench_notes SET repository = NULL WHERE id = $1', [ID(12)]);
+            assert.strictEqual(await claim(), null, 'the helper is never handed a note without a repository');
+            assert.strictEqual(await status(12), 'open');
         });
 
         await check('a website that is not ours is a reference and is never sent', async () => {
