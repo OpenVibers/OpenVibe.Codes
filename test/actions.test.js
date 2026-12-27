@@ -101,10 +101,17 @@ const DAY = 86_400_000;
             const cases = [
                 [{ state: 'failed', error: 'run.job.failed: Merge conflict' }, 'conflict', 'failed'],
                 [{ state: 'failed', error: 'CONFLICT (content): Merge conflict in fixture.js' }, 'conflict', 'failed'],
+                // Git names the conflict kind in the parentheses; add/add is the same stop as content.
+                [{ state: 'failed', error: 'CONFLICT (add/add): Merge conflict in fixture.js' }, 'conflict', 'failed'],
                 [{ state: 'succeeded', outcome: 'unfinished', result: { ok: false, summary: gitStop } }, 'conflict', 'failed'],
                 [{ state: 'succeeded', outcome: 'done', result: { ok: false, summary: gitStop } }, 'succeeded', 'done'],
                 [{ state: 'succeeded', outcome: 'stopped', result: { ok: false, summary: gitStop } }, 'succeeded', 'done'],
                 [{ state: 'succeeded', result: { ok: false, error: 'Merge conflict' } }, 'conflict', 'failed'],
+                [{ state: 'succeeded', result: { ok: false, error: 'CONFLICT (add/add): Merge conflict in fixture.js' } }, 'conflict', 'failed'],
+                [{ state: 'failed', error: 'CONFLICT (modify/delete): fixture.js deleted in HEAD and modified in topic.' }, 'conflict', 'failed'],
+                [{ state: 'failed', error: 'CONFLICT (add/add): Merge conflict in fixture.js\nCONFLICT (content): Merge conflict in other.js' }, 'conflict', 'failed'],
+                [{ state: 'failed', error: 'CONFLICT (add/add): Merge conflict in fixture.js\ndisk full' }, 'failed', 'failed'],
+                [{ state: 'failed', error: 'CONFLICT (add/add) Merge conflict in fixture.js' }, 'failed', 'failed'],
                 [{ state: 'succeeded', result: { ok: true, summary: gitStop } }, 'succeeded', 'done'],
                 [{ state: 'succeeded', result: { summary: gitStop } }, 'succeeded', 'done'],
                 [{ state: 'failed', error: 'run.job.failed: No merge conflict', result: { ok: false, summary: gitStop } }, 'failed', 'failed'],

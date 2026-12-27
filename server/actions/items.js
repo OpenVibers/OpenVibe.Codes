@@ -55,6 +55,11 @@ function stepsOf(row) {
     return result.log.filter((line) => line && typeof line === 'object' && line.t === 'tool').length;
 }
 
+// Git names the conflict kind in the parentheses: content, add/add, modify/delete, rename/rename,
+// file/directory, distinct types... A diagnostic made only of such lines is a merge stop.
+const GIT_CONFLICT_LINE = String.raw`CONFLICT \([a-z]+(?:[ /][a-z]+)*\): [^\r\n]+`;
+const GIT_CONFLICT_LINES = new RegExp(`^${GIT_CONFLICT_LINE}(?:\\r?\\n${GIT_CONFLICT_LINE})*$`);
+
 // The feed can be more specific without changing codes.task@1 or introducing a sixth bucket.
 // Match a terminal diagnostic, not a prompt, an intermediate tool log or a mention in prose.
 function feedState(row, presented) {
@@ -73,7 +78,7 @@ function feedState(row, presented) {
     if (typeof reason !== 'string') return state;
     const diagnostic = reason.trim().replace(/^run\.job\.failed:\s*/i, '');
     if (/^merge conflict[.!]?$/i.test(diagnostic)
-        || /^CONFLICT \(content\): Merge conflict in [^\r\n]+$/.test(diagnostic)
+        || GIT_CONFLICT_LINES.test(diagnostic)
         || /(?:^|\n)Automatic merge failed; fix conflicts and then commit the result\.$/.test(diagnostic)) return 'conflict';
     return state;
 }
