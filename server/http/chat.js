@@ -26,6 +26,7 @@ const thread = require('openvibe-shared/thread');
 const { readiness, optionAttrs } = require('../domain/readiness');
 const start = require('./start');
 const machineChoice = require('../domain/machine-choice');
+const { officialReadiness } = require('./official-readiness');
 const { formBody } = require('./upload');
 const { bridgePageOn } = require('./bridge-page');
 
@@ -510,7 +511,7 @@ function createChatRoutes(ctx) {
 
     // ── Pages ────────────────────────────────────────────────────────────────────────────────────────────────────
     /** The frame every signed-in page shares: the rail, the conversation (or a page) and, for a task, the panel. */
-    async function frame(req, res, { currentId = null, title, heading = null, state = '', turns = [], empty = '', composerHtml = '', panel = '', streamUrl = '', start = false, page = null, here = '', css = [], scripts = [], styles = [], sharedScripts = [] }) {
+    async function frame(req, res, { currentId = null, status = 200, title, heading = null, state = '', turns = [], empty = '', composerHtml = '', panel = '', streamUrl = '', start = false, page = null, here = '', css = [], scripts = [], styles = [], sharedScripts = [] }) {
         const rows = await conversations(req.viewer.subject);
         const waiting = approvals ? await approvals.inbox(req.viewer.subject).catch(() => []) : [];
         const waitingIds = new Set(waiting.map((a) => a.task_id));
@@ -524,7 +525,7 @@ function createChatRoutes(ctx) {
         // The kit's composer (ov-composer.js) is here, not fetched by the thread's script at runtime: Codes' own
         // script joins it (the files' transport) before a person can pick anything.
         const shared = [...new Set(['kit-web.js', 'ov-thread.js', 'ov-composer.js', 'ov-upload.js', ...sharedScripts])];
-        return send(res, 200, { viewer: req.viewer, config, path: req.originalUrl, title: `${title} · Codes`, css: [...css, 'css/chat.css'], styles: ['kit.css', 'thread.css', 'ov-upload.css', ...styles], sharedScripts: shared, scripts: [...scripts, 'js/md.js', 'js/chat.js'], body: raw(body) });
+        return send(res, status, { viewer: req.viewer, config, path: req.originalUrl, title: `${title} · Codes`, css: [...css, 'css/chat.css'], styles: ['kit.css', 'thread.css', 'ov-upload.css', ...styles], sharedScripts: shared, scripts: [...scripts, 'js/md.js', 'js/chat.js'], body: raw(body) });
     }
 
     /** The panel: who worked on it, and where the work is. */
@@ -621,8 +622,8 @@ function createChatRoutes(ctx) {
         return [thread.turn({ avatar: false, attrs: { id: 'kept', role: 'status' }, reply: thread.card({ tone: 'ok', text, form: { action: `/tasks/${encodeURIComponent(row.id)}/${action}`, buttons: [{ name: action, value, label, quiet: true }] } }) })];
     }
 
-    ctx.chatShell = (req, res, { title, body, css = [], scripts = [], styles = [], sharedScripts = [], here = '' }) => frame(req, res, {
-        title, page: body, here, css, scripts, styles, sharedScripts,
+    ctx.chatShell = (req, res, { title, body, status = 200, css = [], scripts = [], styles = [], sharedScripts = [], here = '' }) => frame(req, res, {
+        title, status, page: body, here, css, scripts, styles, sharedScripts,
     });
 
     /** The person's machines, for the line that says where the work runs: never more than 1.5 s, never fatal. */
@@ -678,11 +679,12 @@ function createChatRoutes(ctx) {
     r.get('/', async (req, res, next) => {
         if (!viewer(req)) return next();
         const settings = await userSettings.get(req.viewer.subject).catch(() => ({}));
-        const [repos, mine, compute, reported] = await Promise.all([
+        const [repos, mine, compute, reported, officialNodes] = await Promise.all([
             github ? github.recent(req.viewer.subject, 6).catch(() => []) : [],
             machinesFor(req),
             computeFor(req),
             fleet ? fleet.latest(req.viewer.subject).catch(() => null) : null,
+            fleet?.publicNodes ? fleet.publicNodes() : null,
         ]);
         const asked = String(req.query.repo || '');
         // A repository shows by its name (owner/name), not a cut-off URL; the server reads either.
@@ -753,7 +755,8 @@ function createChatRoutes(ctx) {
         // In the bar: the clip and, for your own code, the repository (the one choice that cannot be guessed). Everything
         // else is behind Options (11-09, the owner: "too many options… hidden under a cog"), and a changed one shows as a chip.
         const pickers = repoPick;
-        const options = kindPick + projectPick + whoPicker(agentKnown ? `${askedAgent}|` : settings.default_agent ? `${settings.default_agent}|` : '', { cls: 'ch-for-agents', ready, catalog }) + effortPicker('', 'ch-for-agents') + runsOnPicker;        // The repositories a person used last are a tap away (the box also searches every one they can reach).
+        const options = kindPick + projectPick + whoPicker(agentKnown ? `${askedAgent}|` : settings.default_agent ? `${settings.default_agent}|` : '', { cls: 'ch-for-agents', ready, catalog }) + effortPicker('', 'ch-for-agents') + runsOnPicker + officialReadiness(agentList, officialNodes);
+        // The repositories a person used last are a tap away (the box also searches every one they can reach).
         const newRepo = `<a class="ch-chip ch-chip-new" href="/git">${ico('new')}New on OpenVibe Git</a>`;
         const recent = `<div class="ch-recent ch-for-code" role="group" aria-label="Your repositories">${newRepo}${repos.length > 1 ? repos.map((x) => `<button class="ch-chip" type="button" data-ch-saved-repo="${esc(x.url)}">${ico('repo')}${esc(x.full_name)}</button>`).join('') : ''}</div>`;
         const picked = `<p class="ch-picked ch-for-openvibe" data-ch-picked data-ch-match-url="/chat/match" aria-live="polite">${ico('ov')}<span data-ch-picked-text>Say what you want changed and which site, in your own words: Codes works out which projects to change.</span></p>`;

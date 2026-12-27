@@ -187,6 +187,7 @@ html[data-ov-motion=off] .ch-spark-list[aria-hidden],html[data-ov-motion=off] .c
 .ovt-opts-body .ch-pick:hover{background:color-mix(in srgb,var(--ch-ink) 8%,transparent)}
 .ovt-opts-body .ch-pick .ch-sr,.ovt-opts-body .ch-kinds>.ch-sr{position:static;width:auto;height:auto;overflow:visible;clip:auto;flex:none;min-width:88px;color:var(--ch-muted);font-size:13px;font-weight:600}
 .ovt-opts-body .ch-pick select{flex:1;max-width:none;height:100%;font-size:15px;text-align:right;text-align-last:right;padding-right:6px}
+.ovt-opts-body .ch-pick [data-ch-official]{min-width:0;text-overflow:ellipsis}
 .ovt-opts-body .ch-pick .ch-i:not(.ch-caret){display:none}
 .ovt-opts-body .ch-pick .ch-caret{right:14px}
 .ovt-opts-body .ch-kinds{display:flex;flex-wrap:wrap;gap:6px;padding:10px 12px 12px;border-radius:14px;background:color-mix(in srgb,var(--ch-ink) 5%,transparent)}

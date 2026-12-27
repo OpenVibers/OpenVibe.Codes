@@ -389,6 +389,14 @@ async function createApp(opts = {}) {
     // The owner's repository sources (ask 348): the dropdown's sources and their order.
     ctx.adminRepos = require('./http/admin-repos').createAdminRepos(ctx);
     app.use('/api/v1', ctx.adminRepos.api);
+    // The Workbench's shared notes (staff only): the API for the Companion's staff build, and the same as pages.
+    {
+        ctx.workbenchMedia = require('./media').createMedia({ config, log });
+        ctx.staff = require('./domain/staff').createStaff({ config });
+        ctx.workbench = require('./domain/workbench').createWorkbench({ store, media: ctx.workbenchMedia, repositoryOf: require('./domain/site-repositories').repositoryOf, log });
+        ctx.workbenchRoutes = require('./http/workbench').createWorkbenchRoutes({ config, sso, staff: ctx.staff, workbench: ctx.workbench, shell: (...a) => ctx.chatShell(...a), log });
+    }
+    app.use('/api/v1', ctx.workbenchRoutes.api);
     // Hosted coding jobs (plan 271): owner-only; new jobs only while CODES_HOSTED_JOBS is on.
     ctx.hostedJobs = require('./domain/hosted-jobs').createHostedJobs({ config, store, run, runTokens, log });
     app.use('/api/v1', require('./http/admin-hosted-jobs').createAdminHostedJobs(ctx).api);
@@ -437,6 +445,7 @@ async function createApp(opts = {}) {
     app.use(require('./http/chat').createChatRoutes(ctx));
     app.use(require('./http/git').createGitRoutes(ctx));   // after the chat app: it renders in ctx.chatShell
     app.use(ctx.adminRepos.page);
+    app.use(ctx.workbenchRoutes.page);
     app.use(require('./http/admin-model-plans').createAdminModelPlans(ctx));
     app.use(ctx.githubLearningRoutes.page);
     // C4 workspace pages sit before the legacy marketing pages and share the existing owner-scoped task store.

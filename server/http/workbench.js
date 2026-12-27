@@ -1,0 +1,154 @@
+'use strict';
+/**
+ * The Workbench's shared notes, for our staff only: the API the Companion's staff build talks to, and the same list as
+ * pages for a phone or a computer without it.
+ *
+ *   GET    /api/v1/workbench/me                         who is asking: { subject, name, owner }
+ *   GET    /api/v1/workbench/notes                      ?site= &author= &status= (or unfinished) &before= &limit=
+ *   GET    /api/v1/workbench/filters                    the sites and people there are notes of
+ *   POST   /api/v1/workbench/same                       { url, selectors, except } → unfinished notes on the same thing
+ *   GET    /api/v1/workbench/notes/:id                  the note, its pictures, comments and history
+ *   PUT    /api/v1/workbench/notes/:id                  { note, revision? } → { id, revision, created }
+ *   DELETE /api/v1/workbench/notes/:id
+ *   POST   /api/v1/workbench/notes/:id/status           { status: 'done' | 'open' }
+ *   POST   /api/v1/workbench/notes/:id/comments         { text }
+ *   PUT    /api/v1/workbench/notes/:id/pictures/:pic    the file itself; ?name=
+ *   GET, DELETE …/pictures/:pic                         the file itself; gone for good
+ *   GET    /workbench, /workbench/:id                          the pages; POST /workbench/:id for a comment or its status
+ *
+ * One guard stands before every route. It takes the Companion's token (its own issuer, the scope `workbench`; it carries
+ * no role on purpose) or a signed-in session, and asks OpenVibe.Network whether that person holds staff.console.access
+ * now (server/domain/staff.js). A session's cookie is sent by the browser on its own, so with it a change must come from
+ * one of our own pages. No route sends a cross-origin header: a website can neither read an answer nor send a note.
+ */
+const express = require('express');
+const { http } = require('openvibe-contracts');
+const { esc } = require('../render/html');
+const { asyncRouter } = require('./router');
+
+const SCOPE = 'workbench', CAPABILITY = 'staff.console.access';
+const STATUS = { open: 'Open', waiting: 'Waiting for approval', sent: 'Sent', working: 'Being worked on', question: 'Needs an answer', done: 'Done' };
+const PER_MINUTE = 240;
+
+function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Date.now, log = console }) {
+    const api = asyncRouter(), page = asyncRouter();
+    const origin = new URL(config.baseUrl).origin;
+    const problem = (req, res, status, code, detail, more) => http.sendProblem(res, status, code, { detail, ctx: req.ov, ...(more || {}) });
+    const bearerOf = (req) => { const h = String(req.get('authorization') || ''); return h.startsWith('Bearer ') ? h.slice(7).trim() : ''; };
+    const counts = new Map();
+    function tooMany(subject) {
+        const minute = Math.floor(now() / 60000), c = counts.get(subject);
+        if (!c || c.minute !== minute) { if (counts.size > 500) counts.clear(); counts.set(subject, { minute, n: 1 }); return false; }
+        return ++c.n > PER_MINUTE;
+    }
+
+    /** → the staff member, or { status, code, detail }. */
+    async function who(req) {
+        const token = bearerOf(req);
+        let subject = null;
+        if (token) {
+            const v = await sso.dockViewer(token, SCOPE);
+            if (!v.viewer) return { status: v.status, code: v.code, detail: v.status === 403 ? 'sign in to the Workbench again: this sign-in was not for it' : 'sign in first' };
+            subject = v.viewer.subject;
+        } else if (req.viewer && req.viewer.kind === 'user' && req.viewer.subject) {
+            if (!['GET', 'HEAD'].includes(req.method) && req.get('origin') !== origin) return { status: 403, code: 'cross_site', detail: 'a change comes from one of our own pages' };
+            subject = req.viewer.subject;
+        } else return { status: 401, code: 'auth.required', detail: 'sign in first' };
+        let s;
+        try { s = await staff.of(subject); } catch (e) { log.warn(`[workbench] ${String(e && e.message).slice(0, 160)}`); return { status: 503, code: 'staff.unavailable', detail: 'OpenVibe.Network did not say who is staff; try again in a moment' }; }
+        if (!s || !s.can(CAPABILITY)) return { status: 403, code: 'workbench.staff_only', detail: 'The Workbench is for our staff' };
+        if (tooMany(subject)) return { status: 429, code: 'rate_limited', detail: 'too many requests in this minute' };
+        return { staff: s };
+    }
+
+    api.use('/workbench', async (req, res, next) => {
+        res.set({ 'Cache-Control': 'private, no-store', Vary: 'Authorization, Cookie' });
+        const w = await who(req);
+        if (!w.staff) return problem(req, res, w.status, w.code, w.detail);
+        req.staff = w.staff;
+        return next();
+    });
+    /** A refusal the rules made is said as it is; anything else is ours and says nothing. */
+    const run = (fn) => async (req, res, next) => {
+        try { return await fn(req, res); } catch (e) {
+            if (!e || !e.code || !Number.isInteger(e.status)) return next(e);
+            return problem(req, res, e.status, e.code, e.message, e.revision ? { extensions: { revision: e.revision } } : null);
+        }
+    };
+    const json = express.json({ limit: '400kb' }), small = express.json({ limit: '40kb' });
+    const file = express.raw({ type: ['image/webp', 'image/png', 'image/jpeg'], limit: '10mb' });
+    api.get('/workbench/me', run((req, res) => res.json({ subject: req.staff.subject, name: req.staff.name, owner: req.staff.owner })));
+    api.get('/workbench/notes', run(async (req, res) => res.json(await workbench.list(req.query))));
+    api.get('/workbench/filters', run(async (_req, res) => res.json(await workbench.filters())));
+    api.post('/workbench/same', small, run(async (req, res) => res.json(await workbench.same((req.body || {}).url, (req.body || {}).selectors, (req.body || {}).except))));
+    api.get('/workbench/notes/:id', run(async (req, res) => res.json(await workbench.read(req.staff, req.params.id))));
+    api.put('/workbench/notes/:id', json, run(async (req, res) => { const r = await workbench.save(req.staff, req.params.id, req.body || {}); res.status(r.created ? 201 : 200).json(r); }));
+    api.delete('/workbench/notes/:id', run(async (req, res) => res.json(await workbench.remove(req.staff, req.params.id))));
+    api.post('/workbench/notes/:id/status', small, run(async (req, res) => res.json(await workbench.setStatus(req.staff, req.params.id, (req.body || {}).status))));
+    api.post('/workbench/notes/:id/comments', small, run(async (req, res) => res.status(201).json(await workbench.comment(req.staff, req.params.id, (req.body || {}).text))));
+    api.put('/workbench/notes/:id/pictures/:pic', file, run(async (req, res) => {
+        const r = await workbench.addPicture(req.staff, req.params.id, req.params.pic, { bytes: Buffer.isBuffer(req.body) ? req.body : null, mime: String(req.get('content-type') || '').split(';')[0].trim(), name: req.query.name });
+        res.status(r.created ? 201 : 200).json(r);
+    }));
+    api.delete('/workbench/notes/:id/pictures/:pic', run(async (req, res) => res.json(await workbench.removePicture(req.staff, req.params.id, req.params.pic))));
+    api.get('/workbench/notes/:id/pictures/:pic', run(async (req, res) => {
+        const p = await workbench.picture(req.params.id, req.params.pic);
+        res.set({ 'Content-Type': p.mime, 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'inline', 'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Security-Policy': "default-src 'none'; sandbox" }).send(p.bytes);
+    }));
+
+    // ── The pages ───────────────────────────────────────────────────────────────────────────────────────────────────
+    const when = (t) => `<time datetime="${esc(t)}">${esc(new Date(t).toISOString().slice(0, 16).replace('T', ' '))}</time>`;
+    const badge = (s) => `<span class="wb-status is-${esc(s)}">${esc(STATUS[s] || s)}</span>`;
+    async function guard(req, res) {
+        if (!req.viewer || req.viewer.kind !== 'user') { res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`); return null; }
+        const w = await who(req);
+        if (w.staff) return w.staff;
+        shell(req, res, { status: w.status, title: 'Workbench', body: `<div class="c4"><main class="c4-main"><h1>Workbench</h1><p>${esc(w.detail)}</p></main></div>`, css: ['css/c4.css'], here: '/workbench' });
+        return null;
+    }
+    const css = ['css/c4.css', 'css/workbench.css'];
+    page.use('/workbench', (_req, res, next) => { res.set({ 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex' }); next(); });
+    page.get('/workbench', async (req, res) => {
+        if (!await guard(req, res)) return;
+        const q = { site: String(req.query.site || ''), author: String(req.query.author || ''), status: Object.hasOwn(STATUS, String(req.query.status)) || req.query.status === 'all' ? String(req.query.status) : 'unfinished', before: req.query.before };
+        const [l, f] = [await workbench.list({ ...q, status: q.status === 'all' ? undefined : q.status }), await workbench.filters()];
+        const pick = (name, label, rows, value) => `<label>${label}<select name="${name}">${rows.map(([v, t]) => `<option value="${esc(v)}"${v === value ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
+        const more = l.next ? `<p><a class="c4-button" href="/workbench?${esc(new URLSearchParams({ site: q.site, author: q.author, status: q.status, before: l.next }).toString())}">Older notes</a></p>` : '';
+        shell(req, res, { title: 'Workbench', css, here: '/workbench', body: `<div class="c4"><main class="c4-main wb">
+<h1>Workbench</h1><p>What our staff marked, on every site.</p>
+<form class="wb-filters" method="get" action="/workbench">${pick('site', 'Site', [['', 'Every site'], ...f.sites.map((s) => [s.site, `${s.site} (${s.notes})`])], q.site)}${pick('author', 'Person', [['', 'Everybody'], ...f.people.map((p) => [p.subject, `${p.name} (${p.notes})`])], q.author)}${pick('status', 'Status', [['unfinished', 'Not done'], ['all', 'All'], ...Object.entries(STATUS)], q.status)}<button class="c4-button" type="submit">Show</button></form>
+${l.notes.length ? `<ul class="wb-notes">${l.notes.map((n) => `<li><a href="/workbench/${esc(n.id)}"><b>${esc(n.title)}</b><small>${esc(n.site)} · ${esc(n.author.name)} · ${n.marks} ${n.marks === 1 ? 'mark' : 'marks'}${n.comments ? ` · ${n.comments} ${n.comments === 1 ? 'comment' : 'comments'}` : ''} · ${when(n.updated_at)}</small></a>${badge(n.status)}</li>`).join('')}</ul>${more}` : '<p>No notes here yet. Open a page, press Alt+Shift+M and mark something.</p>'}
+</main></div>` });
+    });
+    page.get('/workbench/:id', async (req, res) => {
+        const me = await guard(req, res);
+        if (!me) return;
+        let n;
+        try { n = await workbench.read(me, req.params.id); } catch (e) { if (e.status !== 404) throw e; shell(req, res, { status: 404, title: 'No such note', css, here: '/workbench', body: '<div class="c4"><main class="c4-main"><h1>No such note</h1><p><a href="/workbench">All notes</a></p></main></div>' }); return; }
+        const said = (t) => (t && t.trim() ? `<p class="wb-said">${esc(t)}</p>` : ''), error = String(req.query.error || '').slice(0, 200);
+        const mark = (m) => `<li><span class="wb-n">${m.n}</span><div>${said(m.words) || ''}<code>${esc((m.on && (m.on.selector || m.on.name)) || 'the page')}</code>${m.on && m.on.text ? `<blockquote title="Copied from the page">${esc(m.on.text)}</blockquote>` : ''}</div></li>`;
+        shell(req, res, { title: n.title, css, here: '/workbench', body: `<div class="c4"><main class="c4-main wb">
+<p><a href="/workbench">All notes</a></p><h1>${esc(n.title)}</h1>
+<p class="wb-meta">${badge(n.status)} ${esc(n.author.name)} · ${when(n.created_at)} · <a href="${esc(n.url)}" rel="noopener noreferrer nofollow">${esc(n.site)}</a>${n.repository ? ` · <a href="https://github.com/${esc(n.repository)}">${esc(n.repository.split('/')[1])}</a>` : ''}</p>
+${error ? `<p class="notice c4-notice c4-notice-bad" role="alert">${esc(error)}</p>` : ''}${said(n.note.text)}${n.note.want ? `<h2>What it should be instead</h2>${said(n.note.want)}` : ''}${n.note.use ? `<h2>What to do with it</h2>${said(n.note.use)}` : ''}
+${n.pictures.length ? `<div class="wb-pictures">${n.pictures.map((p) => `<a href="/api/v1/workbench/notes/${esc(n.id)}/pictures/${esc(p.id)}"><img src="/api/v1/workbench/notes/${esc(n.id)}/pictures/${esc(p.id)}" alt="${esc(p.name)}" loading="lazy"></a>`).join('')}</div>` : ''}
+${n.note.marks.length ? `<h2>Marks</h2><ol class="wb-marks">${n.note.marks.map(mark).join('')}</ol>` : ''}
+<h2>Comments</h2>${n.comments.length ? `<ul class="wb-comments">${n.comments.map((c) => `<li><b>${esc(c.author.name)}</b> <small>${when(c.at)}</small>${said(c.text)}</li>`).join('')}</ul>` : '<p>Nobody said anything yet.</p>'}
+<form method="post" action="/workbench/${esc(n.id)}" class="wb-write"><label for="text">Your comment</label><textarea id="text" name="text" rows="3" maxlength="4000" required></textarea><button class="c4-button" type="submit" name="do" value="comment">Comment</button></form>
+${n.may_change ? `<form method="post" action="/workbench/${esc(n.id)}"><button class="c4-button" type="submit" name="do" value="${n.status === 'done' ? 'open' : 'done'}">${n.status === 'done' ? 'Open it again' : 'Mark as done'}</button></form>` : ''}
+<details class="wb-history"><summary>What happened</summary><ul>${n.history.map((h) => `<li>${when(h.at)} ${esc(h.who)} ${esc(h.what)}</li>`).join('')}</ul></details>
+</main></div>` });
+    });
+    page.post('/workbench/:id', express.urlencoded({ extended: false, limit: '40kb' }), async (req, res) => {
+        const me = await guard(req, res);
+        if (!me) return;
+        const b = req.body || {}, back = `/workbench/${encodeURIComponent(req.params.id)}`;
+        try {
+            if (b.do === 'comment') await workbench.comment(me, req.params.id, b.text); else await workbench.setStatus(me, req.params.id, b.do);
+            res.redirect(303, back);
+        } catch (e) { if (!e || !e.code || !Number.isInteger(e.status)) throw e; res.redirect(303, `${back}?error=${encodeURIComponent(e.message)}`); }
+    });
+    return { api, page };
+}
+
+module.exports = { createWorkbenchRoutes, SCOPE, CAPABILITY };
