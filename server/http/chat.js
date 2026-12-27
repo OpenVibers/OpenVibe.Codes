@@ -26,6 +26,7 @@ const thread = require('openvibe-shared/thread');
 const { readiness, optionAttrs } = require('../domain/readiness');
 const start = require('./start');
 const machineChoice = require('../domain/machine-choice');
+const { officialReadiness } = require('./official-readiness');
 const { formBody } = require('./upload');
 const { bridgePageOn } = require('./bridge-page');
 
@@ -640,11 +641,12 @@ function createChatRoutes(ctx) {
     r.get('/', async (req, res, next) => {
         if (!viewer(req)) return next();
         const settings = await userSettings.get(req.viewer.subject).catch(() => ({}));
-        const [repos, mine, compute, reported] = await Promise.all([
+        const [repos, mine, compute, reported, officialNodes] = await Promise.all([
             github ? github.recent(req.viewer.subject, 6).catch(() => []) : [],
             machinesFor(req),
             computeFor(req),
             fleet ? fleet.latest(req.viewer.subject).catch(() => null) : null,
+            fleet?.publicNodes ? fleet.publicNodes() : null,
         ]);
         const asked = String(req.query.repo || '');
         // A repository shows by its name (owner/name), not a cut-off URL; the server reads either.
@@ -696,7 +698,8 @@ function createChatRoutes(ctx) {
         // In the bar: the clip and, for your own code, the repository (the one choice that cannot be guessed). Everything
         // else is behind Options (11-09, the owner: "too many options… hidden under a cog"), and a changed one shows as a chip.
         const pickers = repoPick;
-        const options = kindPick + projectPick + whoPicker(settings.default_agent ? `${settings.default_agent}|` : '', { cls: 'ch-for-agents', ready, catalog }) + effortPicker('', 'ch-for-agents') + runsOnPicker;        // The repositories a person used last are a tap away (the box also searches every one they can reach).
+        const options = kindPick + projectPick + whoPicker(settings.default_agent ? `${settings.default_agent}|` : '', { cls: 'ch-for-agents', ready, catalog }) + effortPicker('', 'ch-for-agents') + runsOnPicker + officialReadiness(agentList, officialNodes);
+        // The repositories a person used last are a tap away (the box also searches every one they can reach).
         const newRepo = `<a class="ch-chip ch-chip-new" href="/git">${ico('new')}New on OpenVibe Git</a>`;
         const recent = `<div class="ch-recent ch-for-code" role="group" aria-label="Your repositories">${newRepo}${repos.length > 1 ? repos.map((x) => `<button class="ch-chip" type="button" data-ch-saved-repo="${esc(x.url)}">${ico('repo')}${esc(x.full_name)}</button>`).join('') : ''}</div>`;
         const picked = `<p class="ch-picked ch-for-openvibe" data-ch-picked data-ch-match-url="/chat/match" aria-live="polite">${ico('ov')}<span data-ch-picked-text>Say what you want changed and which site, in your own words: Codes works out which projects to change.</span></p>`;

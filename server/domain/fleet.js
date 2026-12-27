@@ -430,7 +430,19 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
         }
     }
 
-    return { refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, hasMachines, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
+    // Public Bot projection only: no owner token or machine detail requests.
+    async function publicNodes() {
+        if (!base) return null;
+        try {
+            const res = await fetchImpl(base + '/api/v1/nodes', { headers: { accept: 'application/json' },
+                redirect: 'error', signal: AbortSignal.timeout(1500) });
+            if (!res.ok) return null;
+            const doc = await res.json();
+            return Array.isArray(doc?.nodes) ? doc.nodes : null;
+        } catch { return null; }
+    }
+
+    return { publicNodes, refresh, refreshAsService, latest, byHarness, forRouter, agents, deviceFor, hasMachines, balances, stateOf, windowOf, mergeWindows, enabled: !!base };
 }
 
 module.exports = { createFleet, stateOf, windowOf, windowsOfEntry, creditOf, mergeWindows, mergeCredits, freshWindow, READING_MAX_AGE_MS, READ_SKEW_MS, FULL_PCT, LOW_PCT, MIN_BALANCE_USD, STATE, roadFacts };
