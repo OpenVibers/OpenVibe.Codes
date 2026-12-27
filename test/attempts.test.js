@@ -263,6 +263,41 @@ const TASK = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
             assert.strictEqual((await rowOf(id)).outcome, 'stopped');
         });
 
+        await check('a late cancelled receipt of a stopped task neither re-dates it nor displaces a newer job on the machine', async () => {
+            const MACHINE = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2LJ';
+            const lastJob = async (agent) => await db.maybe('SELECT task_id, job_id, state, finished_at FROM codes_machine_last_jobs WHERE subject = $1 AND machine = $2 AND agent = $3', [ada.subject, MACHINE, agent]);
+            const runningOn = async (id) => {
+                const row = await rowOf(id);
+                await t.ctx.tasks.applyJob(row, { id: row.job_id, state: 'running', placement: { node: MACHINE } });
+            };
+            const a = await startTask('Stop me part-way.');
+            await runningOn(a);
+            const aRow = await rowOf(a);
+            assert.strictEqual((await call('POST', `/tasks/${a}/stop`)).status, 200);
+            const agent = (await attemptsOf(a))[0].agent;
+            const stopped = await lastJob(agent);
+            assert.strictEqual(stopped.job_id, aRow.job_id);
+            assert.strictEqual(stopped.state, 'stopped');
+            const attemptEnd = new Date((await attemptsOf(a))[0].finished_at).toISOString();
+            const realNow = Date.now;
+            try {
+                // A minute later another task finishes on the same machine with the same agent: it is the last job.
+                Date.now = () => realNow() + 60_000;
+                const b = await startTask('Finish after the stop.');
+                await runningOn(b);
+                await endAttempt(b, { state: 'succeeded', result: { ok: true, summary: 'done', files: [], log: [{ t: 'done', ok: true, text: 'done' }] } });
+                const newer = await lastJob(agent);
+                assert.strictEqual(newer.task_id, b);
+                // Two minutes later Run's cancelled receipt for the stopped task comes, without timings, twice.
+                Date.now = () => realNow() + 120_000;
+                for (let i = 0; i < 2; i++) {
+                    await t.ctx.tasks.applyEvent(await rowOf(a), { state: 'cancelled', job: { id: aRow.job_id, state: 'cancelled' } });
+                }
+                assert.deepStrictEqual(await lastJob(agent), newer, 'the newer job stays the machine\'s last');
+                assert.strictEqual(new Date((await attemptsOf(a))[0].finished_at).toISOString(), attemptEnd, 'the stopped attempt keeps its end');
+            } finally { Date.now = realNow; }
+        });
+
         await check('the owner carries the task on, or hands it to another agent', async () => {
             const id = await startTask();
             await endAttempt(id, { state: 'succeeded', result: { ok: true, summary: 'done', files: [], log: [{ t: 'done', ok: true, text: 'done' }] } });
