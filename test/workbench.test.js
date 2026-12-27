@@ -19,8 +19,9 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
     const roles = new Map([[people.ada.subject, { name: 'Ada', owner: true }], [people.bob.subject, { name: 'Bob', owner: false }]]);
     let down = false;
     t.ctx.staff.of = async (s) => { if (down) throw Object.assign(new Error('Network is away'), { status: 503 }); const r = roles.get(s); return r ? { subject: s, name: r.name, username: r.name.toLowerCase(), owner: r.owner, can: (c) => c === 'staff.console.access' } : null; };
-    const kept = new Map(); let refuse = false;
-    Object.assign(t.ctx.workbenchMedia, { put: async ({ bytes, subject }) => { if (refuse) throw new Error('away'); const id = `med_${kept.size}`; kept.set(id, { bytes, subject }); return { id }; }, bytes: async (id, subject) => { assert.strictEqual(kept.get(id).subject, subject); return kept.get(id).bytes; }, remove: async (id) => { kept.delete(id); } });
+    // Media names every object anew, as the real one does: an id from the count would be one still kept once an older one left.
+    const kept = new Map(); let refuse = false, made = 0;
+    Object.assign(t.ctx.workbenchMedia, { put: async ({ bytes, subject }) => { if (refuse) throw new Error('away'); const id = `med_${made++}`; kept.set(id, { bytes, subject }); return { id }; }, bytes: async (id, subject) => { assert.strictEqual(kept.get(id).subject, subject); return kept.get(id).bytes; }, remove: async (id) => { kept.delete(id); } });
     const token = (u, scope = 'dock workbench') => t.network.dockToken(u, { scope });
     const call = (u, method, path, o = {}) => t.get(`/api/v1/workbench${path}`, { method, bearer: typeof u === 'string' ? u : token(u), ...o });
     const EVERY = [['GET', '/me'], ['GET', '/notes'], ['GET', '/filters'], ['POST', '/same'], ['GET', `/notes/${ID(1)}`], ['PUT', `/notes/${ID(1)}`], ['DELETE', `/notes/${ID(1)}`], ['POST', `/notes/${ID(1)}/status`], ['POST', `/notes/${ID(1)}/comments`], ['PUT', `/notes/${ID(1)}/pictures/pic_12345678`], ['GET', `/notes/${ID(1)}/pictures/pic_12345678`], ['DELETE', `/notes/${ID(1)}/pictures/pic_12345678`]];
