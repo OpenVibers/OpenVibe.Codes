@@ -10,7 +10,8 @@
  * no key, no token and no account name: the Link reports labels, numbers and times only.
  *
  *   createFleet({ config, store, fetchImpl, log, now })
- *     refresh(subject, token)   read Bot now and replace the stored rows → { ok, machines } or { ok: false, problem }
+ *     refresh(subject, token)   read Bot now and replace the stored rows → { ok, machines, reported } or { ok: false, problem }
+ *                               (reported: the ids of the machines whose answer named a fleet this time)
  *     latest(subject)           the stored rows per machine, no provider read → { machines: [{ id, node_id, name, online,
  *                               reported_at, agents: [{ agent, installed, signed_in, windows, credit_expiry, reported_at }] }], at }
  *     byHarness(subject)        per harness id, the best state across the person's machines (the router's input)
@@ -271,7 +272,10 @@ function createFleet({ config = {}, store, fetchImpl = globalThis.fetch, log = c
                 }
             }
         });
-        return { ok: true, machines: await latest(subject).then((x) => x.machines), problem: null };
+        // Which machines answered a fleet in this read: the rest keep an older reading, which is no evidence of now
+        // (machine-choice.js check() pins a task only on a machine in this list).
+        const reported = machines.filter((m) => Array.isArray(m.fleet)).map((m) => String(m.id));
+        return { ok: true, machines: await latest(subject).then((x) => x.machines), reported, problem: null };
     }
 
     /** The stored fleet, per machine, newest reading first. */
