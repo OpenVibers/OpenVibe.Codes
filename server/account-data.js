@@ -38,6 +38,13 @@ const SESSION_LINES_MAX = 20000;
 const TASK_ROWS_MAX = 20000;
 
 const TABLES = [
+    // The Workbench's notes (staff only): what the person wrote and marked, said about others' notes, and their pictures (the
+    // bytes are the person's objects in OpenVibe.Media, which answers for them itself). What they did to a note stays in its
+    // history without their name.
+    { table: 'workbench_pictures', subject: 'owner', file: 'workbench-pictures.json', order: 'created_at', columns: ['id', 'note_id', 'name', 'mime', 'bytes', 'created_at'] },
+    { table: 'workbench_comments', subject: 'author', file: 'workbench-comments.json', order: 'created_at', columns: ['id', 'note_id', 'text', 'created_at'] },
+    { table: 'workbench_notes', subject: 'author', file: 'workbench-notes.json', order: 'created_at', columns: ['id', 'site', 'url', 'title', 'note', 'status', 'created_at', 'updated_at', 'done_at'] },
+    { table: 'workbench_log', subject: 'actor', file: 'workbench-log.json', order: 'at', columns: ['at', 'note_id', 'what'], erase: { anonymize: { actor_name: 'a deleted account', detail: null } } },
     {
         table: 'run_tasks', subject: 'subject', file: 'run-tasks.json', order: 'created_at',
         columns: ['id', 'project_id', 'job_id', 'repo', 'ref', 'prompt', 'agent', 'push', 'pull_request', 'state', 'result', 'error', 'started_at', 'finished_at', 'created_at', 'updated_at', 'machine', 'pin', 'model_plan', 'plan_source', 'preset', 'role_runs', 'pinned_at', 'archived_at'],

@@ -173,6 +173,20 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
         return await ask;
     }
 
+    /** A private object's bytes, for a page that must not hold its address (the Workbench's pictures). */
+    async function bytes(id, subject) {
+        const s = await signed(id, subject);
+        if (!s || !s.url) throw Object.assign(new Error('that picture is gone'), { status: 404 });
+        const res = await fetchImpl(s.url, { signal: AbortSignal.timeout(timeoutMs) });
+        if (!res.ok) throw Object.assign(new Error(`Media answered HTTP ${res.status}`), { status: res.status === 404 ? 404 : 503 });
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > MAX_BYTES) throw Object.assign(new Error('too big'), { status: 503 });
+        return buf;
+    }
+
+    /** The object goes for good (the upload grant covers it). */
+    async function remove(id, subject) { kept.delete(`${subject || ''}\n${id}`); await call('DELETE', `${base()}/${encodeURIComponent(id)}`, subject); return true; }
+
     /** A list of attachments whose bytes become private objects: the bytes are gone from the list. */
     async function uploadAttachments(list, subject) {
         const arr = Array.isArray(list) ? list : [];
@@ -212,7 +226,7 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
         return out;
     }
 
-    return { configured, put, signed, uploadAttachments, signAttachments, apiBase: base };
+    return { configured, put, signed, bytes, remove, uploadAttachments, signAttachments, apiBase: base };
 }
 
 module.exports = { createMedia, DEFAULT_TTL, MAX_BYTES, KEEP_MAX };
