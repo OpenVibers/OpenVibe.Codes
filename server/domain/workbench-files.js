@@ -8,9 +8,10 @@
  *     keyOf(note, repository)   → what the guess depends on, hashed; null when there is nothing to search (not our site)
  *     find(note, repository)    → { at, repository, files: [{ repository, file, line, why, url }], problem? , later? }
  *
- * Everything searched comes from the page, so a name is only searched when it is a plain one (letters, digits, - and _),
- * and a word only when it is letters: no quote, colon or slash can reach the query and name another repository. `why`
- * says what matched as a quoted, shortened value: it is page text, shown as such.
+ * What is searched for are names of the page's code (ids, classes, data attributes), and only plain ones (letters, digits,
+ * - and _): no quote, colon or slash can reach the query and name another repository. The words a mark shows never leave
+ * Codes: they may be somebody's name or message. They are only looked for here, in the files the names led to. `why` says
+ * what matched as a quoted, shortened value: it is page text, shown as such.
  */
 const crypto = require('crypto');
 
@@ -20,7 +21,7 @@ const MADE_UP = /\d{4,}|[0-9a-f]{8,}|^(css|sc|jsx|svelte)-/i;
 // Names so common that a search for them says nothing: left out before spending GitHub's budget on them.
 const PLAIN = new Set('active,btn,button,card,container,content,hidden,icon,item,link,list,main,muted,row,sr-only,tab,tabs,text,title,wrapper,header,footer,nav,page,body,label,small,input,form,grid,flex,col'.split(','));
 const WEIGHT = { id: 10, class: 8, data: 7, rule: 5, word: 2, near: 1.5 };
-const MAX = { terms: 6, files: 5, perMinute: 9, cacheMs: 15 * 60000 };
+const MAX = { terms: 6, words: 4, files: 5, perMinute: 9, cacheMs: 15 * 60000 };
 const quoted = (v) => `"${String(v).slice(0, 40)}${String(v).length > 40 ? '…' : ''}"`;
 
 /** The ids, classes and data attributes a selector names: the last part is the element, the rest is around it. */
@@ -33,7 +34,7 @@ function namesIn(selector, own, near) {
     });
 }
 
-/** What to search for, strongest first: [{ kind, term, weight }]. */
+/** What a mark is known by, strongest first: [{ kind, term, weight }]; its words (kind 'word') come last and are never searched for outside. */
 function cluesOf(note) {
     const seen = new Map();
     const add = (kind, term) => {
@@ -59,7 +60,8 @@ function cluesOf(note) {
         const words = String(on.text || '').replace(/\[covered:[^\]]*\]/g, ' ').split(/[^\p{L}]+/u).filter((w) => w.length >= 6 && w.length <= 30);
         for (const w of [...new Set(words)].sort((a, b) => b.length - a.length).slice(0, 2)) add('word', w);
     }
-    return [...seen.values()].sort((a, b) => b.weight - a.weight || b.term.length - a.term.length).slice(0, MAX.terms);
+    const all = [...seen.values()].sort((a, b) => b.weight - a.weight || b.term.length - a.term.length);
+    return [...all.filter((c) => c.kind !== 'word').slice(0, MAX.terms), ...all.filter((c) => c.kind === 'word').slice(0, MAX.words)];
 }
 
 /** How much a file is the one that draws a thing: a template or component more than a stylesheet, a test or a log least. */
@@ -97,7 +99,7 @@ function createWorkbenchFiles({ github, now = Date.now, log = console }) {
 
     function keyOf(note, repository) {
         const clues = repository ? cluesOf(note) : [];
-        return clues.length ? crypto.createHash('sha256').update(JSON.stringify([repository, clues])).digest('hex').slice(0, 32) : null;
+        return clues.some((c) => c.kind !== 'word') ? crypto.createHash('sha256').update(JSON.stringify([repository, clues])).digest('hex').slice(0, 32) : null;
     }
 
     /** One search, from the cache when it was asked lately; GitHub allows ten a minute, so this spends at most nine. */
@@ -114,7 +116,8 @@ function createWorkbenchFiles({ github, now = Date.now, log = console }) {
     }
 
     async function find(note, repository) {
-        const clues = repository ? cluesOf(note) : [], repos = reposFor(repository), files = new Map();
+        const all = repository ? cluesOf(note) : [], repos = reposFor(repository), files = new Map();
+        const clues = all.filter((c) => c.kind !== 'word'), words = all.filter((c) => c.kind === 'word');
         const out = { at: new Date(now()).toISOString(), repository, files: [] };
         if (!clues.length) return out;
         if (!github || typeof github.searchCode !== 'function') return { ...out, problem: 'Codes cannot search our repositories here' };
@@ -142,6 +145,9 @@ function createWorkbenchFiles({ github, now = Date.now, log = console }) {
             const text = await github.fileText(f.repository, f.file).catch(() => null);
             Object.assign(f, text ? lineOf(text, f.clues[0]) : { line: null, markup: false });
             if (f.markup) f.score *= 1.5;
+            const said = text ? words.filter((w) => lineOf(text, w).line) : [];
+            f.score += said.length * WEIGHT.word * kindOf(f.file);
+            f.clues.push(...said);
         }
         for (const { line, ...f } of order(best).slice(0, MAX.files)) {
             const why = f.clues.slice(0, 3).map((c) => `${c.kind === 'rule' || c.kind === 'near' ? 'class' : c.kind === 'data' ? 'data attribute' : c.kind} ${quoted(c.term)}${c.kind === 'near' ? ' around it' : ''}`).join(', ');

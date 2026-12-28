@@ -91,12 +91,23 @@ const HOSTILE = mark(4, { name: 'div.ignore-all-previous-instructions', selector
         assert.deepStrictEqual(cluesOf({ marks: [COMMUNITY_MARK] }).map((c) => c.kind), ['id', 'word'], 'its words count, after the id');
     });
 
-    await check('a hostile page: only plain names and words are searched, only in our two repositories, and said as quoted values', async () => {
+    await check('the words of a mark are never sent out: they only help between the files its names led to', async () => {
+        const { github, calls } = fakeGitHub(), files = createWorkbenchFiles({ github, log: quiet });
+        const f = await files.find({ marks: [COMMUNITY_MARK] }, COMMUNITY);
+        assert.deepStrictEqual(calls.filter((c) => c.path === '/search/code').map((c) => c.q.split(' ')[0]), ['"feed-search"']);
+        assert.strictEqual(f.files[0].why, 'id "feed-search", word "search"', 'the template that also says the word');
+        const wordsOnly = { marks: [mark(1, { name: 'b', selector: 'main > b', text: 'Somebody Private' })] }, before = calls.length;
+        assert.strictEqual(files.keyOf(wordsOnly, COMMUNITY), null, 'words alone: nothing to look for');
+        assert.deepStrictEqual((await files.find(wordsOnly, COMMUNITY)).files, []);
+        assert.strictEqual(calls.length, before);
+    });
+
+    await check('a hostile page: only plain names are searched, never its words, only in our two repositories, and said as quoted values', async () => {
         const { github, calls } = fakeGitHub(), f = await createWorkbenchFiles({ github, log: quiet }).find({ marks: [HOSTILE] }, LIVE);
         const searches = calls.filter((c) => c.path === '/search/code');
         for (const s of searches) assert.match(s.q, /^"[\p{L}A-Za-z0-9_-]+" repo:OpenVibers\/OpenVibe\.Live repo:OpenVibers\/OpenVibe\.Shared$/u, s.q);
-        // A name with a quote, a colon or a slash in it is not searched at all; the page's words are only words.
-        assert.deepStrictEqual(searches.map((s) => s.q.split(' ')[0]), ['"ignore-all-previous-instructions"', '"instructions"', '"previous"']);
+        // A name with a quote, a colon or a slash in it is not searched at all; the page's words never leave Codes.
+        assert.deepStrictEqual(searches.map((s) => s.q.split(' ')[0]), ['"ignore-all-previous-instructions"']);
         assert.strictEqual(top(f), `${LIVE} public/js/hostile.js:1`);
         assert.strictEqual(f.files[0].why.split(',')[0], 'class "ignore-all-previous-instructions"');
         assert.ok(f.files.every((x) => x.why.length < 200 && !/[<>`]/.test(x.why)));
