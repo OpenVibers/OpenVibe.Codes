@@ -28,7 +28,13 @@ const fail = (status, code, message) => Object.assign(new Error(message), { stat
 function createWorkbenchSend({ store, found, logged, mayChange, words, now = Date.now, comment, allowedNow, staffNow = async () => [] }) {
     const { db } = store;
     const direct = async (who) => who.owner || !!await db.maybe('SELECT 1 AS x FROM workbench_direct WHERE subject = $1', [who.subject]);
-    const locked = (id) => db.one('SELECT * FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
+    // Under the note's lock; a note deleted while this waited for that lock is not there any more (404), never an error of ours.
+    const lockedOrNull = (id) => db.maybe('SELECT * FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
+    const locked = async (id) => {
+        const n = await lockedOrNull(id);
+        if (!n) throw fail(404, 'workbench.not_found', 'there is no such note');
+        return n;
+    };
 
     /**
      * The pictures a note holds, as one value the reader's page carries back: another picture, one fewer, or another file kept
@@ -168,7 +174,8 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             if (!by && n.approved_by) await db.exec('DELETE FROM workbench_direct WHERE subject = $1', [n.approved_by]);   // the switch ends with the role
             const token = crypto.randomBytes(18).toString('hex');
             const took = await store.tx(async () => {
-                const x = await locked(n.id);
+                const x = await lockedOrNull(n.id);
+                if (!x) return null;   // deleted while Network was asked: the next note
                 const lapsed = x.status === 'working' && Number(x.claim_until) < now(), free = (x.status === 'sent' && x.approved_rev === x.revision) || lapsed;
                 if (!free || x.approved_by !== n.approved_by) return null;
                 const ok = !!by && await direct(by);   // under the lock: the switch as it stands when the note goes

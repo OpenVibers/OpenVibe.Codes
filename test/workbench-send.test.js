@@ -172,6 +172,28 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             await wb.setStatus(ada, ID(8), 'done');
         });
 
+        await check('a note deleted while it is taken, sent or answered is gone (404), and the helper gets the next one', async () => {
+            const clock = () => 1_000_000_100_000;   // before every other claim here, like the check above
+            let gone = null, ask = null;
+            // A delete that held the note's lock first: what waited for that lock finds no note.
+            const store = { ...t.ctx.store, tx: async (fn) => { if (gone) { const id = gone; gone = null; await t.ctx.store.db.exec('DELETE FROM workbench_notes WHERE id = $1', [id]); } return t.ctx.store.tx(fn); } };
+            const wb = createWorkbench({ store, media: t.ctx.workbenchMedia, repositoryOf: () => 'OpenVibers/OpenVibe.MediaHub', staffOf: async (s) => { if (ask) { const f = ask; ask = null; await f(); } return person(s); }, now: clock });
+            const ada = person(people.ada.subject), bob = person(people.bob.subject);
+            for (const n of [40, 41]) { await wb.save(ada, ID(n), { note: NOTE() }); assert.strictEqual((await wb.send.ask(ada, ID(n))).status, 'sent'); }
+            // Deleted while the claim asked Network whether its approver is still staff.
+            ask = () => t.ctx.store.db.exec('DELETE FROM workbench_notes WHERE id = $1', [ID(40)]);
+            const n = await wb.send.claim();
+            assert.strictEqual(n && n.id, ID(41), 'the helper is handed the next note, not an error');
+            gone = ID(41);
+            await assert.rejects(wb.send.report(ID(41), { claim: n.claim, state: 'done', text: 'Done.' }), { status: 404, code: 'workbench.not_found' });
+            for (const [m, f] of [[42, (id) => wb.send.ask(ada, id)], [43, (id) => wb.send.approve(ada, id, 1, 0)], [44, (id) => wb.send.takeBack(bob, id)], [45, (id) => wb.comment(bob, id, 'x')]]) {
+                await wb.save(bob, ID(m), { note: NOTE() });
+                if (m === 43 || m === 44) await wb.send.ask(bob, ID(m));
+                gone = ID(m);
+                await assert.rejects(f(ID(m)), { status: 404, code: 'workbench.not_found' }, `note ${m}`);
+            }
+        });
+
         await check('a note moved to a website that is not ours is neither let go nor taken', async () => {
             const db = t.ctx.store.db, away = { page: { url: 'https://example.com/pricing', title: 'x' } };
             await write(people.bob, 9); await send(people.bob, 9);

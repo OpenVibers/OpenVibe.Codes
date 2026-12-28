@@ -157,7 +157,8 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         await store.tx(async () => {
             // Stamped under the note's lock, after whatever let it go or answered it: a comment that waited for that lock is
             // later than it, so it never counts as read by whoever let the note go.
-            const n = await db.one('SELECT approved_at, answered_at FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
+            const n = await db.maybe('SELECT approved_at, answered_at FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
+            if (!n) throw fail(404, 'workbench.not_found', 'there is no such note');
             // A page shows a note's first 500 comments; people stop well before, so what is let go was always all on it.
             if (who.subject !== send.AGENTS.subject && Number((await db.one('SELECT count(*) AS n FROM workbench_comments WHERE note_id = $1', [id])).n) >= 400) throw fail(422, 'workbench.comments', 'this note has 400 comments: write a new note');
             c.at = Math.max(now(), Number(n.approved_at || 0) + 1, Number(n.answered_at || 0) + 1);
