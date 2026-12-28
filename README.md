@@ -205,5 +205,5 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 <!-- versions:start -->
 - openvibe-contracts: v0.515.0
 - openvibe-sdk: v0.261.0
-- openvibe-shared: v4.554.0
+- openvibe-shared: v4.556.0
 <!-- versions:end -->
