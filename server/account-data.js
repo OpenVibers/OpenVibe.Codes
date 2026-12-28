@@ -44,6 +44,7 @@ const TABLES = [
     { table: 'workbench_pictures', subject: 'owner', file: 'workbench-pictures.json', order: 'created_at', columns: ['id', 'note_id', 'name', 'mime', 'bytes', 'created_at'] },
     { table: 'workbench_comments', subject: 'author', file: 'workbench-comments.json', order: 'created_at', columns: ['id', 'note_id', 'text', 'created_at'] },
     { table: 'workbench_notes', subject: 'author', file: 'workbench-notes.json', order: 'created_at', columns: ['id', 'site', 'url', 'title', 'note', 'status', 'created_at', 'updated_at', 'done_at'] },
+    { table: 'workbench_direct', subject: 'subject', file: 'workbench-direct.json', order: 'set_at', columns: ['set_at', 'role_since'] },
     { table: 'workbench_log', subject: 'actor', file: 'workbench-log.json', order: 'at', columns: ['at', 'note_id', 'what'], erase: { anonymize: { actor_name: 'a deleted account', detail: null } } },
     {
         table: 'run_tasks', subject: 'subject', file: 'run-tasks.json', order: 'created_at',
@@ -193,6 +194,12 @@ function create({ db, log = console }) {
             return files;
         },
         extraErase: async (t, subjects, { erased, retained, add }) => {
+            // Who asked to send somebody else's note, or let it go: a note on its way without them waits for the owner again.
+            if (await exists(t, 'workbench_notes')) {
+                await t.exec('UPDATE workbench_notes SET asked_by = NULL WHERE asked_by = ANY($1::text[])', [subjects]);
+                await t.exec("UPDATE workbench_direct SET set_by = 'a deleted account' WHERE set_by = ANY($1::text[])", [subjects]);
+                await t.exec("UPDATE workbench_notes SET approved_by = NULL, approved_rev = NULL, approved_at = NULL, status = CASE WHEN status = 'sent' THEN 'waiting' ELSE status END WHERE approved_by = ANY($1::text[])", [subjects]);
+            }
             const rows = await t.many('SELECT id FROM run_tasks WHERE subject = ANY($1::text[])', [subjects]);
             if (rows.length) {
                 const ids = rows.map((r) => r.id);

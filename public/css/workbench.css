@@ -20,3 +20,4 @@
 .wb-comments li { padding: .7rem .8rem; border: 1px solid var(--border); border-radius: 12px; }
 .wb-write { display: grid; gap: .5rem; justify-items: start; margin: 1rem 0; } .wb-write label { font-weight: 650; }
 .wb-history { margin-top: 1.6rem; color: var(--text-secondary); font-size: .88rem; } .wb-history summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+.wb-person { flex: 1; min-width: 0; display: grid; gap: .15rem; padding: .7rem 0 .7rem .9rem; } .wb-notes form { flex: none; }

@@ -14,6 +14,13 @@
  *   POST   /api/v1/workbench/notes/:id/comments         { text }
  *   PUT    /api/v1/workbench/notes/:id/pictures/:pic    the file itself; ?name=
  *   GET, DELETE …/pictures/:pic                         the file itself; gone for good
+ *   POST   /api/v1/workbench/notes/:id/send             { text? } → on its way, or waiting for the owner; text: the answer to a job
+ *   POST   /api/v1/workbench/notes/:id/approve          { revision, comments: the comment_count read, pictures: the pictures_version read }; the owner
+ *   POST   /api/v1/workbench/notes/:id/back             taken back, or not let go
+ *   GET    /api/v1/workbench/people, PUT …/people/:subject { direct }   who sends without asking; the owner
+ *   POST   /api/v1/workbench/helper/claim               the helper on the owner's computer, with its own key: the next note
+ *   POST   /api/v1/workbench/helper/notes/:id           { claim, state, job?, pull_request?, text? }
+ *   GET    /api/v1/workbench/helper/notes/:id/pictures/:pic   (header x-workbench-claim)
  *   GET    /workbench, /workbench/:id                          the pages; POST /workbench/:id for a comment or its status
  *
  * One guard stands before every route. It takes the Companion's token (its own issuer, the scope `workbench`; it carries
@@ -21,6 +28,7 @@
  * now (server/domain/staff.js). A session's cookie is sent by the browser on its own, so with it a change must come from
  * one of our own pages. No route sends a cross-origin header: a website can neither read an answer nor send a note.
  */
+const crypto = require('crypto');
 const express = require('express');
 const { http } = require('openvibe-contracts');
 const { esc } = require('../render/html');
@@ -61,6 +69,20 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         return { staff: s };
     }
 
+    /**
+     * The helper has no person's sign-in: a key of its own that opens the three routes below and nothing else, compared
+     * by its hash. It never comes from a browser, so a request with an Origin or a cookie is not the helper.
+     */
+    const helper = asyncRouter(), hash = (v) => crypto.createHash('sha256').update(v).digest();
+    helper.use((req, res, next) => {
+        res.set('Cache-Control', 'private, no-store');
+        const token = bearerOf(req), want = config.workbenchHelperSha256;
+        if (!want || !token || req.get('origin') || req.get('cookie') || !crypto.timingSafeEqual(hash(token), Buffer.from(want, 'hex'))) return problem(req, res, 404, 'not_found', 'there is nothing here');
+        if (tooMany('helper')) return problem(req, res, 429, 'rate_limited', 'too many requests in this minute');
+        return next();
+    });
+    api.use('/workbench/helper', helper);
+
     api.use('/workbench', async (req, res, next) => {
         res.set({ 'Cache-Control': 'private, no-store', Vary: 'Authorization, Cookie' });
         const w = await who(req);
@@ -96,6 +118,26 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         res.set({ 'Content-Type': p.mime, 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'inline', 'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Security-Policy': "default-src 'none'; sandbox" }).send(p.bytes);
     }));
 
+    /** What the sender had before them, when they say it (the note's revision, its comment_count, its pictures_version). */
+    const readOf = (b) => (b && b.revision !== undefined ? { revision: b.revision, comments: b.comments, pictures: b.pictures } : undefined);
+    api.post('/workbench/notes/:id/send', small, run(async (req, res) => res.json(await workbench.send.ask(req.staff, req.params.id, { text: (req.body || {}).text, read: readOf(req.body) }))));
+    api.post('/workbench/notes/:id/approve', small, run(async (req, res) => res.json(await workbench.send.approve(req.staff, req.params.id, (req.body || {}).revision, (req.body || {}).comments, (req.body || {}).pictures))));
+    api.post('/workbench/notes/:id/back', small, run(async (req, res) => res.json(await workbench.send.takeBack(req.staff, req.params.id))));
+    const team = async () => (await staff.all()).filter((s) => s.can(CAPABILITY));
+    api.get('/workbench/people', run(async (_req, res) => res.json({ people: await workbench.send.people(await team()) })));
+    api.put('/workbench/people/:subject', small, run(async (req, res) => {
+        if (typeof (req.body || {}).direct !== 'boolean') return problem(req, res, 422, 'workbench.direct', 'direct is true or false');
+        return res.json(await workbench.send.setDirect(req.staff, (await team()).find((s) => s.subject === req.params.subject), req.body.direct));
+    }));
+
+    helper.post('/claim', run(async (_req, res) => res.json({ note: await workbench.send.claim() })));
+    helper.post('/notes/:id', small, run(async (req, res) => res.json(await workbench.send.report(req.params.id, req.body || {}))));
+    helper.get('/notes/:id/pictures/:pic', run(async (req, res) => {
+        const file = await workbench.send.claimed(req.params.id, req.get('x-workbench-claim'), req.params.pic);
+        const p = await workbench.picture(req.params.id, req.params.pic, file);
+        res.set({ 'Content-Type': p.mime, 'X-Content-Type-Options': 'nosniff' }).send(p.bytes);
+    }));
+
     // ── The pages ───────────────────────────────────────────────────────────────────────────────────────────────────
     const when = (t) => `<time datetime="${esc(t)}">${esc(new Date(t).toISOString().slice(0, 16).replace('T', ' '))}</time>`;
     const badge = (s) => `<span class="wb-status is-${esc(s)}">${esc(STATUS[s] || s)}</span>`;
@@ -106,6 +148,22 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         shell(req, res, { status: w.status, title: 'Workbench', body: `<div class="c4"><main class="c4-main"><h1>Workbench</h1><p>${esc(w.detail)}</p></main></div>`, css: ['css/c4.css'], here: '/workbench' });
         return null;
     }
+    /** The way out to our agents, as one plain part of the note's page. */
+    function sending(me, n) {
+        const form = (inner) => `<form method="post" action="/workbench/${esc(n.id)}" class="wb-write">${inner}</form>`;
+        const press = (what, label, quiet) => `<button class="c4-button${quiet ? ' c4-button-light' : ''}" type="submit" name="do" value="${what}">${label}</button>`;
+        const pr = n.pull_request ? `<p><a href="${esc(n.pull_request)}" rel="noopener noreferrer">The pull request</a></p>` : '';
+        if (!n.repository) return n.may_change ? '<p class="wb-meta">This website is not ours: the note stays here as a reference and is not sent.</p>' : '';
+        const read = `<input type="hidden" name="revision" value="${n.revision}"><input type="hidden" name="comments" value="${n.comment_count}"><input type="hidden" name="pictures" value="${esc(n.pictures_version)}">`;
+        const say = (label, button) => form(`${read}<label for="answer">${label}</label><textarea id="answer" name="text" rows="3" maxlength="4000" required></textarea>${press('send', button)}`);
+        let inner = '';
+        if (n.status === 'waiting') inner = me.owner ? form(`${read}${press('approve', 'Let it go to our agents')} ${press('back', 'Do not send it', true)}`) : `<p>It goes to our agents once the owner lets it go.</p>${n.may_change ? form(press('back', 'Take it back', true)) : ''}`;
+        else if (n.status === 'sent') inner = `<p>On its way: an agent takes it as soon as one is free.</p>${n.may_change ? form(press('back', 'Take it back', true)) : ''}`;
+        else if (n.status === 'working') inner = '<p>An agent is working on it. What it finds or changes comes back here.</p>';
+        else if (n.may_send && (n.started || n.status === 'question')) inner = n.status === 'question' ? say('Your answer to the agents', 'Send the answer') : say('Not right? Say what is wrong', 'Send it back');
+        else if (n.may_send && n.status === 'open') inner = form(read + press('send', n.sends_at_once ? 'Send to our agents' : 'Ask to send it to our agents'));
+        return inner || pr ? `<h2>Our agents</h2>${pr}${inner}` : '';
+    }
     const css = ['css/c4.css', 'css/workbench.css'];
     page.use('/workbench', (_req, res, next) => { res.set({ 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex' }); next(); });
     page.get('/workbench', async (req, res) => {
@@ -115,10 +173,30 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         const pick = (name, label, rows, value) => `<label>${label}<select name="${name}">${rows.map(([v, t]) => `<option value="${esc(v)}"${v === value ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
         const more = l.next ? `<p><a class="c4-button" href="/workbench?${esc(new URLSearchParams({ site: q.site, author: q.author, status: q.status, before: l.next }).toString())}">Older notes</a></p>` : '';
         shell(req, res, { title: 'Workbench', css, here: '/workbench', body: `<div class="c4"><main class="c4-main wb">
-<h1>Workbench</h1><p>What our staff marked, on every site.</p>
+<h1>Workbench</h1><p>What our staff marked, on every site. <a href="/workbench/people">Who sends without asking</a></p>
 <form class="wb-filters" method="get" action="/workbench">${pick('site', 'Site', [['', 'Every site'], ...f.sites.map((s) => [s.site, `${s.site} (${s.notes})`])], q.site)}${pick('author', 'Person', [['', 'Everybody'], ...f.people.map((p) => [p.subject, `${p.name} (${p.notes})`])], q.author)}${pick('status', 'Status', [['unfinished', 'Not done'], ['all', 'All'], ...Object.entries(STATUS)], q.status)}<button class="c4-button" type="submit">Show</button></form>
 ${l.notes.length ? `<ul class="wb-notes">${l.notes.map((n) => `<li><a href="/workbench/${esc(n.id)}"><b>${esc(n.title)}</b><small>${esc(n.site)} · ${esc(n.author.name)} · ${n.marks} ${n.marks === 1 ? 'mark' : 'marks'}${n.comments ? ` · ${n.comments} ${n.comments === 1 ? 'comment' : 'comments'}` : ''} · ${when(n.updated_at)}</small></a>${badge(n.status)}</li>`).join('')}</ul>${more}` : '<p>No notes here yet. Open a page, press Alt+Shift+M and mark something.</p>'}
 </main></div>` });
+    });
+    page.get('/workbench/people', async (req, res) => {
+        const me = await guard(req, res);
+        if (!me) return;
+        const rows = await workbench.send.people(await team()), error = String(req.query.error || '').slice(0, 200);
+        shell(req, res, { title: 'Who sends without asking', css, here: '/workbench', body: `<div class="c4"><main class="c4-main wb">
+<p><a href="/workbench">All notes</a></p><h1>Who sends without asking</h1>
+${error ? `<p class="notice c4-notice c4-notice-bad" role="alert">${esc(error)}</p>` : ''}<p>Everybody on our staff can ask to send a note to our agents. It goes at once for the owner and for the people switched on here; for everybody else the owner lets each note go.</p>
+<ul class="wb-notes">${rows.map((p) => `<li><span class="wb-person"><b>${esc(p.name)}</b><small>${p.owner ? 'The owner' : p.direct ? 'Sends at once' : 'Asks first'}</small></span>${me.owner && !p.owner ? `<form method="post" action="/workbench/people"><input type="hidden" name="subject" value="${esc(p.subject)}"><button class="c4-button" type="submit" name="direct" value="${p.direct ? '0' : '1'}">${p.direct ? 'Ask first again' : 'Let them send'}</button></form>` : ''}</li>`).join('')}</ul>
+</main></div>` });
+    });
+    page.post('/workbench/people', express.urlencoded({ extended: false, limit: '4kb' }), async (req, res) => {
+        const me = await guard(req, res);
+        if (!me) return;
+        const b = req.body || {};
+        try { await workbench.send.setDirect(me, (await team()).find((s) => s.subject === b.subject), b.direct === '1'); } catch (e) {
+            if (!e || !e.code || !Number.isInteger(e.status)) throw e;
+            return res.redirect(303, `/workbench/people?error=${encodeURIComponent(e.message)}`);
+        }
+        res.redirect(303, '/workbench/people');
     });
     page.get('/workbench/:id', async (req, res) => {
         const me = await guard(req, res);
@@ -135,6 +213,7 @@ ${n.pictures.length ? `<div class="wb-pictures">${n.pictures.map((p) => `<a href
 ${n.note.marks.length ? `<h2>Marks</h2><ol class="wb-marks">${n.note.marks.map(mark).join('')}</ol>` : ''}
 <h2>Comments</h2>${n.comments.length ? `<ul class="wb-comments">${n.comments.map((c) => `<li><b>${esc(c.author.name)}</b> <small>${when(c.at)}</small>${said(c.text)}</li>`).join('')}</ul>` : '<p>Nobody said anything yet.</p>'}
 <form method="post" action="/workbench/${esc(n.id)}" class="wb-write"><label for="text">Your comment</label><textarea id="text" name="text" rows="3" maxlength="4000" required></textarea><button class="c4-button" type="submit" name="do" value="comment">Comment</button></form>
+${sending(me, n)}
 ${n.may_change ? `<form method="post" action="/workbench/${esc(n.id)}"><button class="c4-button" type="submit" name="do" value="${n.status === 'done' ? 'open' : 'done'}">${n.status === 'done' ? 'Open it again' : 'Mark as done'}</button></form>` : ''}
 <details class="wb-history"><summary>What happened</summary><ul>${n.history.map((h) => `<li>${when(h.at)} ${esc(h.who)} ${esc(h.what)}</li>`).join('')}</ul></details>
 </main></div>` });
@@ -144,7 +223,11 @@ ${n.may_change ? `<form method="post" action="/workbench/${esc(n.id)}"><button c
         if (!me) return;
         const b = req.body || {}, back = `/workbench/${encodeURIComponent(req.params.id)}`;
         try {
-            if (b.do === 'comment') await workbench.comment(me, req.params.id, b.text); else await workbench.setStatus(me, req.params.id, b.do);
+            if (b.do === 'comment') await workbench.comment(me, req.params.id, b.text);
+            else if (b.do === 'send') await workbench.send.ask(me, req.params.id, { text: b.text, read: readOf(b) });
+            else if (b.do === 'approve') await workbench.send.approve(me, req.params.id, b.revision, b.comments, b.pictures);
+            else if (b.do === 'back') await workbench.send.takeBack(me, req.params.id);
+            else await workbench.setStatus(me, req.params.id, b.do);
             res.redirect(303, back);
         } catch (e) { if (!e || !e.code || !Number.isInteger(e.status)) throw e; res.redirect(303, `${back}?error=${encodeURIComponent(e.message)}`); }
     });

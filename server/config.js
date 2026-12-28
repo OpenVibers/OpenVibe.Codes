@@ -47,6 +47,8 @@ function load(env = process.env) {
 
         // OpenVibe.Network: SSO (OAuth2 authorization server with PKCE) and its JWKS.
         networkUrl,
+        // The Workbench's helper on the owner's computer (server/http/workbench.js): the SHA-256 of its key, never the key. Empty: no helper.
+        workbenchHelperSha256: /^[0-9a-f]{64}$/.test(String(env.CODES_WORKBENCH_HELPER_SHA256 || '')) ? env.CODES_WORKBENCH_HELPER_SHA256 : '',
         networkInternalUrl: trim(env.OV_NETWORK_INTERNAL_URL || neighbour('http://127.0.0.1:4000')),
         // OpenVibe.Report (the session report of a finished task, Agent Streams S3).
         reportInternalUrl: trim(env.OV_REPORT_INTERNAL_URL || neighbour('http://127.0.0.1:5080')),
