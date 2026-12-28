@@ -513,6 +513,12 @@ function versions(id, env = process.env, { latest = false, spawn = spawnSync, ca
  * why they are closed: the process is another user's, holds capabilities the caller lacks, or is not dumpable. A job's
  * agent is none of those (an exec of node or of the agent resets them), so such a process is judged by its command line,
  * which /proc always shows; one whose command line cannot be read either is unknown.
+ *
+ * A program that renames itself (Claude Code sets process.title = "claude") overwrites its command line: the link it
+ * started through is gone from it, its program is node and its folder the job's. So a process whose command line names
+ * no program and that runs with this runner's tools/bin on its PATH (as every job's agent does) counts as started
+ * through the link too; so does one that took the harness's own name with …/tools/bin elsewhere on its PATH (a Link
+ * job's /sandbox). Another tool's tools/bin folder (an Android SDK's) does not make every renamed process a job.
  */
 function versionsInUse(r, env, { procRoot = '/proc' } = {}) {
     let pids;
@@ -523,6 +529,9 @@ function versionsInUse(r, env, { procRoot = '/proc' } = {}) {
     const links = new Set([path.join(binDir, r.bin)]);
     try { links.add(path.join(fs.realpathSync(binDir), r.bin)); } catch { /* not there yet */ }
     const linkTail = path.sep + path.join('tools', 'bin', r.bin);
+    const binDirs = new Set([binDir]);
+    try { binDirs.add(fs.realpathSync(binDir)); } catch { /* not there yet */ }
+    const binTail = path.sep + path.join('tools', 'bin');
     const storeMark = path.sep + path.join('tools', 'versions', storeOf(r)) + path.sep;
     const used = new Map();
     const viaLink = [];
@@ -545,7 +554,8 @@ function versionsInUse(r, env, { procRoot = '/proc' } = {}) {
             continue;
         }
         const paths = [exe, cwd];
-        for (const arg of String(cmdline || '').split('\0')) {
+        const args = String(cmdline || '').split('\0');
+        for (const arg of args) {
             paths.push(arg);
             // ./claude started from tools/bin, or a script named from its own folder.
             if (arg && !path.isAbsolute(arg) && cwd && arg.includes(path.sep)) paths.push(path.resolve(cwd, arg));
@@ -554,23 +564,49 @@ function versionsInUse(r, env, { procRoot = '/proc' } = {}) {
             const at = line.indexOf('/');
             if (at >= 0) paths.push(line.slice(at).replace(/ \(deleted\)$/, ''));
         }
+        let told = false;
         for (const p of paths) {
             if (!p || !path.isAbsolute(p)) continue;
-            if (links.has(p) || p.endsWith(linkTail)) { if (!viaLink.includes(pid)) viaLink.push(pid); continue; }
+            if (links.has(p) || p.endsWith(linkTail)) { told = true; if (!viaLink.includes(pid)) viaLink.push(pid); continue; }
             const versionsAt = [];
             for (const store of stores) if (p.startsWith(store + path.sep)) versionsAt.push(p.slice(store.length + 1));
             const mark = p.lastIndexOf(storeMark);
             if (mark >= 0) versionsAt.push(p.slice(mark + storeMark.length));
             for (const rest of versionsAt) {
                 const v = rest.split(path.sep)[0];
-                if (VERSION_RE.test(v)) used.set(v, [...new Set([...(used.get(v) || []), pid])]);
+                if (VERSION_RE.test(v)) { told = true; used.set(v, [...new Set([...(used.get(v) || []), pid])]); }
             }
         }
+        // Renamed: judged by its PATH. A process closed for a reason above is no job's agent, so it is not looked into.
+        if (told || failed.length || namesProgram(args, exe)) continue;
+        let environ = null;
+        try { environ = fs.readFileSync(path.join(dir, 'environ'), 'utf8'); } catch (e) {
+            if (!gone(e)) unknown.push({ pid, why: e.code || 'error' });
+            continue;
+        }
+        const named = path.basename(String(args[0] || '')) === r.bin;
+        if (pathOf(environ).some((d) => binDirs.has(d) || (named && d.endsWith(binTail)))) viaLink.push(pid);
     }
     return { used, viaLink, unknown };
 }
 
 function read(fn) { try { return fn(); } catch { return null; } }
+
+/**
+ * Whether a command line still says what it runs: an absolute path in it, or a first word its program's name starts
+ * with (-bash for bash, python3 for python3.12).
+ */
+function namesProgram(args, exe) {
+    if (args.some((a) => a && path.isAbsolute(a))) return true;
+    const first = path.basename(String(args[0] || '')).replace(/^-/, '');
+    return !!first && !!exe && path.basename(String(exe).replace(/ \(deleted\)$/, '')).startsWith(first);
+}
+
+/** The absolute folders on PATH in a /proc environ text, resolved. */
+function pathOf(environ) {
+    const entry = String(environ || '').split('\0').find((e) => e.startsWith('PATH='));
+    return entry ? entry.slice(5).split(path.delimiter).filter((d) => d && path.isAbsolute(d)).map((d) => path.resolve(d)) : [];
+}
 
 /** The permitted capabilities in a /proc status text, as a BigInt (null when not there). */
 function capsOf(status) {
