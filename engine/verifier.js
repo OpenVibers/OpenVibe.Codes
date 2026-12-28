@@ -11,7 +11,7 @@
  *
  * A "confirmed record" is either a finding@1 record with verdict `confirmed` (validated by engine/finding.js) or a
  * review-ledger record that carries a severity — the review only attaches a severity to a claim it stands behind.
- * Records without a severity are informational and are not verified.
+ * Records without a severity are informational and are not verified; neither are RESOLVED ledger records (history).
  *
  * Cost is bounded like the review rounds: at most MAX_VERIFY verifier calls per review, worst first. Findings past
  * the cap keep standing and are counted as not verified, out loud.
@@ -46,11 +46,16 @@ function verifierModels({ models = [], reviewer = null, reviewerFamily = null } 
     return notReviewer.length ? notReviewer : list;
 }
 
-/** Whether this record is a confirmed claim: finding@1 `confirmed`, or a ledger record with a severity. */
+/**
+ * Whether this record is a confirmed claim: finding@1 `confirmed`, or an ACTIVE ledger record with a severity.
+ * A RESOLVED ledger record is history (an addressed finding, maybe with the author's acknowledgement), not a
+ * claim standing now: it is never verified, so a refutal can never delete it from the ledger.
+ */
 function isConfirmed(record) {
     if (!record || typeof record !== 'object') return false;
     if (record.verdict === 'confirmed') return validate(record).valid;
     if (record.verdict === 'needs_validation' || record.verdict === 'rejected') return false;
+    if (record.verdict === undefined && record.state === 'RESOLVED') return false;
     return typeof record.severity === 'string' && record.severity.trim().length > 0;
 }
 

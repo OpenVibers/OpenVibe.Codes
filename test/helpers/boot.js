@@ -81,7 +81,7 @@ async function boot(opts = {}) {
     }
 
     const t = {
-        base, network, config, ctx: built.ctx, get, signIn, dbDump,
+        base, network, config, env, log, ctx: built.ctx, get, signIn, dbDump,
         logs: () => captured.join('\n'),
         bot,
         async close() {

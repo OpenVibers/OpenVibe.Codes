@@ -22,7 +22,9 @@
  * The same intent is the same job. The caller's idempotency key is stored with a hash of what was asked, before
  * anything is minted: a retry with the key answers the same row (and another intent under it is 409). Run gets the
  * row's id as its Idempotency-Key. When Run's answer is lost (a timeout, a 5xx) the job may exist: the same body is
- * sent once more at once, and if that fails too the row is `submit_unknown`, never `failed`. A retry of the start
+ * sent once more at once, and if that fails too the row is `submit_unknown`, never `failed`. A stop asked for before the
+ * first send (while the budget is registered) keeps the job from Run: the row is read right before the send leaves, and
+ * a stopped (or erased) row is `cancelled` without being sent; a read that fails sends nothing either. A retry of the start
  * finds the job again: a new token (admitted as above) is sent under the same key; Run either creates the job from it
  * (the first body never arrived) or answers that the key was first used by job_… with another body. That job is
  * adopted only after Run's authorized read of it (Codes' own, for this person and project) names the same id and task.
@@ -155,8 +157,14 @@ function createHostedJobs({ config, store, run, runTokens, now = null, log = con
         return job;
     }
 
-    /** Send the job to Run under the row's key; the answer, or why there is none. */
-    async function submit(row, minted, { repo, prompt }) {
+    /**
+     * Send the job to Run under the row's key; the answer, or why there is none. `fresh`: nothing was ever sent under
+     * the key, so the first send reads the row right before it leaves (Run's client runs the check after its own
+     * sign-in, the last step before the request; a client without that hook gets it just before the call). A stop asked
+     * for meanwhile, or a row erased, keeps the job from Run. Once Run may hold the job the body is what finds it again,
+     * so a retry is never held back: the stop follows the answer.
+     */
+    async function submit(row, minted, { repo, prompt }, { fresh = false } = {}) {
         const wallMs = Number(row.budget_minutes) * 60_000;
         const req = {
             subject: row.subject, project: row.project_id, key: row.id, hosted: true, limits: { wall_ms: wallMs }, ttlMs: wallMs + QUEUE_MS,
@@ -165,11 +173,27 @@ function createHostedJobs({ config, store, run, runTokens, now = null, log = con
         let last;
         // Once an answer was lost, Run may hold the job: a refusal of the same body again proves nothing about it.
         let maybeTaken = false;
+        let held = null;
+        const stillWanted = async () => {
+            let now;
+            try { now = await get(row.id); } catch (e) {
+                held = { refused: problem(503, 'codes.hosted_unchecked', 'The job was not sent: its stop could not be checked') };
+                log.warn(`[Codes] a hosted job was not sent, its row could not be read: ${String(e && e.message).slice(0, 200)}`);
+                return false;
+            }
+            if (!now || now.stop_requested_at) { held = { stopped: true }; return false; }
+            return true;
+        };
         for (let attempt = 0; attempt < 2; attempt += 1) {
+            const check = fresh && !maybeTaken;
+            const hook = check && run.admitsBeforeSubmit;
             try {
-                return { job: await run.submit(req) };
+                if (check && !hook && !await stillWanted()) return held;
+                return { job: await run.submit(hook ? { ...req, beforeSend: stillWanted } : req) };
             } catch (e) {
                 last = e;
+                // The check said no: nothing left Codes.
+                if (held) return held;
                 const status = Number(e && e.status) || 503;
                 // The key was first used with another body: that job exists, and Run named it to its own caller.
                 if (status === 409 && e.code === 'run.idempotency.conflict') {
@@ -188,6 +212,13 @@ function createHostedJobs({ config, store, run, runTokens, now = null, log = con
 
     /** Record what the submission proved; a stop asked for meanwhile is sent at once. */
     async function record(row, out) {
+        // Stopped before anything was sent: Run never had it, and its token was never handed out.
+        if (out.stopped) {
+            const cancelled = await db.maybe(`UPDATE codes_hosted_jobs SET state = 'cancelled' WHERE id = $1 AND job_id IS NULL AND state = 'starting' RETURNING *`, [row.id]);
+            const now = cancelled || await get(row.id);
+            if (!now) throw problem(404, 'codes.hosted_unknown', 'No such hosted job');
+            return now;
+        }
         if (out.job && out.job.id) {
             let updated = await db.one(`UPDATE codes_hosted_jobs SET job_id = $2, state = $3 WHERE id = $1 RETURNING *`,
                 [row.id, String(out.job.id), String(out.job.state || 'queued')]);
@@ -199,7 +230,8 @@ function createHostedJobs({ config, store, run, runTokens, now = null, log = con
             const e = out.refused;
             throw problem(Number(e.status) >= 400 && Number(e.status) < 500 ? Number(e.status) : 503, e.code || 'run.error', String(e.message || 'Run refused the job'));
         }
-        return db.one(`UPDATE codes_hosted_jobs SET state = 'submit_unknown' WHERE id = $1 RETURNING *`, [row.id]);
+        // Never over a job a simultaneous retry has found meanwhile.
+        return (await db.maybe(`UPDATE codes_hosted_jobs SET state = 'submit_unknown' WHERE id = $1 AND job_id IS NULL RETURNING *`, [row.id])) || get(row.id);
     }
 
     async function start({ subject, key, project, repo, prompt, agent = 'openvibe-ai', budget } = {}) {
@@ -232,7 +264,7 @@ function createHostedJobs({ config, store, run, runTokens, now = null, log = con
             await db.exec(`UPDATE codes_hosted_jobs SET state = 'refused' WHERE id = $1`, [row.id]);
             throw problem(Number(e.status) >= 400 && Number(e.status) < 500 ? Number(e.status) : 503, e.code || 'run.error', String(e.message || 'the budget was not admitted'));
         }
-        return { row: await record(row, await submit(row, minted, { repo, prompt: text })), created: true };
+        return { row: await record(row, await submit(row, minted, { repo, prompt: text }, { fresh: true })), created: true };
     }
 
     /** A row a dead start left `starting` is `submit_unknown`: Run may hold its job, and a token may be its. */
@@ -290,8 +322,8 @@ function createHostedJobs({ config, store, run, runTokens, now = null, log = con
     async function settle(id, subject) {
         let row = await unstale(await own(id, subject));
         if (row.final) return row;
-        // Refused or failed before Run took it: no token was ever handed out, nothing was billed.
-        if (!row.job_id && (row.state === 'refused' || row.state === 'failed' || row.state === 'starting')) return row;
+        // Refused, failed or stopped before Run took it: no token was ever handed out, nothing was billed.
+        if (!row.job_id && ['refused', 'failed', 'starting', 'cancelled'].includes(row.state)) return row;
 
         let job = null;
         if (row.job_id) {

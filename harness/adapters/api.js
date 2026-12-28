@@ -613,10 +613,11 @@ function apiAgent(spec) {
             // OpenVibe.AI's: the other API paths have no advice endpoint. It stays for every turn, asked out or not,
             // so the prefix stays stable; past its budget it answers a refusal instead of calling.
             // Code mode (runner 0.14.0): execute runs one script over the repository's tools (harness/code-mode.js), at
-            // this loop's own levels (read; edit = files, no commands; full = commands too). Strict offers only it.
+            // this loop's own levels (read; edit = files, no commands; full = commands too), never wider than the job
+            // gave code mode (a conductor at "ask" runs this loop at edit, but its scripts only read). Strict offers only it.
             const cmo = t.options && t.options.codeMode && t.options.codeMode.server ? t.options.codeMode : null;
             const codeMode = cmo ? require('../code-mode') : null;
-            const cmPermission = { read: 'read', edit: 'files', full: 'full' }[t.permission] || 'read';
+            const cmPermission = codeMode ? codeMode.narrower({ read: 'read', edit: 'files', full: 'full' }[t.permission] || 'read', codeMode.permissionOf(cmo)) : 'read';
             const cmRepo = codeMode?.createRepoTools({ root: t.cwd, permission: cmPermission });
             const cmBase = cmo && cmo.strict !== false ? {} : TOOL_DEFS;
             const withCode = cmo ? { ...cmBase, execute: {
@@ -866,7 +867,7 @@ function apiAgent(spec) {
                                 });
                                 const r = await activeCommand;
                                 activeCommand = null;
-                                out = [JSON.stringify({ ok: r.ok, ...(r.ok ? { value: r.value } : { error: r.error }), logs: (r.logs || []).slice(0, 60), calls: r.calls }), !r.ok];
+                                out = [JSON.stringify({ ok: r.ok, ...(r.ok ? { value: r.value } : { error: r.error }), logs: (r.logs || []).slice(0, 60), calls: r.calls, ms: r.ms }), !r.ok];
                             }
                             else if (name === 'grep') { try { out = await grepTool(args, t.cwd, controller.signal); } catch (err) { out = [err.message, true]; } }
                             else { try { out = runTool(name, args, t.cwd); } catch (err) { out = [err.message, true]; } }

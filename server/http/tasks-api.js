@@ -29,6 +29,7 @@
  * what is left, or "stopped"). GET /tasks/:id/events replays the session's lines in order — resumable with
  * Last-Event-ID, a heartbeat every 15 s — with the attempt each line belongs to.
  */
+const crypto = require('crypto');
 const express = require('express');
 const { serviceAuth, capabilities, http, validate } = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
@@ -46,6 +47,7 @@ const start = require('./start');
 const models = require('../data/models');
 const roads = require('openvibe-sdk/agents/roads');
 const { roadFacts } = require('../domain/fleet');
+const machineChoice = require('../domain/machine-choice');
 const { readiness, SETUP } = require('../domain/readiness');
 
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -141,6 +143,9 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         tokenUrl: `${config.networkInternalUrl}/oauth/token`, clientId: config.oauth.clientId,
         clientSecret: config.oauth.clientSecret, audience: 'openvibe.bench', scope: 'bench.run.publish',
     }) : null;
+
+    const benchStarting = new Set();   // the people a benchmark start is under way for (POST /benchmarks/:id/run)
+    const BENCH_REPEAT_MS = 10 * 60_000;
 
     /** The route's guard: the service token, its capability and the person it acts for → req.principal. */
     const guard = (cap) => async (req, res, next) => {
@@ -468,6 +473,40 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         if (mode === 'create' && scratch && !asksToMake(text)) {
             return problem(req, res, 422, 'codes.repo_needed', 'Which repository? Name one of yours, or say what to build ("Build a landing page for my stream") and Codes starts a new one.');
         }
+        // The composer's choice, through the Frame's run start (openvibe-shared 4.259.0; the owner, 11-15: "choose your
+        // harness … configure your model … choose a node"): a harness from GET /api/v1/harnesses, a model it offers
+        // (one it does not offer leaves the harness's own choice), and the person's computer, checked by Link.
+        const harnessIn = String(first(b.harness) || '').trim().slice(0, 64);
+        const modelIn = String(first(b.model) || '').trim().slice(0, 120);
+        let who = null;
+        if (harnessIn) {
+            const aiCatalog = !!(config.aiCatalog && config.aiCatalog.enabled);
+            who = models.parse(`${harnessIn}|${modelIn}`, harnesses, { aiCatalog }) || models.parse(`${harnessIn}|`, harnesses, { aiCatalog });
+        }
+        // A request that starts a task (not the handover below) is refused here, before a scratch repository is made.
+        const startsTask = mode !== 'create' || scratch;
+        if (harnessIn && (!who || !who.agent) && startsTask) return problem(req, res, 422, 'codes.agent_unknown', 'harness is one of GET /api/v1/harnesses, or absent for the router to pick');
+        const header = String(req.headers.authorization || '');
+        const token = req.token || (req.viewer && req.viewer.token) || (header.startsWith('Bearer ') ? header.slice(7).trim() : null);
+        // The person's computer: Link checks it is theirs and can run coding tasks, then the task is pinned to it. It is
+        // checked before anything is made for the task (a scratch repository below), so a refused machine leaves nothing.
+        let pin = null;
+        const machineIn = String(first(b.machine) || '').trim();
+        if (machineIn && startsTask) {
+            if (!machines || typeof machines.pick !== 'function') return problem(req, res, 503, 'codes.machines_unavailable', 'Codes cannot reach Link to check that computer right now');
+            const chosen = await machines.pick(token, machineIn).catch(() => null);
+            if (!chosen || !chosen.ok || !chosen.choice || !chosen.choice.id) return problem(req, res, 409, 'codes.machine_unavailable', (chosen && chosen.problem && chosen.problem.detail) || 'Link could not check that computer.');
+            pin = chosen.choice.id;
+            // The site's twin (POST /chat): the agent the task runs must be signed in on that computer now (plan new 49).
+            // That is the agent start() will run: a model plan (named here, or the person's own) runs openvibe-ai.
+            const wantsPlan = b.plan != null || b.preset != null;
+            const agentId = typeof taskStore.agentOf === 'function'
+                ? taskStore.agentOf({ agent: who && who.agent ? who.agent : null, ...(wantsPlan ? { plan: true } : {}) })
+                : (wantsPlan ? 'openvibe-ai' : (who && who.agent) || null);
+            const offer = agentId ? harnesses.list().find((h) => h.id === agentId) : null;
+            const ready = await machineChoice.check({ fleet, subject: p.subject, token, pin, agent: agentId, name: (offer && offer.name) || agentId });
+            if (!ready.ok) return problem(req, res, 409, 'codes.machine_not_ready', ready.detail);
+        }
         if (mode === 'create' && scratch) {
             const out = await makeScratchRepo(p, text);
             if (out.repo) { madeRepo = out.repo; repoIn = out.repo.clone_url; mode = 'repo'; }
@@ -523,17 +562,6 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
                     : 'Pick a repository (owner/name or any Git URL), choose an OpenVibe site, or start something new.');
             }
         }
-        // The composer's choice, through the Frame's run start (openvibe-shared 4.259.0; the owner, 11-15: "choose your
-        // harness … configure your model … choose a node"): a harness from GET /api/v1/harnesses, a model it offers
-        // (one it does not offer leaves the harness's own choice), and the person's computer, checked by Link.
-        const harnessIn = String(first(b.harness) || '').trim().slice(0, 64);
-        const modelIn = String(first(b.model) || '').trim().slice(0, 120);
-        let who = null;
-        if (harnessIn) {
-            const aiCatalog = !!(config.aiCatalog && config.aiCatalog.enabled);
-            who = models.parse(`${harnessIn}|${modelIn}`, harnesses, { aiCatalog }) || models.parse(`${harnessIn}|`, harnesses, { aiCatalog });
-            if (!who || !who.agent) return problem(req, res, 422, 'codes.agent_unknown', 'harness is one of GET /api/v1/harnesses, or absent for the router to pick');
-        }
         let args;
         try {
             args = parseArgs(JSON.stringify({ repo: repoUrl, prompt: text, permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}),
@@ -541,8 +569,6 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         } catch (e) {
             return problem(req, res, 422, 'codes.task_invalid', e.message);
         }
-        const header = String(req.headers.authorization || '');
-        const token = req.token || (req.viewer && req.viewer.token) || (header.startsWith('Bearer ') ? header.slice(7).trim() : null);
         let project = null;
         try {
             project = await taskStore.latestProject(p.subject)
@@ -560,16 +586,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         // Run test on ov-node-01 made its change and left it uncommitted twice); a caller that says push: false keeps it.
         const jobInput = (repo, prompt) => JSON.stringify({ repo, prompt, permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}),
             ...(b.push === false ? {} : { push: { pull_request: b.pull_request !== false } }) });
-        // The person's computer: Link checks it is theirs and can run coding tasks, then the task is pinned to it.
-        let pin = null;
-        const machineIn = String(first(b.machine) || '').trim();
-        if (machineIn) {
-            if (!machines || typeof machines.pick !== 'function') return problem(req, res, 503, 'codes.machines_unavailable', 'Codes cannot reach Link to check that computer right now');
-            const chosen = await machines.pick(token, machineIn).catch(() => null);
-            if (!chosen || !chosen.ok || !chosen.choice || !chosen.choice.id) return problem(req, res, 409, 'codes.machine_unavailable', (chosen && chosen.problem && chosen.problem.detail) || 'Link could not check that computer.');
-            pin = chosen.choice.id;
-        }
         let firstRow = null;
+        const notStarted = [];
         try {
             if (targets && targets.length > 1) {
                 // One request across several projects: a task for each, each told what the others are, like the site.
@@ -578,7 +596,16 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
                     const note = `\n\n(This request spans ${names.join(', ')}. This task is the ${names[i]} part; the others are separate tasks. Change only what this repository needs, and keep the names and behaviour consistent with the other parts.)`;
                     const each = { ...parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000))),
                         ...(args.plan ? { plan: args.plan, plan_source: args.plan_source, preset: args.preset, model_fallbacks: args.model_fallbacks } : {}) };
-                    const row = await taskStore.start({ subject: p.subject, project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                    let row;
+                    try {
+                        row = await taskStore.start({ subject: p.subject, project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                    } catch (e) {
+                        // The day's free minutes on shared nodes ran out part way (plan new 269): the parts that started
+                        // run, so the answer names them and lists the rest with why, never a refusal over a running task.
+                        if (!firstRow || !e || e.code !== 'codes.free_minutes_used') throw e;
+                        notStarted.push(...targets.slice(i).map((y) => ({ repository: y.repository, code: e.code, detail: String(e.message).slice(0, 300) })));
+                        break;
+                    }
                     if (!firstRow) firstRow = row;
                 }
             } else {
@@ -593,7 +620,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
             await db.query('UPDATE run_tasks SET made_repo = $2::jsonb WHERE id = $1', [firstRow.id, JSON.stringify({ full_name: String(madeRepo.full_name).slice(0, 164), url: String(madeRepo.html_url).slice(0, 500) })])
                 .catch((e) => log.warn(`[Codes] task ${firstRow.id}: the made repository was not kept: ${String((e && e.message) || e).slice(0, 160)}`));
         }
-        return res.status(201).json({ id: firstRow.id, url: `${config.baseUrl}/tasks/${firstRow.id}`, ...(madeRepo ? { repository: { full_name: madeRepo.full_name, html_url: madeRepo.html_url, private: madeRepo.private } } : {}) });
+        return res.status(201).json({ id: firstRow.id, url: `${config.baseUrl}/tasks/${firstRow.id}`, ...(madeRepo ? { repository: { full_name: madeRepo.full_name, html_url: madeRepo.html_url, private: madeRepo.private } } : {}),
+            ...(notStarted.length ? { not_started: notStarted } : {}) });
     }
 
     r.post('/tasks', guardAny('codes.task.start'), actorLimits.budget('codes.task.start'), json, async (req, res) => {
@@ -693,70 +721,84 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         }
         const available = new Set(harnesses.list().map((h) => h.id));
         if (requestedHarnesses.some((h) => !available.has(h))) return problem(req, res, 422, 'codes.bench_harness_unknown', 'A harness is not in GET /api/v1/harnesses.');
-        let definition;
+        // A start sent twice must not start two matrices: each one costs the person model time. Bench gives up on
+        // this answer after 15 seconds and tells the person to try again, and a double click sends it twice at once,
+        // and Bench sends no Idempotency-Key. So one start per person is under way in this process at a time (another
+        // meanwhile is 429, never 409, which Bench's run form reads as a cost confirmation), and without a key the same
+        // request again within ten minutes answers the matrix it admitted instead of admitting another (benchLine.recent,
+        // checked again under the person's lock when it is admitted). A matrix the person stopped is never answered again.
+        const request = requestKey ? null : crypto.createHash('sha256').update(JSON.stringify([String(req.params.id), models, requestedHarnesses, repeat])).digest('hex').slice(0, 32);
+        const repeatOf = request ? { request, since: store.now() - BENCH_REPEAT_MS } : null;
+        if (benchStarting.has(p.subject)) return problem(req, res, 429, 'codes.bench_start_in_progress', 'This benchmark run is still being started; its tasks appear in your list.');
+        benchStarting.add(p.subject);
         try {
-            const response = await fetch(`${config.bench.url}/api/v1/benchmarks/${encodeURIComponent(String(req.params.id))}`, {
-                headers: { ...(await benchTokens.authHeaders()), Accept: 'application/json' }, signal: AbortSignal.timeout(15000),
-            });
-            const body = await response.json().catch(() => ({}));
-            if (!response.ok) return problem(req, res, response.status, body.code || 'codes.bench_definition_failed', body.detail || 'Bench did not return the benchmark definition.');
-            definition = body.definition;
-        } catch (e) { return problem(req, res, 503, 'codes.bench_unavailable', `Bench did not answer: ${e.message}`); }
-        let matrix;
-        try { matrix = expandMatrix(definition, models, requestedHarnesses, repeat); }
-        catch (e) { return problem(req, res, 422, e.code || 'codes.bench_empty', e.message); }
-        if (!matrix.length) return problem(req, res, 422, 'codes.bench_empty', 'The benchmark has no tasks.');
-        const total = matrix.length;
-        if (total > config.bench.maxMatrixSize) return problem(req, res, 422, 'codes.bench_matrix_too_large', `This matrix has ${total} tasks; the limit is ${config.bench.maxMatrixSize}.`);
-        // At most three of the person's benchmark tasks run at once (benchLine): the rest of the matrix waits its
-        // turn, and the tasks still waiting count toward the daily cap as if they had started today. This early check
-        // spares Network a project call; the cap itself is checked again under the person's lock when it is admitted.
-        const today = store.now() - (store.now() % 86400000);
-        const daily = Number(await db.value("SELECT COUNT(*)::int AS n FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND created_at >= $2", [p.subject, today]))
-            + await benchLine.waiting(p.subject);
-        if (daily + total > config.bench.dailyTasks) return problem(req, res, 429, 'codes.bench_daily_limit', `The daily benchmark task cap is ${config.bench.dailyTasks}.`);
-
-        let project;
-        try {
-            const headers = { Authorization: `Bearer ${userToken}`, Accept: 'application/json' };
-            const projectsResponse = await fetch(`${config.networkInternalUrl}/api/v1/projects`, { headers, signal: AbortSignal.timeout(8000) });
-            if (!projectsResponse.ok) throw new Error(`Network answered ${projectsResponse.status}`);
-            const projects = (await projectsResponse.json()).projects || [];
-            project = projects.find((x) => x.name === 'bench' && !x.archived_at)?.id;
-            if (!project) {
-                const created = await fetch(`${config.networkInternalUrl}/api/v1/projects`, {
-                    method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'bench' }), signal: AbortSignal.timeout(8000),
+            const earlier = repeatOf ? await benchLine.recent({ subject: p.subject, via: p.via, ...repeatOf }) : null;
+            if (earlier) return res.status(200).json(await benchAnswer(p.subject, earlier, { created: false }));
+            let definition;
+            try {
+                const response = await fetch(`${config.bench.url}/api/v1/benchmarks/${encodeURIComponent(String(req.params.id))}`, {
+                    headers: { ...(await benchTokens.authHeaders()), Accept: 'application/json' }, signal: AbortSignal.timeout(15000),
                 });
-                if (!created.ok) throw new Error(`Network answered ${created.status}`);
-                project = (await created.json()).id;
-            }
-        } catch (e) { return problem(req, res, 502, 'codes.bench_project_failed', `Could not get or create the person's bench project: ${e.message}`); }
+                const body = await response.json().catch(() => ({}));
+                if (!response.ok) return problem(req, res, response.status, body.code || 'codes.bench_definition_failed', body.detail || 'Bench did not return the benchmark definition.');
+                definition = body.definition;
+            } catch (e) { return problem(req, res, 503, 'codes.bench_unavailable', `Bench did not answer: ${e.message}`); }
+            let matrix;
+            try { matrix = expandMatrix(definition, models, requestedHarnesses, repeat); }
+            catch (e) { return problem(req, res, 422, e.code || 'codes.bench_empty', e.message); }
+            if (!matrix.length) return problem(req, res, 422, 'codes.bench_empty', 'The benchmark has no tasks.');
+            const total = matrix.length;
+            if (total > config.bench.maxMatrixSize) return problem(req, res, 422, 'codes.bench_matrix_too_large', `This matrix has ${total} tasks; the limit is ${config.bench.maxMatrixSize}.`);
+            // At most three of the person's benchmark tasks run at once (benchLine): the rest of the matrix waits its
+            // turn, and the tasks still waiting count toward the daily cap as if they had started today. This early check
+            // spares Network a project call; the cap itself is checked again under the person's lock when it is admitted.
+            const today = store.now() - (store.now() % 86400000);
+            const daily = Number(await db.value("SELECT COUNT(*)::int AS n FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND created_at >= $2", [p.subject, today]))
+                + await benchLine.waiting(p.subject);
+            if (daily + total > config.bench.dailyTasks) return problem(req, res, 429, 'codes.bench_daily_limit', `The daily benchmark task cap is ${config.bench.dailyTasks}.`);
 
-        const session = `${req.params.id}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
-        const cells = [];
-        const runIds = new Map();
-        for (const cell of matrix) {
-            const { task, model, harness, repetition } = cell;
-            const key = `${model}\u0000${harness}\u0000${repetition}`;
-            if (!runIds.has(key)) runIds.set(key, store.newId('brn'));
-            const runId = runIds.get(key);
-            const harnessOffer = harnesses.list().find((h) => h.id === harness);
-            const inputs = Array.isArray(task.files) ? JSON.stringify(task.files).slice(0, 3000) : '';
-            const prompt = `Benchmark ${b.benchmark || req.params.id}, task ${task.id}.\n\n${String(task.prompt).slice(0, 10000)}${inputs ? `\n\nInput files:\n${inputs}` : ''}\n\nReturn only the requested artifact content. Respect the per-task limits: ${Number(definition.limits && definition.limits.ms) || 0} ms, ${Number(definition.limits && definition.limits.tokens) || 0} tokens, $${Number(definition.limits && definition.limits.usd) || 0}.`;
-            const limits = definition.limits || {};
-            const args = parseArgs(JSON.stringify({ kind: 'bench', prompt, agent: harness, model, limits }));
-            cells.push({ args,
-                actorRef: { bench: { run_id: runId, task_count: matrix.filter((x) => x.model === model && x.harness === harness && x.repetition === repetition).length, benchmark: `${req.params.id}@${Number(definition.version) || 1}`, session, model, provider: (harnessOffer && harnessOffer.provider) || String(model).split('/')[0] || 'unknown', harness, harness_version: (harnessOffer && harnessOffer.version) || 'unknown', repetition, task_id: String(task.id), kind: definition.kind, expected: task.expected, judges: definition.judges || [], scoring: definition.scoring || {}, limits: definition.limits || {} } } });
-        }
-        let admitted;
-        try { admitted = await benchLine.admit({ subject: p.subject, project, via: p.via, session, cells, key: requestKey || null, dailyCap: config.bench.dailyTasks }); }
-        catch (e) {
-            if (e && e.code === 'codes.bench_daily_limit') return problem(req, res, 429, e.code, e.message);
-            // Nothing was admitted (the cells are written in one transaction): a retry starts the matrix afresh.
-            return problem(req, res, 502, 'codes.bench_start_failed', `Codes could not admit this matrix: ${e.message}`);
-        }
-        // Admitted is durable: a cell that could not start yet waits, so the answer is 202 whatever started now.
-        return res.status(admitted.replay ? 200 : 202).json(await benchAnswer(p.subject, admitted.session, { created: !admitted.replay }));
+            let project;
+            try {
+                const headers = { Authorization: `Bearer ${userToken}`, Accept: 'application/json' };
+                const projectsResponse = await fetch(`${config.networkInternalUrl}/api/v1/projects`, { headers, signal: AbortSignal.timeout(8000) });
+                if (!projectsResponse.ok) throw new Error(`Network answered ${projectsResponse.status}`);
+                const projects = (await projectsResponse.json()).projects || [];
+                project = projects.find((x) => x.name === 'bench' && !x.archived_at)?.id;
+                if (!project) {
+                    const created = await fetch(`${config.networkInternalUrl}/api/v1/projects`, {
+                        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'bench' }), signal: AbortSignal.timeout(8000),
+                    });
+                    if (!created.ok) throw new Error(`Network answered ${created.status}`);
+                    project = (await created.json()).id;
+                }
+            } catch (e) { return problem(req, res, 502, 'codes.bench_project_failed', `Could not get or create the person's bench project: ${e.message}`); }
+
+            const session = `${req.params.id}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+            const cells = [];
+            const runIds = new Map();
+            for (const cell of matrix) {
+                const { task, model, harness, repetition } = cell;
+                const key = `${model}\u0000${harness}\u0000${repetition}`;
+                if (!runIds.has(key)) runIds.set(key, store.newId('brn'));
+                const runId = runIds.get(key);
+                const harnessOffer = harnesses.list().find((h) => h.id === harness);
+                const inputs = Array.isArray(task.files) ? JSON.stringify(task.files).slice(0, 3000) : '';
+                const prompt = `Benchmark ${b.benchmark || req.params.id}, task ${task.id}.\n\n${String(task.prompt).slice(0, 10000)}${inputs ? `\n\nInput files:\n${inputs}` : ''}\n\nReturn only the requested artifact content. Respect the per-task limits: ${Number(definition.limits && definition.limits.ms) || 0} ms, ${Number(definition.limits && definition.limits.tokens) || 0} tokens, $${Number(definition.limits && definition.limits.usd) || 0}.`;
+                const limits = definition.limits || {};
+                const args = parseArgs(JSON.stringify({ kind: 'bench', prompt, agent: harness, model, limits }));
+                cells.push({ args,
+                    actorRef: { bench: { ...(request ? { request } : {}), run_id: runId, task_count: matrix.filter((x) => x.model === model && x.harness === harness && x.repetition === repetition).length, benchmark: `${req.params.id}@${Number(definition.version) || 1}`, session, model, provider: (harnessOffer && harnessOffer.provider) || String(model).split('/')[0] || 'unknown', harness, harness_version: (harnessOffer && harnessOffer.version) || 'unknown', repetition, task_id: String(task.id), kind: definition.kind, expected: task.expected, judges: definition.judges || [], scoring: definition.scoring || {}, limits: definition.limits || {} } } });
+            }
+            let admitted;
+            try { admitted = await benchLine.admit({ subject: p.subject, project, via: p.via, session, cells, key: requestKey || null, dailyCap: config.bench.dailyTasks, repeatOf }); }
+            catch (e) {
+                if (e && e.code === 'codes.bench_daily_limit') return problem(req, res, 429, e.code, e.message);
+                // Nothing was admitted (the cells are written in one transaction): a retry starts the matrix afresh.
+                return problem(req, res, 502, 'codes.bench_start_failed', `Codes could not admit this matrix: ${e.message}`);
+            }
+            // Admitted is durable: a cell that could not start yet waits, so the answer is 202 whatever started now.
+            return res.status(admitted.replay ? 200 : 202).json(await benchAnswer(p.subject, admitted.session, { created: !admitted.replay }));
+        } finally { benchStarting.delete(p.subject); }
     });
 
     /**

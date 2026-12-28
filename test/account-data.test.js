@@ -10,10 +10,23 @@ const http = require('http');
 const { createNetworkSender, uncovered } = require('openvibe-sdk/account-data');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
 const { ids } = require('openvibe-contracts');
-const { TABLES, TASK_KEYED, EXEMPT } = require('../server/account-data');
+const { TABLES, TASK_KEYED, COVERAGE, EXEMPT } = require('../server/account-data');
 const { boot, check, done } = require('./helpers/boot');
 
 const SECRET = `whsec_${'fixture'.repeat(6)}`;
+
+// The single-column foreign keys of the current schema declared ON DELETE CASCADE, as 'table.column>parent': the
+// relationship a task child must have before it may say so (the same proof openvibe-sdk's uncovered() asks for).
+async function cascadingKeys(db) {
+    const rows = await db.many(`SELECT cl.relname AS table, a.attname AS column, p.relname AS parent
+        FROM pg_constraint con
+        JOIN pg_class cl ON cl.oid = con.conrelid
+        JOIN pg_class p ON p.oid = con.confrelid
+        JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = con.conkey[1]
+        WHERE con.contype = 'f' AND con.confdeltype = 'c' AND array_length(con.conkey, 1) = 1
+          AND cl.relnamespace = current_schema()::regnamespace AND p.relnamespace = cl.relnamespace`);
+    return new Set(rows.map((r) => `${r.table}.${r.column}>${r.parent}`));
+}
 
 async function startNetworkStub() {
     const calls = [];
@@ -70,8 +83,11 @@ async function startNetworkStub() {
         await db.exec("INSERT INTO telemetry_samples (at, service, operation, subject) VALUES (now(), 'codes', 'task.start', $1)", [subject]);
         await db.exec("INSERT INTO codes_events_inbox (event_id, event_type, task_id) VALUES ($1, 'run.job.finished', $2)", [`evt_${ids.ulid()}`, taskId]);
         await db.exec("INSERT INTO codes_notices (task_id, kind) VALUES ($1, 'done')", [taskId]);
+        await db.exec("INSERT INTO codes_task_messages (id, task_id, n, text, state) VALUES ($1, $2, 1, $3, 'queued')", [`msg_${ids.ulid()}`, taskId, `${subject} said`]);
         await db.exec(`INSERT INTO codes_machine_fleet (subject, machine, name, agent, installed, signed_in, windows, online, reported_at)
             VALUES ($1, 'dev_laptop', 'laptop', 'codex', true, true, '[]'::jsonb, true, now())`, [subject]);
+        await db.exec(`INSERT INTO codes_machine_last_jobs (subject, machine, agent, task_id, job_id, state, finished_at)
+            VALUES ($1, 'dev_laptop', 'codex', $2, $3, 'done', now())`, [subject, taskId, `job_${ids.ulid()}`]);
         await db.exec(`INSERT INTO codes_knowledge (id, subject, kind, text, repo, dedupe_key, created_at, updated_at, last_seen_at)
             VALUES ($1, $2, 'lesson', $3, 'github.com/a/b', $4, 1, 1, 1)`, [`kn_${ids.ulid()}`, subject, `${subject} learned this (README.md)`, ids.ulid()]);
         // Free minutes on shared nodes (plan new 269): the person's lock row and one settled hold.
@@ -98,9 +114,11 @@ async function startNetworkStub() {
         await check('every table that names a person is covered, task-keyed or exempted with a reason', async () => {
             const missing = await uncovered(db, {
                 // The task-keyed rows are exported and erased by Codes' own extraExport/extraErase (by task_id, before
-                // the task), and most have no foreign key to run_tasks: openvibe-sdk 0.249 names such tables in
-                // `tables`, keeping `taskKeyed` for children whose ON DELETE CASCADE link the schema proves.
-                tables: [...TABLES, ...TASK_KEYED.map((k) => k.table)],
+                // the task), and most have no foreign key to run_tasks: they are { table, handles: ['task_id'] } in
+                // `tables` (openvibe-sdk 0.256), keeping `taskKeyed` for children whose ON DELETE CASCADE link the schema proves
+                // (COVERAGE in server/account-data.js splits TASK_KEYED that way).
+                tables: COVERAGE.tables,
+                taskKeyed: COVERAGE.taskKeyed,
                 exempt: {
                     account_data_events: 'the ledger of requests itself: which export and deletion Codes applied',
                     event_outbox: 'no person column (the SDK outbox keeps envelopes); dropped with the console in 0002 anyway',
@@ -109,6 +127,34 @@ async function startNetworkStub() {
                 },
             });
             assert.deepStrictEqual(missing, [], `a table with a person column is neither covered nor exempted: ${missing.join(', ')}`);
+        });
+
+        await check('a task child is declared only where the schema proves it, never by name alone', async () => {
+            assert.ok(COVERAGE.taskKeyed.length > 0, 'at least one proven task child');
+            for (const link of COVERAGE.taskKeyed) {
+                assert.deepStrictEqual(Object.keys(link).sort(), ['key', 'parent', 'table'], `${link.table}: { table, key, parent }`);
+            }
+            const keys = await cascadingKeys(db);
+            const owner = (table) => TABLES.find((t) => t.table === table && t.subject);
+            for (const link of COVERAGE.taskKeyed) {
+                assert.ok(keys.has(`${link.table}.${link.key}>${link.parent}`), `${link.table}.${link.key} is a foreign key to ${link.parent} ON DELETE CASCADE`);
+                const parent = owner(link.parent);
+                assert.ok(parent, `${link.parent} is owned by a table map entry`);
+                assert.ok(await db.maybe('SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2',
+                    [parent.table, parent.subject]), `${parent.table} has its owner column ${parent.subject}`);
+            }
+            // Every task-keyed table is either a proven child or named as rows this service's own export and erase
+            // handle, by the task_id column its erase goes by; none is left as a bare name, and none is both.
+            assert.ok(COVERAGE.tables.every((t) => t && typeof t === 'object'), 'no bare name in COVERAGE.tables');
+            const linked = new Set(COVERAGE.taskKeyed.map((l) => l.table));
+            const handled = new Set(COVERAGE.tables.filter((t) => !t.subject && Array.isArray(t.handles) && t.handles.includes('task_id')).map((t) => t.table));
+            for (const k of TASK_KEYED) {
+                assert.ok(linked.has(k.table) !== handled.has(k.table), `${k.table}: a proven child or service-handled, exactly one`);
+                assert.strictEqual(linked.has(k.table), Boolean(k.key && k.parent), `${k.table}: declared a child only with key and parent`);
+            }
+            // The control: a task-keyed table with a plain task_id column (no foreign key) cannot pass as a child.
+            assert.ok(!keys.has('codes_attempts.task_id>run_tasks'), 'codes_attempts has no cascading key to run_tasks');
+            assert.ok(handled.has('codes_attempts'), 'so it is covered by the service, not as a task child');
         });
 
         await check('an unsigned delivery is refused', async () => {
@@ -127,11 +173,12 @@ async function startNetworkStub() {
             assert.strictEqual(file.content.length, 1);
             assert.strictEqual(file.content[0].prompt, 'Ada’s task');
             assert.deepStrictEqual(file.content[0].result, { ok: true });
-            for (const name of ['attempts.json', 'proof.json', 'settings.json', 'model-plans.json', 'run-tokens.json']) {
+            for (const name of ['attempts.json', 'proof.json', 'settings.json', 'model-plans.json', 'run-tokens.json', 'task-messages.json']) {
                 const f = part.body.files.find((x) => x.name === name);
                 assert.ok(f, `${name} is in the export`);
                 assert.strictEqual(f.content.length, 1, `${name} holds Ada’s row only`);
             }
+            assert.strictEqual(part.body.files.find((x) => x.name === 'task-messages.json').content[0].text, `${ada} said`);
             const tok = part.body.files.find((x) => x.name === 'run-tokens.json').content[0];
             assert.ok(!('jti' in tok), 'a run token’s jti stays out of the export');
             const telemetry = part.body.files.find((x) => x.name === 'telemetry.json');
@@ -142,6 +189,11 @@ async function startNetworkStub() {
             assert.ok(fleet, 'fleet.json is in the export');
             assert.strictEqual(fleet.content.length, 1, 'Ada’s fleet only');
             assert.strictEqual(fleet.content[0].agent, 'codex');
+            const lastJobs = part.body.files.find((x) => x.name === 'machine-last-jobs.json');
+            assert.ok(lastJobs, 'machine-last-jobs.json is in the export');
+            assert.strictEqual(lastJobs.content.length, 1, 'Ada’s last job only');
+            assert.strictEqual(lastJobs.content[0].task_id, adaTask);
+            assert.ok(!('subject' in lastJobs.content[0]), 'the export lists the job, not the account id again');
             const kn = part.body.files.find((x) => x.name === 'knowledge.json');
             assert.ok(kn, 'knowledge.json is in the export');
             assert.strictEqual(kn.content.length, 1, 'Ada’s knowledge only');
@@ -179,13 +231,15 @@ async function startNetworkStub() {
             assert.strictEqual(confirmations[0].body.erased.run_tasks, 1);
             assert.strictEqual(confirmations[0].body.erased.pr_wake_claims, 1);
             assert.strictEqual(confirmations[0].body.erased.pr_wake_deliveries, 1);
+            assert.strictEqual(confirmations[0].body.erased.codes_machine_last_jobs, 1, 'the last job is counted as erased');
+            assert.ok(!('codes_machine_last_jobs' in (confirmations[0].body.retained || {})), 'and not as retained');
             const receipts = await db.many('SELECT b.task_id FROM pr_wake_deliveries d JOIN pr_bindings b ON b.id = d.binding_id');
             assert.deepStrictEqual(receipts.map(r => r.task_id), [boTask]);
             const claims = await db.many('SELECT task_id, wake_claim FROM pr_bindings WHERE wake_claim IS NOT NULL');
             assert.deepStrictEqual(claims.map((r) => r.task_id), [boTask]);
             for (const [table, key, who] of [
                 ['codes_attempts', 'task_id', [boTask]], ['codes_task_proof', 'task_id', [boTask]], ['codes_events_inbox', 'task_id', [boTask]],
-                ['codes_notices', 'task_id', [boTask]], ['codes_machine_fleet', 'subject', [bo]],
+                ['codes_notices', 'task_id', [boTask]], ['codes_task_messages', 'task_id', [boTask]], ['codes_machine_fleet', 'subject', [bo]], ['codes_machine_last_jobs', 'subject', [bo]],
                 ['codes_run_tokens', 'subject', [bo]], ['codes_user_settings', 'subject', [bo]], ['codes_model_plans', 'subject', [bo]], ['codes_outbox', 'subject', [bo]],
                 ['codes_knowledge', 'subject', [bo]], ['codes_free_minute_holds', 'subject', [bo]], ['codes_free_minute_people', 'subject', [bo]],
                 ['codes_bridge_tasks', 'subject', [bo]], ['codes_bridge_requests', 'subject', [bo]],

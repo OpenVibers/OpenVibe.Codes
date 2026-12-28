@@ -115,6 +115,17 @@ function ranOf(result) {
 
 const agentOf = (m) => (m && m.agent) || PRIMARY_AGENT;
 
+/**
+ * The agent that really ran a turn: the one its job reported when that is a conductor agent, else the one the turn
+ * asked for, else the conductor's own. A machine whose Codes runner is older runs Claude Code whatever was asked.
+ * `result` is the turn's own job result (null when its job sent none).
+ */
+function turnAgent(result, turn, task) {
+    const ran = ranOf(result);
+    const asked = (turn && turn.agent) || (task && task.agent) || PRIMARY_AGENT;
+    return ran.agent && failover.CONDUCTOR_AGENTS.includes(ran.agent) ? ran.agent : asked;
+}
+
 function createConductor({ store, config = {}, log = console, run, attempts, tasks, sessions, approvals = null, notify = null, fetchImpl = null, fleet = null, userSettings = null, harnesses = null, attachments: filesStore = null }) {
     const db = store.db;
     const fetch = fetchImpl || globalThis.fetch;
@@ -584,7 +595,7 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
                 // says so, and keeps the session under the agent that really ran.
                 const ran = ranOf(task.result);
                 const asked = turn.agent || task.agent || PRIMARY_AGENT;
-                const agent = ran.agent && failover.CONDUCTOR_AGENTS.includes(ran.agent) ? ran.agent : asked;
+                const agent = turnAgent(task.result, turn, task);
                 const session = ran.session || (agent === (task.agent || PRIMARY_AGENT) && !turn.agent ? (attempt && attempt.session) : null) || null;
                 let note = turn.switch_note || null;
                 if (agent !== asked) {
@@ -698,4 +709,4 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
     };
 }
 
-module.exports = { createConductor, validFolder, cleanAttachments, ranOf, SAFETY, MODEL, NODE };
+module.exports = { createConductor, validFolder, cleanAttachments, ranOf, turnAgent, SAFETY, MODEL, NODE };

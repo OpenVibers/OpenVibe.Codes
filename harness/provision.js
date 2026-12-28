@@ -7,8 +7,11 @@
  *
  * Where things live (never global, never root):
  *   <home>                    OPENVIBE_CODES_HOME, or ~/.openvibe-codes
- *   <home>/tools              the harnesses this runner installed (npm ones side by side in tools/versions/<package>/
- *                             <version>, uv tool); tools/bin goes first on PATH
+ *   <home>/tools              the harnesses this runner installed (npm and uv ones side by side, uv tool for older
+ *                             in-place copies); tools/bin goes first on PATH
+ *   <home>/tools/versions/<package>/<version>   a harness kept side by side (every npm install or upgrade, every Aider
+ *                             install), one folder per version; tools/bin/<bin> links to the one in use and moves in one
+ *                             rename, so a running job keeps the files it started on
  *   <home>/profiles/<actor>   one actor's own homes for every harness (CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_*), so two
  *                             actors or two people on one machine never share a login, a history or a setting
  *   <home>/profiles/<actor>/locker-keys.json   the actor's Locker keys (0600); its public half is what a person shares
@@ -23,8 +26,9 @@
  *
  *   recipes / recipeOf(id)                         how each harness installs
  *   home(env) / withTools(env) / profileEnv(env, actor)
- *   install(id, env, { spawn }) / ensure(adapter, env, opts)   an npm harness lands side by side, as an upgrade does
+ *   install(id, env, { spawn }) / ensure(adapter, env, opts)   an npm or uv harness lands side by side, as an upgrade does
  *   upgrade(id, env, { to })                       a new version beside the old, proven without keys, switched in one rename
+ *                                                  (npm and uv harnesses; every Aider install goes this way)
  *   versions(id, env, { latest }) / prune(env)     the version in use, npm's newest build, the older ones kept; removing
  *                                                  the older ones (and an older runner's in-place copy) no running job uses
  *   startOn(cmd, env)                              the version a job's agent starts on, recorded for prune, and its own path
@@ -130,9 +134,7 @@ function install(id, env = process.env, { spawn = spawnSync, log = () => {} } = 
         res = spawn(npm, ['cache', 'add', r.pkg, '--no-fund', '--no-audit', '--loglevel=error'], { env, encoding: 'utf8', timeout: 300_000 });
         if (res && !res.error && res.status === 0) return { ok: true, where: `npx ${r.pkg}`, version: r.pkg.split('@').pop() };
     } else if (r.via === 'uv') {
-        const uv = env.OPENVIBE_CODES_UV || 'uv';
-        log(`installing ${r.pkg}${pin ? `==${pin}` : ''} with uv into ${tools}`);
-        res = spawn(uv, ['tool', 'install', pin ? `${r.pkg}==${pin}` : r.pkg], { env: { ...env, UV_TOOL_DIR: path.join(tools, 'uv'), UV_TOOL_BIN_DIR: path.join(tools, 'bin') }, encoding: 'utf8', timeout: 300_000 });
+        return installUv(id, r, env, pin, { spawn, log });
     }
     if (!res || res.error || res.status !== 0) {
         const why = res && res.error ? res.error.message : String((res && (res.stderr || res.stdout)) || '').trim().split('\n').slice(-2).join(' ');
@@ -193,7 +195,7 @@ function packageEnv(env, scratch) {
 /** The version the runner's link for a harness points at, when an upgrade made it (else null: installed in place). */
 function activeVersion(id, env = process.env) {
     const r = recipeOf(id);
-    if (!r || r.via !== 'npm' || !r.bin) return null;
+    if (!r || (r.via !== 'npm' && r.via !== 'uv') || !r.bin) return null;
     const binDir = path.join(absTools(env), 'bin');
     let target;
     try { target = fs.readlinkSync(path.join(binDir, r.bin)); } catch { return null; }
@@ -201,18 +203,18 @@ function activeVersion(id, env = process.env) {
     const abs = path.resolve(binDir, target);
     if (!abs.startsWith(base)) return null;
     const v = abs.slice(base.length).split(path.sep)[0];
-    return VERSION_RE.test(v) ? v : null;
+    return (r.via === 'uv' ? PEP440 : VERSION_RE).test(v) ? v : null;
 }
 
 /** Runs a copy's `--version` with no key, no login and an empty home; true only when it names exactly `version`. */
-function proves(bin, version, env, scratch, spawn) {
+function proves(bin, version, env, scratch, spawn, pattern = VERSION_IN) {
     const home = fs.mkdtempSync(path.join(scratch, 'proof-'));
     const toolsBin = path.join(absTools(env), 'bin');
     const rest = String(env.PATH || '').split(path.delimiter).filter((p) => p && path.resolve(p) !== toolsBin);
     const proofEnv = { PATH: [path.dirname(bin), ...rest].join(path.delimiter), HOME: home, LANG: env.LANG || 'C.UTF-8' };
     const v = spawn(bin, ['--version'], { env: proofEnv, cwd: home, encoding: 'utf8', timeout: 30_000 });
     const said = v && !v.error && v.status === 0 ? String(v.stdout || '').trim().split('\n')[0] : '';
-    const m = said.match(VERSION_IN);
+    const m = said.match(pattern);
     return { ok: !!m && m[1] === version, said };
 }
 
@@ -228,8 +230,12 @@ function proves(bin, version, env, scratch, spawn) {
 function upgrade(id, env = process.env, { to = null, spawn = spawnSync, log = () => {} } = {}) {
     const r = recipeOf(id);
     if (!r) return { ok: false, error: `${id} has no install recipe: upgrade it by hand` };
-    if (r.via !== 'npm') return { ok: false, error: `${id} is pinned by its ${r.via === 'npx' ? 'ACP entry' : r.via} recipe: side-by-side upgrades are for npm harnesses` };
+    if (r.via !== 'npm' && r.via !== 'uv') return { ok: false, error: `${id} is pinned by its ${r.via === 'npx' ? 'ACP entry' : r.via} recipe: side-by-side upgrades are for npm and uv harnesses` };
     if (to !== null && to !== undefined && (typeof to !== 'string' || !to)) return { ok: false, error: 'no version given after --to (like 2.1.325)' };
+    if (r.via === 'uv') {
+        const u = installUv(id, r, env, to || env[`OPENVIBE_CODES_PIN_${envKey(id)}`] || null, { spawn, log });
+        return u.ok ? { ...u, id } : u;
+    }
     const want = to || env[`OPENVIBE_CODES_PIN_${envKey(id)}`] || 'latest';
     if (want !== 'latest' && !VERSION_RE.test(String(want))) return { ok: false, error: `${want} is not a version (like 2.1.325)` };
     const npm = env.OPENVIBE_CODES_NPM || 'npm';
@@ -301,6 +307,124 @@ function upgrade(id, env = process.env, { to = null, spawn = spawnSync, log = ()
         return { ok: true, id, from, to: version, where: link, said: proof.said };
     } finally {
         if (staging) fs.rmSync(staging, { recursive: true, force: true });
+        fs.rmSync(scratch, { recursive: true, force: true });
+    }
+}
+
+// ── uv harnesses (Aider): every install side by side, one folder per version ──
+// `uv tool install` over the live copy replaces the files a running job still loads (harness-updates.md), so every Aider
+// install (`openvibe-codes install aider`, a run's auto-install, `openvibe-codes upgrade aider`) goes beside it, by the
+// rules npm upgrades keep above: exactly the version asked for (the pin, else the newest stable release uv resolves),
+// installed and proven where nobody looks, then published whole into tools/versions/<package>/<version> and never
+// changed or removed afterwards, the published copy proven again, and only then tools/bin/<bin> moved in one rename.
+// One difference: uv writes the absolute path of its virtualenv into every script it installs, so a uv build cannot be
+// renamed into place. It is built in tools/versions/<package>/.build-<version>-<random>, a folder that never moves, and
+// published by creating tools/versions/<package>/<version> as a link to it, in one step that fails when another install
+// published that version first (that copy is the one, and ours goes). An older in-place copy (tools/uv) is left alone
+// for the jobs that run from it.
+const PEP440 = /^\d+(?:\.\d+)*(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?$/i;
+const PEP440_IN = /(?<![0-9A-Za-z.])(\d+(?:\.\d+)*(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?)/i;
+const PRERELEASE = /(?:a|b|rc|\.dev)\d+/i;
+const PYPI = 'https://pypi.org/simple';
+
+/**
+ * The env every uv operation runs with: nothing of the runner's own (as packageEnv for npm). Only PATH and the locale
+ * come through; HOME, TMPDIR and uv's cache are fresh folders in `scratch`, uv reads no config file, and the index is
+ * PyPI's, so no key, login, index credential or proxy the runner set up is read or sent. A Python uv downloads goes
+ * into the build (`python`), which outlives the scratch folder.
+ */
+function uvEnv(env, scratch, python) {
+    const out = {};
+    for (const k of ['PATH', 'LANG', 'LC_ALL', 'SYSTEMROOT', 'PATHEXT']) if (env[k]) out[k] = env[k];
+    const home = path.join(scratch, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    return {
+        ...out,
+        HOME: home,
+        USERPROFILE: home,
+        TMPDIR: scratch,
+        UV_NO_CONFIG: '1',
+        UV_CACHE_DIR: path.join(scratch, 'uv-cache'),
+        UV_DEFAULT_INDEX: PYPI,
+        UV_LINK_MODE: 'copy',
+        ...(python ? { UV_PYTHON_INSTALL_DIR: python } : {}),
+    };
+}
+
+/** The exact version to install: the pin (or `--to`), or the newest stable release uv resolves from PyPI. */
+function uvVersion(r, env, pin, scratch, spawn) {
+    if (pin) return PEP440.test(pin) ? { version: pin } : { error: `${String(pin).slice(0, 40)} is not a version of ${r.pkg} (like 0.86.1)` };
+    const uv = env.OPENVIBE_CODES_UV || 'uv';
+    const res = spawn(uv, ['pip', 'compile', '-', '--no-deps', '--no-header', '--no-annotate'], { env: uvEnv(env, scratch), cwd: scratch, input: `${r.pkg}\n`, encoding: 'utf8', timeout: 120_000 });
+    if (!res || res.error || res.status !== 0) {
+        const why = res && res.error ? res.error.message : String((res && res.stderr) || '').trim().split('\n').slice(-1)[0];
+        return { error: `could not find the newest ${r.pkg}: ${why || 'uv failed'}` };
+    }
+    const name = r.pkg.toLowerCase().replace(/[-_.]+/g, '[-_.]');
+    const m = String(res.stdout || '').match(new RegExp(`^${name}==(\\S+)\\s*$`, 'im'));
+    if (!m || !PEP440.test(m[1])) return { error: `could not find the newest ${r.pkg}: uv named no version` };
+    if (PRERELEASE.test(m[1])) return { error: `the newest ${r.pkg} uv found is ${m[1]}, not a stable release` };
+    return { version: m[1] };
+}
+
+/** Installs one uv harness side by side (see above). Returns { ok, where, version, from, to, said } or { ok: false, error }. */
+function installUv(id, r, env, pin, { spawn = spawnSync, log = () => {} } = {}) {
+    const tools = absTools(env);
+    const binDir = path.join(tools, 'bin');
+    const link = path.join(binDir, r.bin);
+    const from = activeVersion(id, env);
+    const stays = `${from || 'the current one'} stays`;
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ovc-uv-'));
+    let build = null;
+    try {
+        const want = uvVersion(r, env, pin, scratch, spawn);
+        if (want.error) return { ok: false, error: `${want.error}; ${stays}` };
+        const { version } = want;
+        const store = versionsDir(r, env);
+        const dir = path.join(store, version);
+        const bin = path.join(dir, 'bin', r.bin);
+        fs.mkdirSync(store, { recursive: true });
+        let published = false;
+        try { fs.lstatSync(dir); published = true; } catch { /* not yet */ }
+        if (published) log(`${r.pkg} ${version} is already kept: switching to it`);
+        else {
+            build = fs.mkdtempSync(path.join(store, `.build-${version}-`));
+            const uv = env.OPENVIBE_CODES_UV || 'uv';
+            log(`installing ${r.pkg}==${version} with uv beside the current one, into ${dir}`);
+            const res = spawn(uv, ['tool', 'install', `${r.pkg}==${version}`], {
+                env: { ...uvEnv(env, scratch, path.join(build, 'python')), UV_TOOL_DIR: path.join(build, 'tools'), UV_TOOL_BIN_DIR: path.join(build, 'bin') },
+                cwd: scratch, encoding: 'utf8', timeout: 300_000,
+            });
+            if (!res || res.error || res.status !== 0) {
+                const why = res && res.error ? res.error.message : String((res && (res.stderr || res.stdout)) || '').trim().split('\n').slice(-2).join(' ');
+                return { ok: false, error: `could not install ${r.pkg}: ${why || 'it failed'}; ${stays}` };
+            }
+            const built = path.join(build, 'bin', r.bin);
+            if (!fs.existsSync(built)) return { ok: false, error: `${r.pkg} installed, but ${r.bin} is not in it; ${stays}` };
+            const p = proves(built, version, env, scratch, spawn, PEP440_IN);
+            if (!p.ok) return { ok: false, error: `${r.pkg} ${version} did not answer --version with ${version}${p.said ? ` (it said ${p.said.slice(0, 60)})` : ''}; ${stays}` };
+            try {
+                fs.symlinkSync(path.basename(build), dir);
+                build = null;
+            } catch (e) {
+                // Another install published this version first: that copy is the one, and ours goes.
+                if (e.code !== 'EEXIST') throw e;
+            }
+        }
+        // The published copy itself, proven before anything points at it; a bad one is refused, never changed or removed.
+        const proof = proves(bin, version, env, scratch, spawn, PEP440_IN);
+        if (!proof.ok) return { ok: false, error: `${r.pkg} ${version} did not answer --version with ${version}${proof.said ? ` (it said ${proof.said.slice(0, 60)})` : ''}; ${stays}` };
+        fs.mkdirSync(binDir, { recursive: true });
+        const tmpLink = `${link}.next-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+        try {
+            // Relative, as npm upgrades' links are.
+            fs.symlinkSync(path.relative(binDir, bin), tmpLink);
+            fs.renameSync(tmpLink, link);
+        } finally { fs.rmSync(tmpLink, { force: true }); }
+        log(`${r.bin} now runs ${version}${from && from !== version ? ` (was ${from}, kept for the jobs still on it)` : ''}`);
+        return { ok: true, where: link, version, from, to: version, said: proof.said };
+    } finally {
+        if (build) fs.rmSync(build, { recursive: true, force: true });
         fs.rmSync(scratch, { recursive: true, force: true });
     }
 }
@@ -409,6 +533,12 @@ function versions(id, env = process.env, { latest = false, spawn = spawnSync, ca
  * why they are closed: the process is another user's, holds capabilities the caller lacks, or is not dumpable. A job's
  * agent is none of those (an exec of node or of the agent resets them), so such a process is judged by its command line,
  * which /proc always shows; one whose command line cannot be read either is unknown.
+ *
+ * A program that renames itself (Claude Code sets process.title = "claude") overwrites its command line: the link it
+ * started through is gone from it, its program is node and its folder the job's. So a process whose command line names
+ * no program and that runs with this runner's tools/bin on its PATH (as every job's agent does) counts as started
+ * through the link too; so does one that took the harness's own name with …/tools/bin elsewhere on its PATH (a Link
+ * job's /sandbox). Another tool's tools/bin folder (an Android SDK's) does not make every renamed process a job.
  */
 function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
     let pids;
@@ -419,6 +549,9 @@ function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
     const links = new Set([path.join(binDir, r.bin)]);
     try { links.add(path.join(fs.realpathSync(binDir), r.bin)); } catch { /* not there yet */ }
     const linkTail = path.sep + path.join('tools', 'bin', r.bin);
+    const binDirs = new Set([binDir]);
+    try { binDirs.add(fs.realpathSync(binDir)); } catch { /* not there yet */ }
+    const binTail = path.sep + path.join('tools', 'bin');
     const storeMark = path.sep + path.join('tools', 'versions', storeOf(r)) + path.sep;
     const placedDirs = [];
     if (inPlace) {
@@ -449,7 +582,8 @@ function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
             continue;
         }
         const paths = [exe, cwd];
-        for (const arg of String(cmdline || '').split('\0')) {
+        const args = String(cmdline || '').split('\0');
+        for (const arg of args) {
             paths.push(arg);
             // ./claude started from tools/bin, or a script named from its own folder.
             if (arg && !path.isAbsolute(arg) && cwd && arg.includes(path.sep)) paths.push(path.resolve(cwd, arg));
@@ -458,9 +592,10 @@ function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
             const at = line.indexOf('/');
             if (at >= 0) paths.push(line.slice(at).replace(/ \(deleted\)$/, ''));
         }
+        let told = false;
         for (const p of paths) {
             if (!p || !path.isAbsolute(p)) continue;
-            if (links.has(p) || p.endsWith(linkTail)) { if (!viaLink.includes(pid)) viaLink.push(pid); continue; }
+            if (links.has(p) || p.endsWith(linkTail)) { told = true; if (!viaLink.includes(pid)) viaLink.push(pid); continue; }
             if (inPlace && inCopy(p) && !placed.includes(pid)) placed.push(pid);
             const versionsAt = [];
             for (const store of stores) if (p.startsWith(store + path.sep)) versionsAt.push(p.slice(store.length + 1));
@@ -468,14 +603,39 @@ function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
             if (mark >= 0) versionsAt.push(p.slice(mark + storeMark.length));
             for (const rest of versionsAt) {
                 const v = rest.split(path.sep)[0];
-                if (VERSION_RE.test(v)) used.set(v, [...new Set([...(used.get(v) || []), pid])]);
+                if (VERSION_RE.test(v)) { told = true; used.set(v, [...new Set([...(used.get(v) || []), pid])]); }
             }
         }
+        // Renamed: judged by its PATH. A process closed for a reason above is no job's agent, so it is not looked into.
+        if (told || failed.length || namesProgram(args, exe)) continue;
+        let environ = null;
+        try { environ = fs.readFileSync(path.join(dir, 'environ'), 'utf8'); } catch (e) {
+            if (!gone(e)) unknown.push({ pid, why: e.code || 'error' });
+            continue;
+        }
+        const named = path.basename(String(args[0] || '')) === r.bin;
+        if (pathOf(environ).some((d) => binDirs.has(d) || (named && d.endsWith(binTail)))) viaLink.push(pid);
     }
     return { used, viaLink, placed, unknown, ...heldVersions(stores[0], procRoot) };
 }
 
 function read(fn) { try { return fn(); } catch { return null; } }
+
+/**
+ * Whether a command line still says what it runs: an absolute path in it, or a first word its program's name starts
+ * with (-bash for bash, python3 for python3.12).
+ */
+function namesProgram(args, exe) {
+    if (args.some((a) => a && path.isAbsolute(a))) return true;
+    const first = path.basename(String(args[0] || '')).replace(/^-/, '');
+    return !!first && !!exe && path.basename(String(exe).replace(/ \(deleted\)$/, '')).startsWith(first);
+}
+
+/** The absolute folders on PATH in a /proc environ text, resolved. */
+function pathOf(environ) {
+    const entry = String(environ || '').split('\0').find((e) => e.startsWith('PATH='));
+    return entry ? entry.slice(5).split(path.delimiter).filter((d) => d && path.isAbsolute(d)).map((d) => path.resolve(d)) : [];
+}
 
 /** The permitted capabilities in a /proc status text, as a BigInt (null when not there). */
 function capsOf(status) {
