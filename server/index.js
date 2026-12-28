@@ -78,6 +78,8 @@ async function start() {
     if (!config.drill) every('codes-workbench-direct', 60_000, () => ctx.workbench.send.prune());
     // and a picture left half taken away (the service stopped while Media was asked), which would keep its note from every agent.
     if (!config.drill) every('codes-workbench-pictures', 60_000, () => ctx.workbench.sweep());
+    // and the files a note's marks come from, where GitHub could not say when the note was saved.
+    if (!config.drill) every('codes-workbench-files', 60_000, () => ctx.workbench.locateDue());
 
     createLifecycle({ server, ctx });
     return { server, ctx };

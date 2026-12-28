@@ -329,7 +329,32 @@ function createGitHub({ config = {}, store = null, fetchImpl = globalThis.fetch,
         return now ? now.state : null;
     }
 
-    return { search, pullRequest, recent, githubRepo, pullRequestParts, publicRepo, userRepos, writeAccess, pullRequestState, pullRequestNow };
+    /**
+     * GitHub's code search over named repositories at their default branch, with Codes' own token (GitHub searches code
+     * only for a signed-in caller): → { total, items: [{ repository, path, url }] }. `term` is a name or a word that
+     * the caller checked already; it is searched as one quoted phrase. A refusal or no answer throws ({ status }).
+     */
+    async function searchCode(term, repos, { timeoutMs = 8000 } = {}) {
+        if (!tokenOf()) throw Object.assign(new Error('Codes has no GitHub token to search with'), { status: 401 });
+        const names = repos.filter((r) => /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(r));
+        const q = [`"${String(term).replace(/"/g, '')}"`, ...names.map((r) => `repo:${r}`)].join(' ');
+        const out = await getJson(`/search/code?q=${encodeURIComponent(q)}&per_page=30`, timeoutMs);
+        if (!out.ok || !out.doc || !Array.isArray(out.doc.items)) throw Object.assign(new Error(`GitHub's code search answered ${out.status}`), { status: out.status });
+        const items = out.doc.items.filter((i) => i && i.repository && names.includes(i.repository.full_name) && typeof i.path === 'string')
+            .map((i) => ({ repository: i.repository.full_name, path: i.path.slice(0, 300), url: /^https:\/\/github\.com\//.test(i.html_url || '') ? String(i.html_url).slice(0, 500) : null }));
+        return { total: Number(out.doc.total_count) || items.length, items };
+    }
+
+    /** One file of a repository at its default branch, as text (cut at a megabyte), or null when it cannot be read. */
+    async function fileText(repo, path, { timeoutMs = 8000 } = {}) {
+        try {
+            const res = await fetchImpl(`https://api.github.com/repos/${repo.split('/').map(encodeURIComponent).join('/')}/contents/${path.split('/').map(encodeURIComponent).join('/')}`,
+                { headers: { ...headers(), Accept: 'application/vnd.github.raw' }, signal: AbortSignal.timeout(timeoutMs) });
+            return res.ok ? (await res.text()).slice(0, 1_000_000) : null;
+        } catch { return null; }
+    }
+
+    return { search, pullRequest, recent, githubRepo, pullRequestParts, publicRepo, userRepos, writeAccess, pullRequestState, pullRequestNow, searchCode, fileText };
 }
 
 module.exports = { createGitHub, githubRepo, pullRequestParts, mergeWord, ciWord, MAX_FOUND };
