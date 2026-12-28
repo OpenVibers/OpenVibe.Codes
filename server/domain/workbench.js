@@ -240,7 +240,8 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
                 throw fail(503, 'workbench.media', 'the picture could not be taken away now; try again in a moment');
             }
         }
-        if (p.id) await db.exec('DELETE FROM workbench_pictures WHERE id = $1', [p.id]);
+        // Its own row only: another file kept meanwhile under the same id stays.
+        if (p.id) await db.exec('DELETE FROM workbench_pictures WHERE id = $1 AND media_id = $2', [p.id, p.media_id]);
     }
     async function removePicture(who, id, pictureId) {
         const row = await found(id);

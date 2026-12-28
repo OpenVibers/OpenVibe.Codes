@@ -75,7 +75,7 @@ async function start() {
     // GitHub issues as tasks: a watched repository's newly labeled issues, every five minutes (off under CODES_DRILL).
     if (ctx.issueTickets) ctx.issueTickets.start();
     // The Workbench: "sends without asking" ends with the staff role, also while no helper asks for notes.
-    if (!config.drill) every('codes-workbench-direct', 5 * 60_000, () => ctx.workbench.send.prune());
+    if (!config.drill) every('codes-workbench-direct', 60_000, () => ctx.workbench.send.prune());
 
     createLifecycle({ server, ctx });
     return { server, ctx };

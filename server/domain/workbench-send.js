@@ -30,8 +30,26 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
     const direct = async (who) => who.owner || !!await db.maybe('SELECT 1 AS x FROM workbench_direct WHERE subject = $1', [who.subject]);
     const locked = (id) => db.one('SELECT * FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
 
-    /** "Send to our agents", and an answer to what they asked or did: the same road, so the same rule. */
-    async function ask(who, id, { text } = {}) {
+    /**
+     * The pictures a note holds, as one value the reader's page carries back: another picture, one fewer, or another file kept
+     * under the same picture's id is another value. A count would not tell a picture swapped for another.
+     */
+    const version = (rows) => crypto.createHash('sha256').update(rows.map((r) => `${r.id} ${r.media_id}`).sort().join('\n')).digest('hex').slice(0, 32);
+    const filesOf = (id) => db.many('SELECT id, media_id, name, mime FROM workbench_pictures WHERE note_id = $1 ORDER BY created_at, id', [id]);
+    /** Under the note's lock: the words, comments and pictures somebody read are the ones that go. `pictures` left out: none seen. */
+    async function asRead(n, { revision, comments, pictures } = {}) {
+        const c = await db.one('SELECT count(*) AS n, max(created_at) AS last FROM workbench_comments WHERE note_id = $1', [n.id]);
+        const seen = pictures === undefined || pictures === null || pictures === '' ? version([]) : String(pictures);
+        if (Number(revision) !== n.revision || Number(comments) !== Number(c.n) || seen !== version(await filesOf(n.id))) throw Object.assign(fail(409, 'workbench.changed', 'the note was changed since you opened it: read it again'), { revision: n.revision });
+        return Number(c.last) || 0;
+    }
+
+    /**
+     * "Send to our agents", and an answer to what they asked or did: the same road, so the same rule. `read` is what the
+     * sender had before them ({ revision, comments, pictures } of the note's page): who sends somebody else's note at once lets
+     * that person's words and pictures go, so it must be given; for one's own note it is checked when it is given.
+     */
+    async function ask(who, id, { text, read } = {}) {
         const row = await found(id);
         if (!mayChange(who, row)) throw fail(403, 'workbench.not_yours', 'only its writer and the owner send a note');
         if (!row.repository) throw fail(422, 'workbench.reference', 'this website is not ours: it can stand beside a note as a reference, but there is nothing our agents could change there');
@@ -44,6 +62,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
                 return { id, status: n.status };
             }
             if (n.job && !said) throw fail(422, 'workbench.answer', n.status === 'question' ? 'write your answer first' : 'write what is not right first');
+            if (goes && (n.author !== who.subject || read)) await asRead(n, read || {});
             // The answer goes with it: let go no earlier than it was written.
             const answer = said ? Date.parse((await comment(who, id, said)).at) : 0, at = Math.max(now(), answer);
             const status = goes ? 'sent' : 'waiting';
@@ -54,12 +73,6 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
         });
     }
 
-    /**
-     * The pictures a note holds, as one value the owner's page carries back: another picture, one fewer, or another file kept
-     * under the same picture's id is another value. A count would not tell a picture swapped for another.
-     */
-    const version = (rows) => crypto.createHash('sha256').update(rows.map((r) => `${r.id} ${r.media_id}`).sort().join('\n')).digest('hex').slice(0, 32);
-    const filesOf = (id) => db.many('SELECT id, media_id FROM workbench_pictures WHERE note_id = $1', [id]);
 
     /** `pictures` is the `pictures_version` of the note the owner read; left out, the owner saw no picture. */
     async function approve(who, id, revision, comments, pictures) {
@@ -69,12 +82,8 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             const n = await locked(id);
             if (n.status !== 'waiting') return { id, status: n.status };
             if (!n.repository) throw fail(422, 'workbench.reference', 'this website is not ours: there is nothing our agents could change there');
-            // The words and the pictures the owner read are the ones that go.
-            const c = await db.one('SELECT count(*) AS n, max(created_at) AS last FROM workbench_comments WHERE note_id = $1', [id]);
-            const seen = pictures === undefined || pictures === null || pictures === '' ? version([]) : String(pictures);
-            if (Number(revision) !== n.revision || Number(comments) !== Number(c.n) || seen !== version(await filesOf(id))) throw Object.assign(fail(409, 'workbench.changed', 'the note was changed since you opened it: read it again'), { revision: n.revision });
             // Every comment read was written by then, and one written later is stamped after it (comment(), under this lock).
-            const at = Math.max(now(), Number(c.last) || 0);
+            const at = Math.max(now(), await asRead(n, { revision, comments, pictures }));
             await db.exec(`UPDATE workbench_notes SET status = 'sent', approved_by = $2, approved_rev = $3, approved_at = $4, updated_at = $4 WHERE id = $1`, [id, who.subject, n.revision, at]);
             await logged(who, id, 'approved');
             return { id, status: 'sent' };
@@ -141,7 +150,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
 
     // ── The helper on the owner's computer ──────────────────────────────────────────────────────────
     let pruned = 0;
-    /** Who is not on staff any more loses the switch too: somebody who comes back asks first. Also every 5 minutes by itself (index.js), helper or not. */
+    /** Who is not on staff any more loses the switch too: somebody who comes back asks first. Also every minute by itself (index.js), helper or not. */
     async function prune() {
         const list = await staffNow();
         if (!list.length) return;
@@ -157,11 +166,12 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             if (!n) return null;
             const by = await allowedNow(n.approved_by);   // throws when Network cannot say: then nothing goes
             if (!by && n.approved_by) await db.exec('DELETE FROM workbench_direct WHERE subject = $1', [n.approved_by]);   // the switch ends with the role
-            const ok = !!by && await direct(by), token = crypto.randomBytes(18).toString('hex');
+            const token = crypto.randomBytes(18).toString('hex');
             const took = await store.tx(async () => {
                 const x = await locked(n.id);
                 const lapsed = x.status === 'working' && Number(x.claim_until) < now(), free = (x.status === 'sent' && x.approved_rev === x.revision) || lapsed;
                 if (!free || x.approved_by !== n.approved_by) return null;
+                const ok = !!by && await direct(by);   // under the lock: the switch as it stands when the note goes
                 if (!x.repository) {
                     await db.exec(`UPDATE workbench_notes SET status = 'open', approved_by = NULL, approved_rev = NULL, approved_at = NULL, claim = NULL, claim_until = NULL, updated_at = $2 WHERE id = $1`, [x.id, now()]);
                     await logged(AGENTS, x.id, 'not sent', 'this website is not ours');
@@ -176,14 +186,14 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
                 await db.exec(`UPDATE workbench_notes SET status = 'working', claim = $2, claim_until = $3, runs = runs + 1, updated_at = $4, claim_pictures = $5::jsonb WHERE id = $1`,
                     [x.id, token, now() + CLAIM_MS, now(), JSON.stringify(Object.fromEntries(files.map((p) => [p.id, p.media_id])))]);
                 await logged(AGENTS, x.id, 'took it');
-                return { ...x, claim: token, runs: x.runs + 1, files: files.map((p) => p.id) };
+                return { ...x, claim: token, runs: x.runs + 1, files };
             });
             if (!took) continue;
-            const [pictures, said] = [await db.many('SELECT id, name, mime FROM workbench_pictures WHERE note_id = $1 AND id = ANY($2::text[]) ORDER BY created_at, id', [took.id, took.files]),
-                await db.many('SELECT author_name, text FROM workbench_comments WHERE note_id = $1 AND author IN ($2, $3) AND created_at > $4 AND created_at <= $5 ORDER BY created_at, id LIMIT 50',
-                    [took.id, took.author, took.approved_by, Number(took.answered_at) || 0, Number(took.approved_at) || 0])];
+            // The newest fifty: a later correction is never the one left out.
+            const said = (await db.many('SELECT author_name, text FROM workbench_comments WHERE note_id = $1 AND author IN ($2, $3) AND created_at > $4 AND created_at <= $5 ORDER BY created_at DESC, id DESC LIMIT 50',
+                [took.id, took.author, took.approved_by, Number(took.answered_at) || 0, Number(took.approved_at) || 0])).reverse();
             return { id: took.id, claim: token, run: took.runs, title: took.title, site: took.site, repository: took.repository, url: took.url, note: took.note, author: took.author_name,
-                job: took.job, pull_request: took.pull_request, comments: said.map((c) => ({ name: c.author_name, text: c.text })), pictures };
+                job: took.job, pull_request: took.pull_request, comments: said.map((c) => ({ name: c.author_name, text: c.text })), pictures: took.files.map((p) => ({ id: p.id, name: p.name, mime: p.mime })) };
         }
         return null;
     }

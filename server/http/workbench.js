@@ -118,7 +118,9 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         res.set({ 'Content-Type': p.mime, 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'inline', 'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Security-Policy': "default-src 'none'; sandbox" }).send(p.bytes);
     }));
 
-    api.post('/workbench/notes/:id/send', small, run(async (req, res) => res.json(await workbench.send.ask(req.staff, req.params.id, { text: (req.body || {}).text }))));
+    /** What the sender had before them, when they say it (the note's revision, how many comments, its pictures_version). */
+    const readOf = (b) => (b && b.revision !== undefined ? { revision: b.revision, comments: b.comments, pictures: b.pictures } : undefined);
+    api.post('/workbench/notes/:id/send', small, run(async (req, res) => res.json(await workbench.send.ask(req.staff, req.params.id, { text: (req.body || {}).text, read: readOf(req.body) }))));
     api.post('/workbench/notes/:id/approve', small, run(async (req, res) => res.json(await workbench.send.approve(req.staff, req.params.id, (req.body || {}).revision, (req.body || {}).comments, (req.body || {}).pictures))));
     api.post('/workbench/notes/:id/back', small, run(async (req, res) => res.json(await workbench.send.takeBack(req.staff, req.params.id))));
     const team = async () => (await staff.all()).filter((s) => s.can(CAPABILITY));
@@ -152,13 +154,14 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         const press = (what, label, quiet) => `<button class="c4-button${quiet ? ' c4-button-light' : ''}" type="submit" name="do" value="${what}">${label}</button>`;
         const pr = n.pull_request ? `<p><a href="${esc(n.pull_request)}" rel="noopener noreferrer">The pull request</a></p>` : '';
         if (!n.repository) return n.may_change ? '<p class="wb-meta">This website is not ours: the note stays here as a reference and is not sent.</p>' : '';
-        const say = (label, button) => form(`<label for="answer">${label}</label><textarea id="answer" name="text" rows="3" maxlength="4000" required></textarea>${press('send', button)}`);
+        const read = `<input type="hidden" name="revision" value="${n.revision}"><input type="hidden" name="comments" value="${n.comments.length}"><input type="hidden" name="pictures" value="${esc(n.pictures_version)}">`;
+        const say = (label, button) => form(`${read}<label for="answer">${label}</label><textarea id="answer" name="text" rows="3" maxlength="4000" required></textarea>${press('send', button)}`);
         let inner = '';
-        if (n.status === 'waiting') inner = me.owner ? form(`<input type="hidden" name="revision" value="${n.revision}"><input type="hidden" name="comments" value="${n.comments.length}"><input type="hidden" name="pictures" value="${esc(n.pictures_version)}">${press('approve', 'Let it go to our agents')} ${press('back', 'Do not send it', true)}`) : `<p>It goes to our agents once the owner lets it go.</p>${n.may_change ? form(press('back', 'Take it back', true)) : ''}`;
+        if (n.status === 'waiting') inner = me.owner ? form(`${read}${press('approve', 'Let it go to our agents')} ${press('back', 'Do not send it', true)}`) : `<p>It goes to our agents once the owner lets it go.</p>${n.may_change ? form(press('back', 'Take it back', true)) : ''}`;
         else if (n.status === 'sent') inner = `<p>On its way: an agent takes it as soon as one is free.</p>${n.may_change ? form(press('back', 'Take it back', true)) : ''}`;
         else if (n.status === 'working') inner = '<p>An agent is working on it. What it finds or changes comes back here.</p>';
         else if (n.may_send && n.started) inner = n.status === 'question' ? say('Your answer to the agents', 'Send the answer') : say('Not right? Say what is wrong', 'Send it back');
-        else if (n.may_send && n.status === 'open') inner = form(press('send', n.sends_at_once ? 'Send to our agents' : 'Ask to send it to our agents'));
+        else if (n.may_send && n.status === 'open') inner = form(read + press('send', n.sends_at_once ? 'Send to our agents' : 'Ask to send it to our agents'));
         return inner || pr ? `<h2>Our agents</h2>${pr}${inner}` : '';
     }
     const css = ['css/c4.css', 'css/workbench.css'];
@@ -218,7 +221,7 @@ ${n.may_change ? `<form method="post" action="/workbench/${esc(n.id)}"><button c
         const b = req.body || {}, back = `/workbench/${encodeURIComponent(req.params.id)}`;
         try {
             if (b.do === 'comment') await workbench.comment(me, req.params.id, b.text);
-            else if (b.do === 'send') await workbench.send.ask(me, req.params.id, { text: b.text });
+            else if (b.do === 'send') await workbench.send.ask(me, req.params.id, { text: b.text, read: readOf(b) });
             else if (b.do === 'approve') await workbench.send.approve(me, req.params.id, b.revision, b.comments, b.pictures);
             else if (b.do === 'back') await workbench.send.takeBack(me, req.params.id);
             else await workbench.setStatus(me, req.params.id, b.do);

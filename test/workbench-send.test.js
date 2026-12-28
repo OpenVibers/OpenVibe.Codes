@@ -167,7 +167,7 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             assert.deepStrictEqual([n.id, n.comments.map((c) => c.text)], [ID(8), ['Read by the owner.']]);
             await wb.send.report(ID(8), { claim: n.claim, state: 'question', text: 'Which box?' });
             clock -= 50;   // an answer written right after the agents': it goes with the next round
-            assert.strictEqual((await wb.send.ask(ada, ID(8), { text: 'The small one.' })).status, 'sent');
+            assert.strictEqual((await wb.send.ask(ada, ID(8), { text: 'The small one.', read: { revision: 1, comments: 4 } })).status, 'sent');
             assert.deepStrictEqual((await wb.send.claim()).comments.map((c) => c.text), ['The small one.']);
             await wb.setStatus(ada, ID(8), 'done');
         });
@@ -243,6 +243,17 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             await assert.rejects(t.ctx.workbench.picture(ID(31), 'pic_31234567', file), { status: 404 });
             assert.ok((await t.ctx.workbench.picture(ID(31), 'pic_31234567')).bytes.equals(WEBP2), 'staff see the new one');
             await help('POST', `/notes/${ID(31)}`, { json: { claim: again.claim, state: 'done' } });
+            // The owner's own "Send" on somebody else's note: what they had before them goes, not what came since.
+            await write(people.bob, 32);
+            const seen = (await call(people.ada, 'GET', `/notes/${ID(32)}`)).json(), as = (p) => ({ revision: p.revision, comments: p.comments.length, pictures: p.pictures_version });
+            await call(people.bob, 'PUT', `/notes/${ID(32)}/pictures/pic_32234567`, img);
+            assert.strictEqual((await send(people.ada, 32, as(seen))).json().code, 'workbench.changed');
+            assert.strictEqual((await send(people.ada, 32)).json().code, 'workbench.changed', 'and nobody sends another\'s note unread');
+            const html = (await t.get(`/workbench/${ID(32)}`, { as: people.ada })).text, p = (await call(people.ada, 'GET', `/notes/${ID(32)}`)).json();
+            assert.ok(html.includes(`name="pictures" value="${p.pictures_version}"`) && html.includes('Send to our agents'), 'the page carries it');
+            assert.strictEqual((await send(people.ada, 32, as(p))).json().status, 'sent');
+            const last = await claim(); assert.deepStrictEqual([last.id, last.pictures], [ID(32), [{ id: 'pic_32234567', name: 'Picture', mime: 'image/webp' }]]);
+            await help('POST', `/notes/${ID(32)}`, { json: { claim: last.claim, state: 'done' } });
         });
 
         await check('a website that is not ours is a reference and is never sent', async () => {
