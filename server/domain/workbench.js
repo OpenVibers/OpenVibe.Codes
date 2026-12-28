@@ -162,16 +162,18 @@ function createWorkbench({ store, media, repositoryOf = () => null, files = null
 
     /**
      * The files a note's marks most likely come from, worked out once per marks (files.keyOf) and kept on the note. Only
-     * for a page of ours; a guess Git could not finish is tried again by locateDue, at most three times.
+     * for a page of ours; a guess Git could not finish is tried again by locateDue, at most three times. A guess kept by
+     * an earlier finder (GitHub's, which had no key here: "Codes has no GitHub token to search with") is made again.
      */
     const finding = new Map();
     const keyOf = (note, repository) => (files && repository ? files.keyOf(note, repository) : null);
+    const ours = (f) => !files.by || (f && f.by === files.by);
     function locate(id) {
         if (!files) return Promise.resolve(null);
         if (!finding.has(id)) finding.set(id, (async () => {
             const row = await db.maybe('SELECT note, repository, found_key, found FROM workbench_notes WHERE id = $1', [id]);
-            if (!row || !row.found_key || !row.repository || (row.found && !(row.found.retry_at <= now()))) return row ? row.found : null;
-            const out = await files.find(row.note, row.repository), tries = (row.found && row.found.tries) || 0;
+            if (!row || !row.found_key || !row.repository || (row.found && ours(row.found) && !(row.found.retry_at <= now()))) return row ? row.found : null;
+            const out = await files.find(row.note, row.repository), tries = (row.found && ours(row.found) && row.found.tries) || 0;
             if (out.later) out.retry_at = now() + 60000;   // this minute was spent: not a failure
             else if (out.problem) { out.tries = tries + 1; if (out.tries < 3) out.retry_at = now() + 10 * 60000; }
             delete out.later;
@@ -182,7 +184,9 @@ function createWorkbench({ store, media, repositoryOf = () => null, files = null
     }
     /** Every minute (index.js): guesses not made yet (the service stopped meanwhile) or to be tried again. */
     async function locateDue() {
-        for (const r of await db.many(`SELECT id FROM workbench_notes WHERE found_key IS NOT NULL AND status <> 'done' AND (found IS NULL OR (found->>'retry_at')::bigint < $1) ORDER BY updated_at DESC LIMIT 3`, [now()])) await locate(r.id);
+        if (!files) return;
+        const by = files.by ? 'OR found->>\'by\' IS DISTINCT FROM $2' : '';
+        for (const r of await db.many(`SELECT id FROM workbench_notes WHERE found_key IS NOT NULL AND status <> 'done' AND (found IS NULL OR (found->>'retry_at')::bigint < $1 ${by}) ORDER BY updated_at DESC LIMIT 3`, files.by ? [now(), files.by] : [now()])) await locate(r.id);
     }
 
     /** `most`: how many comments a note may have before this one. An answer a job waits for has no such bound (send.ask), or a full note could never go on. */
