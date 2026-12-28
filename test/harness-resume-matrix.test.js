@@ -946,6 +946,38 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
         } finally { await t.close(); }
     });
 
+    await check('several projects from /chat after main: the day running out part way lands on the part that runs, which carries the person\'s words as brief_text', async () => {
+        const { boot } = require('./helpers/boot');
+        const SHARED = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2SH';
+        const submitted = [];
+        // Main (#924): 5 free minutes a day on a shared node; the first part holds them all, so the second cannot start.
+        const t = await boot({ env: { CODES_FREE_MINUTES_DAILY: '5', CODES_SHARED_NODES: SHARED }, run: {
+            enabled: true,
+            async submit(o) { submitted.push(o); return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2S${submitted.length}`, state: 'queued' }; },
+            async read(jobId) { return { id: jobId, state: 'queued' }; },
+            async cancel(jobId) { return { id: jobId, state: 'cancelled' }; },
+            async streamUrl() { throw new Error('not used'); },
+        } });
+        try {
+            const db = t.ctx.store.db;
+            const jo = t.network.addUser('jo-span');
+            await db.exec(`INSERT INTO codes_machine_fleet (subject, machine, name, agent, installed, signed_in, online, reported_at)
+                VALUES ($1, $2, 'box', 'codex', true, true, true, now())`, [jo.subject, SHARED]);
+            const text = 'Add a leaderboard to Games and show it on Live';
+            const form = await t.get('/chat', { as: jo, method: 'POST', form: { mode: 'openvibe', project: 'auto', text, who: 'codex|' } });
+            assert.strictEqual(form.status, 303, `a part started, so the answer is not a refusal: ${form.status} ${form.text}`);
+            const made = await db.many('SELECT id FROM run_tasks WHERE subject = $1', [jo.subject]);
+            assert.strictEqual(made.length, 1, 'one part started');
+            const where = decodeURIComponent(String(form.headers.get('location')));
+            assert.ok(where.startsWith(`/tasks/${made[0].id}?error=`), where);
+            assert.match(where, /did not start: .*free minutes/);
+            assert.strictEqual(submitted.length, 1, 'one job was sent');
+            const args = submitted[0].args;
+            assert.match(args.prompt, /This request spans/, 'the job prompt carries Codes\' span note');
+            assert.strictEqual(args.brief_text, text, 'and the person\'s words beside it: ' + JSON.stringify(args.brief_text));
+        } finally { await t.close(); }
+    });
+
     fs.rmSync(jobRoot, { recursive: true, force: true });
 
     fs.rmSync(dir, { recursive: true, force: true });
