@@ -6,7 +6,8 @@
  *
  *   createWorkbenchFiles({ git, now, log })
  *     keyOf(note, repository)   → what the guess depends on, hashed; null when there is nothing to search (not our site)
- *     find(note, repository)    → { at, repository, files: [{ repository, file, line, why, url }], problem? , later? }
+ *     find(note, repository)    → { at, by, repository, files: [{ repository, file, line, why, url }], problem? , later? }
+ *     by                        'git': who made a guess; one kept by an earlier finder (GitHub's, #943) is made again
  *
  * What is searched for are names of the page's code (ids, classes, data attributes), and only plain ones (letters, digits,
  * - and _). The words a mark shows are never sent anywhere: they may be somebody's name or message. They only help here,
@@ -14,7 +15,7 @@
  */
 const crypto = require('crypto');
 
-const SHARED = 'OpenVibers/OpenVibe.Shared';
+const SHARED = 'OpenVibers/OpenVibe.Shared', BY = 'git';
 const NAME = /^-?[A-Za-z_][A-Za-z0-9_-]{2,59}$/, DATA = /^data-[a-z0-9][a-z0-9-]{0,50}$/;
 const MADE_UP = /\d{4,}|[0-9a-f]{8,}|^(css|sc|jsx|svelte)-/i;
 // Names so common that a search for them says nothing.
@@ -114,7 +115,7 @@ function createWorkbenchFiles({ git, now = Date.now, log = console }) {
     async function find(note, repository) {
         const all = repository ? cluesOf(note) : [], files = new Map(), absent = new Set();
         const clues = all.filter((c) => c.kind !== 'word'), words = all.filter((c) => c.kind === 'word');
-        const out = { at: new Date(now()).toISOString(), repository, files: [] };
+        const out = { at: new Date(now()).toISOString(), by: BY, repository, files: [] };
         if (!clues.length) return out;
         if (!git || typeof git.searchCode !== 'function') return { ...out, problem: 'Codes cannot search our repositories here' };
         search: for (const clue of clues) {
@@ -161,7 +162,7 @@ function createWorkbenchFiles({ git, now = Date.now, log = console }) {
         return out;
     }
 
-    return { keyOf, find };
+    return { keyOf, find, by: BY };
 }
 
 module.exports = { createWorkbenchFiles, cluesOf, kindOf, lineOf, SHARED };

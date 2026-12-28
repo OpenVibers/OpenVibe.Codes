@@ -35,8 +35,11 @@ const REPOS = {
     },
 };
 
-/** A stand-in for OpenVibe Git over REPOS (its GET /api/v1/repos/:owner/:name/search answers path:line:text): what it was asked; `down`: no answer; `gone`: not there. */
-function fakeGit({ down = new Set(), gone = new Set(), status = 0 } = {}) {
+/**
+ * A stand-in for OpenVibe Git over REPOS (its GET /api/v1/repos/:owner/:name/search answers path:line:text): what it was asked; `down`: no answer; `gone`: not there;
+ * `common`: names so common that Git cannot gather their lines and answers 500 max_buffer, as git.openvibe.codes does for "chat" or "player" in OpenVibe.Live (12-28).
+ */
+function fakeGit({ down = new Set(), gone = new Set(), status = 0, common = new Set() } = {}) {
     const calls = [];
     const fetchImpl = async (url, o = {}) => {
         const u = new URL(url), m = /^\/api\/v1\/repos\/([^/]+\/[^/]+)\/search$/.exec(u.pathname), q = u.searchParams.get('q');
@@ -44,10 +47,11 @@ function fakeGit({ down = new Set(), gone = new Set(), status = 0 } = {}) {
         const name = m && Object.keys(REPOS).find((n) => n.toLowerCase() === decodeURIComponent(m[1]));
         if (!name || gone.has(name)) return new Response('{"title":"Repository not found"}', { status: 404 });
         if (down.has(name)) { if (status) return new Response('{}', { status }); throw new Error('connect ECONNREFUSED'); }
+        if (common.has(q)) return new Response(JSON.stringify({ type: 'https://openvibe.network/problems/max_buffer', title: 'Internal Server Error', status: 500, code: 'max_buffer', detail: 'Something went wrong on our side.' }), { status: 500 });
         const results = Object.entries(REPOS[name]).flatMap(([path, text]) => text.split('\n').map((l, i) => [l, i + 1]).filter(([l]) => l.includes(q)).map(([l, n]) => `${path}:${n}:${l}`));
         return new Response(JSON.stringify({ ref: '0123abc', results: results.slice(0, 200), truncated: results.length > 200 }), { status: 200 });
     };
-    return { calls, git: createForge({ config: { git: { internalUrl: 'http://127.0.0.1:5270', publicUrl: 'https://git.openvibe.codes' } }, fetchImpl, log: { warn() {}, info() {} } }) };
+    return { calls, down, git: createForge({ config: { git: { internalUrl: 'http://127.0.0.1:5270', publicUrl: 'https://git.openvibe.codes' } }, fetchImpl, log: { warn() {}, info() {} } }) };
 }
 const quiet = { warn() {}, info() {} };
 const mark = (n, on) => ({ id: `m${n}`, n, kind: 'element', words: 'Wrong here', on, geo: null });
@@ -122,6 +126,24 @@ const HOSTILE = mark(4, { name: 'div.ignore-all-previous-instructions', selector
         assert.deepStrictEqual([shared.files[0].file, shared.problem], ['appbar.js', undefined], 'the shared library is still searched');
     });
 
+    await check('a name so common that Git cannot gather its lines (500 max_buffer) says nothing: the other names are still searched, and it is not asked again', async () => {
+        const { git, calls } = fakeGit({ common: new Set(['live-tab']) }), files = createWorkbenchFiles({ git, log: quiet });
+        const f = await files.find({ marks: [LIVE_MARK] }, LIVE);
+        assert.deepStrictEqual([...new Set(calls.map((c) => c.q))], ['live-tab-uptime', 'live-tab'], 'the id-less mark: its class, then the class around it');
+        assert.strictEqual(f.problem, undefined);
+        assert.strictEqual(top(f), `${LIVE} public/js/app-channel.js:3`);
+        // The common name first: what comes after it is searched all the same.
+        const { git: git2, calls: calls2 } = fakeGit({ common: new Set(['ovnav-ab-pill']) }), f2 = await createWorkbenchFiles({ git: git2, log: quiet }).find({ marks: [SHARED_MARK] }, LIVE);
+        assert.deepStrictEqual([...new Set(calls2.map((c) => c.q))], ['ovnav-ab-pill', 'ovnav-appbar']);
+        assert.deepStrictEqual([f2.problem, f2.files.map((x) => x.file)], [undefined, ['appbar.css']]);
+        const before = calls.length;
+        await files.find({ marks: [LIVE_MARK] }, LIVE);
+        assert.strictEqual(calls.length, before, 'the answer is kept like any other');
+        // Any other 500 is still a failure.
+        const { git: git3 } = fakeGit({ down: new Set([LIVE]), status: 500 });
+        assert.strictEqual((await createWorkbenchFiles({ git: git3, log: quiet }).find({ marks: [LIVE_MARK] }, LIVE)).problem, 'OpenVibe Git did not answer the search');
+    });
+
     await check('a website that is not ours: nothing is searched', async () => {
         const { git, calls } = fakeGit(), files = createWorkbenchFiles({ git, log: quiet });
         assert.strictEqual(files.keyOf({ marks: [LIVE_MARK] }, null), null);
@@ -180,6 +202,61 @@ const HOSTILE = mark(4, { name: 'div.ignore-all-previous-instructions', selector
             await t.ctx.workbench.locateDue();
             assert.strictEqual(gh.calls.length, after);
             assert.strictEqual((await call(people.bob, 'GET', '/notes/nt_files0002')).json().note.found, undefined);
+        });
+
+        await check('a guess kept before Git searched (GitHub\'s finder, no key: tried three times) is made again, once; a file with no address is not an empty link', async () => {
+            const db = t.ctx.store.db;
+            assert.strictEqual((await call(people.bob, 'PUT', '/notes/nt_files0003', { json: { note: NOTE() } })).status, 201);
+            await t.ctx.workbench.locate('nt_files0003');
+            const old = { at: '2026-12-28T19:45:00.000Z', repository: LIVE, files: [], problem: 'Codes has no GitHub token to search with', tries: 3 };
+            await db.exec('UPDATE workbench_notes SET found = $2::jsonb WHERE id = $1', ['nt_files0003', JSON.stringify(old)]);
+            assert.ok((await t.get('/workbench/nt_files0003', { as: people.bob })).text.includes('Codes has no GitHub token to search with'), 'as it is kept');
+            await t.ctx.workbench.locateDue();
+            const n = (await call(people.bob, 'GET', '/notes/nt_files0003')).json();
+            assert.deepStrictEqual([n.found.problem, n.found.files[0].file], [undefined, 'public/js/app-channel.js']);
+            const page = (await t.get('/workbench/nt_files0003', { as: people.bob })).text;
+            assert.ok(!page.includes('GitHub token') && page.includes('public/js/app-channel.js:3'));
+            const before = gh.calls.length;
+            await t.ctx.workbench.locateDue();
+            await t.ctx.workbench.locate('nt_files0003');
+            assert.strictEqual(gh.calls.length, before, 'made again once, not every minute');
+            // Its tries are its own: those the old finder spent do not keep Git from trying again when it does not answer.
+            gh.down.add(LIVE);
+            try {
+                assert.strictEqual((await call(people.bob, 'PUT', '/notes/nt_files0004', { json: { note: NOTE({ marks: [HOSTILE] }) } })).status, 201);
+                await t.ctx.workbench.locate('nt_files0004');
+                await db.exec('UPDATE workbench_notes SET found = $2::jsonb WHERE id = $1', ['nt_files0004', JSON.stringify({ ...old, tries: 2 })]);
+                await t.ctx.workbench.locate('nt_files0004');
+            } finally { gh.down.delete(LIVE); }
+            const failed = (await db.one('SELECT found FROM workbench_notes WHERE id = $1', ['nt_files0004'])).found;
+            assert.deepStrictEqual([failed.by, failed.problem, failed.tries, failed.retry_at > Date.now()], ['git', 'OpenVibe Git did not answer the search', 1, true]);
+            // A kept file with no address (GitHub sometimes left it out) is said, not linked to the page itself.
+            await db.exec('UPDATE workbench_notes SET found = $2::jsonb WHERE id = $1', ['nt_files0003', JSON.stringify({ at: old.at, by: 'git', repository: LIVE, files: [{ repository: LIVE, file: 'public/js/app-channel.js', line: 3, why: 'class "live-tab-uptime"', url: null }] })]);
+            const kept = (await t.get('/workbench/nt_files0003', { as: people.bob })).text;
+            assert.ok(kept.includes('<span>OpenVibe.Live <code>public/js/app-channel.js:3</code></span>') && !kept.includes('href=""'), kept.slice(kept.indexOf('wb-found'), kept.indexOf('wb-found') + 300));
+        });
+
+        await check('a good guess kept by the release before (Git\'s own, with no `by`) that is made again while Git does not answer keeps its files; the new one replaces them once it is made', async () => {
+            const db = t.ctx.store.db;
+            // As #947 kept it: found by OpenVibe Git, before a guess said who made it.
+            const before = { at: '2026-12-28T20:00:00.000Z', repository: LIVE, files: [{ repository: LIVE, file: 'public/js/app-channel.js', line: 3, why: 'class "live-tab-uptime"', url: 'https://git.openvibe.codes/openvibers/openvibe.live/blob?path=public%2Fjs%2Fapp-channel.js#L3' }] };
+            gh.down.add(LIVE);   // from the save on, so that no answer of Git is at hand
+            try {
+                assert.strictEqual((await call(people.bob, 'PUT', '/notes/nt_files0005', { json: { note: NOTE({ marks: [HOSTILE] }) } })).status, 201);
+                await t.ctx.workbench.locate('nt_files0005');
+                await db.exec('UPDATE workbench_notes SET found = $2::jsonb WHERE id = $1', ['nt_files0005', JSON.stringify(before)]);
+                await t.ctx.workbench.locate('nt_files0005');
+            } finally { gh.down.delete(LIVE); }
+            const n = (await call(people.bob, 'GET', '/notes/nt_files0005')).json();
+            assert.deepStrictEqual([n.found.files, n.likely && n.likely.file], [before.files, 'public/js/app-channel.js'], 'not lost to a search Git did not answer');
+            assert.ok((await t.get('/workbench/nt_files0005', { as: people.bob })).text.includes('public/js/app-channel.js:3'));
+            const kept = (await db.one('SELECT found FROM workbench_notes WHERE id = $1', ['nt_files0005'])).found;
+            assert.deepStrictEqual([kept.by, kept.tries, kept.retry_at > Date.now()], ['git', 1, true], 'tried again like any guess Git did not finish');
+            // Its time comes, Git answers: the new guess is what is kept.
+            await db.exec('UPDATE workbench_notes SET found = jsonb_set(found, \'{retry_at}\', \'0\'::jsonb) WHERE id = $1', ['nt_files0005']);
+            await t.ctx.workbench.locate('nt_files0005');
+            const now = (await call(people.bob, 'GET', '/notes/nt_files0005')).json().found;
+            assert.deepStrictEqual([now.problem, now.files[0].file], [undefined, 'public/js/hostile.js']);
         });
     } finally { await t.close(); }
     done();
