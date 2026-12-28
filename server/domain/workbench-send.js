@@ -95,12 +95,17 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
         });
     }
 
-    /** Inside save()'s or addPicture()'s transaction, after a change: words nobody let go do not go, nor a note about another website. */
-    async function changed(who, old, revision, repository = old.repository) {
+    /**
+     * Inside save()'s or addPicture()'s transaction, after a change: words nobody let go do not go, nor a note about
+     * another website. `whole`: the change was the note itself, so who made it had all of its words before them; a picture
+     * put there by somebody who may send says nothing about words changed by somebody else.
+     */
+    async function changed(who, old, revision, { repository = old.repository, whole = false } = {}) {
         // While an agent works on it the job keeps the words it was given; the note only loses its leave, so a claim that
         // runs out never hands out the new ones.
         if (old.status === 'working') {
             const may = await direct(who);
+            if (may && !whole) return;
             await db.exec('UPDATE workbench_notes SET approved_by = COALESCE($2, approved_by), approved_rev = $3 WHERE id = $1', [old.id, may ? who.subject : null, may ? revision : null]);
             return;
         }
@@ -134,7 +139,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
     let pruned = 0;
     /** Who is not on staff any more loses the switch too: somebody who comes back asks first. */
     async function prune() {
-        if (now() - pruned < 10 * 60000) return;
+        if (now() - pruned < 60000) return;
         const list = await staffNow();
         if (!list.length) return;
         await db.exec('DELETE FROM workbench_direct WHERE subject <> ALL($1::text[])', [list]);
@@ -163,7 +168,9 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
                     await logged(AGENTS, x.id, 'waits again', ok ? 'it was changed while an agent had it' : 'who let it go may not any more');
                     return null;
                 }
-                await db.exec(`UPDATE workbench_notes SET status = 'working', claim = $2, claim_until = $3, runs = runs + 1, updated_at = $4 WHERE id = $1`, [x.id, token, now() + CLAIM_MS, now()]);
+                const files = await db.many('SELECT id, media_id FROM workbench_pictures WHERE note_id = $1', [x.id]);
+                await db.exec(`UPDATE workbench_notes SET status = 'working', claim = $2, claim_until = $3, runs = runs + 1, updated_at = $4, claim_pictures = $5::jsonb WHERE id = $1`,
+                    [x.id, token, now() + CLAIM_MS, now(), JSON.stringify(Object.fromEntries(files.map((p) => [p.id, p.media_id])))]);
                 await logged(AGENTS, x.id, 'took it');
                 return { ...x, claim: token, runs: x.runs + 1 };
             });
@@ -200,9 +207,12 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             return { id, status };
         });
     }
-    async function claimed(id, token) {
+    /** `pictureId`: only the file that went with this claim, never another one kept meanwhile under the same id. */
+    async function claimed(id, token, pictureId) {
         const n = await found(id);
         if (n.status !== 'working' || !holds(n, token)) throw fail(409, 'workbench.claim', 'this note is not yours to read any more');
+        const p = await db.maybe('SELECT media_id FROM workbench_pictures WHERE id = $1 AND note_id = $2', [String(pictureId), id]);
+        if (!p || (n.claim_pictures || {})[String(pictureId)] !== p.media_id) throw fail(404, 'workbench.not_found', 'that picture did not go with this note');
     }
 
     return { ask, approve, takeBack, changed, people, setDirect, claim, report, claimed, direct, picturesOf };

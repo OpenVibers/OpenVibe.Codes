@@ -100,7 +100,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
             await db.exec(`UPDATE workbench_notes SET note = $2::jsonb, title = $3, places = $4, url = $5, site = $6, repository = $7, revision = revision + 1, updated_at = $8 WHERE id = $1`,
                 [id, JSON.stringify(c.note), c.title, c.places, c.note.page.url, c.site, repository, at]);
             await logged(who, id, 'changed');
-            await send.changed(who, old, old.revision + 1, repository);
+            await send.changed(who, old, old.revision + 1, { repository, whole: true });
             return { id, revision: old.revision + 1, created: false };
         });
     }

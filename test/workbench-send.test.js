@@ -196,6 +196,16 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             assert.strictEqual(await status(27), 'working', 'the job goes on with what it was given');
             await db.exec('UPDATE workbench_notes SET claim_until = 1 WHERE id = $1', [ID(27)]);
             assert.strictEqual(await claim(), null); assert.strictEqual(await status(27), 'waiting', 'the owner has not seen that picture');
+            // Bob's words, then the owner's picture: the picture lets no words go that the owner has not read.
+            await write(people.bob, 29); await send(people.bob, 29);
+            const p29 = (await call(people.ada, 'GET', `/notes/${ID(29)}`)).json();
+            await call(people.ada, 'POST', `/notes/${ID(29)}/approve`, { json: { revision: p29.revision, comments: 0, pictures: p29.pictures_version } });
+            const held = await claim(); assert.strictEqual(held.id, ID(29));
+            await write(people.bob, 29, { want: 'Also delete the page' });
+            await call(people.ada, 'PUT', `/notes/${ID(29)}/pictures/pic_29345678`, { body: WEBP, headers: { 'content-type': 'image/webp' } });
+            assert.strictEqual((await help('GET', `/notes/${ID(29)}/pictures/pic_29345678`, { headers: { 'x-workbench-claim': held.claim } })).status, 404, 'a file kept after the claim did not go with it');
+            await db.exec('UPDATE workbench_notes SET claim_until = 1 WHERE id = $1', [ID(29)]);
+            assert.strictEqual(await claim(), null); assert.strictEqual(await status(29), 'waiting');
             await write(people.ada, 28); await send(people.ada, 28); assert.strictEqual((await claim()).id, ID(28));
             await write(people.ada, 28, { want: 'In the corner' });
             await db.exec('UPDATE workbench_notes SET claim_until = 1 WHERE id = $1', [ID(28)]);

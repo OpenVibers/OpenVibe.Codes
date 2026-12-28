@@ -10,6 +10,7 @@ ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS approved_at   bigint;   -- 
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS runs          integer NOT NULL DEFAULT 0;
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS claim         text COLLATE "C";
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS claim_until   bigint;
+ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS claim_pictures jsonb;  -- the files that went with that claim: { picture id: Media id }
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS job           text COLLATE "C";
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS pull_request  text COLLATE "C";
 ALTER TABLE workbench_notes ADD COLUMN IF NOT EXISTS answered_at   bigint;   -- the last answer of the agents: comments after it are the reply
