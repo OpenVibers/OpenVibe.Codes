@@ -104,6 +104,9 @@ function load(env = process.env) {
         // Mission Control (/mission, plan new 189): the signed-in person's own orchestration status, read-only. Off by
         // default; with it off the page is not found.
         missionControl: { enabled: bool(env.CODES_MISSION_CONTROL) },
+        // The Memory page's export and delete by source, by project or both (plan new 240). Off by default: a store
+        // before OpenVibe.AI #1007 ignores `scope=` on a delete and would take the source from every project.
+        memoryFilters: { enabled: bool(env.CODES_MEMORY_PRECISE_FILTERS) },
         // A run token (Codes C3): the short-lived Network token an attempt's harness carries, so that AI knows whose
         // key and whose budget the run is. Two hours is the longest a coding attempt may run.
         runTokens: {
