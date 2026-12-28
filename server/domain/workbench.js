@@ -149,7 +149,8 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         return { notes: rows.map(summary) };
     }
 
-    async function comment(who, id, text) {
+    /** `most`: how many comments a note may have before this one. An answer to our agents may go past what a plain comment may (send.ask), or a full note could never go on. */
+    async function comment(who, id, text, { most = 400 } = {}) {
         await found(id);
         const t = words(text, MAX.comment).trim();
         if (!t) throw fail(422, 'workbench.comment', 'write something first');
@@ -160,7 +161,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
             const n = await db.maybe('SELECT approved_at, answered_at FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
             if (!n) throw fail(404, 'workbench.not_found', 'there is no such note');
             // A page shows a note's first 500 comments; people stop well before, so what is let go was always all on it.
-            if (who.subject !== send.AGENTS.subject && Number((await db.one('SELECT count(*) AS n FROM workbench_comments WHERE note_id = $1', [id])).n) >= 400) throw fail(422, 'workbench.comments', 'this note has 400 comments: write a new note');
+            if (who.subject !== send.AGENTS.subject && Number((await db.one('SELECT count(*) AS n FROM workbench_comments WHERE note_id = $1', [id])).n) >= most) throw fail(422, 'workbench.comments', 'this note has 400 comments: write a new note');
             c.at = Math.max(now(), Number(n.approved_at || 0) + 1, Number(n.answered_at || 0) + 1);
             await db.exec('INSERT INTO workbench_comments (id, note_id, author, author_name, text, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [c.id, id, who.subject, who.name, t, c.at]);
             await db.exec('UPDATE workbench_notes SET updated_at = $2 WHERE id = $1', [id, c.at]);
@@ -252,11 +253,14 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         const p = PICTURE.test(String(pictureId)) ? await db.maybe('SELECT id, media_id, owner FROM workbench_pictures WHERE id = $1 AND note_id = $2', [pictureId, id]) : null;
         if (p) {
             // One picture fewer is another note than the one that was let go, like one more (addPicture): first that, then the file.
-            await store.tx(async () => {
+            const fewer = async () => await store.tx(async () => {
                 const held = await db.maybe('SELECT id, status, revision, repository FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
                 if (held) await send.changed(who, held, held.revision);
             });
+            await fewer();
             await dropPicture(p, 'it was not taken away');
+            // Let go once more while Media was asked, with this picture still on the page: that was the note with it, so it waits again.
+            await fewer();
         }
         return { id: pictureId, deleted: true };
     }

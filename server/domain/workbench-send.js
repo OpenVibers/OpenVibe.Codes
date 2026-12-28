@@ -70,7 +70,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             if ((n.job || n.status === 'question') && !said) throw fail(422, 'workbench.answer', n.status === 'question' ? 'write your answer first' : 'write what is not right first');
             if (goes && (n.author !== who.subject || read)) await asRead(n, read || {});
             // The answer goes with it: let go no earlier than it was written.
-            const answer = said ? Date.parse((await comment(who, id, said)).at) : 0, at = Math.max(now(), answer);
+            const answer = said ? Date.parse((await comment(who, id, said, { most: 480 })).at) : 0, at = Math.max(now(), answer);
             const status = goes ? 'sent' : 'waiting';
             await db.exec(`UPDATE workbench_notes SET status = $2, asked_by = $3, asked_at = $4, approved_by = $5, approved_rev = $6, approved_at = $7, claim = NULL, claim_until = NULL, done_at = NULL, updated_at = $4 WHERE id = $1`,
                 [id, status, who.subject, at, goes ? who.subject : null, goes ? n.revision : null, goes ? at : null]);

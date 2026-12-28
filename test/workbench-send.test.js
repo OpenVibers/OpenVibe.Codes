@@ -271,6 +271,14 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             await call(people.bob, 'DELETE', `/notes/${ID(34)}/pictures/pic_34234567`);
             assert.strictEqual(await status(34), 'waiting'); assert.strictEqual(await claim(), null, 'it waits for the owner again');
             await call(people.bob, 'POST', `/notes/${ID(34)}/back`, { json: {} });
+            // Let go again while Media takes the picture away: what the owner let go had that picture, so it waits once more.
+            await write(people.bob, 35); await call(people.bob, 'PUT', `/notes/${ID(35)}/pictures/pic_35234567`, img); await send(people.bob, 35);
+            const gone = t.ctx.workbenchMedia.remove; let meanwhile = null;
+            t.ctx.workbenchMedia.remove = async (id) => { meanwhile = await letGo(35); return await gone(id); };
+            try { await call(people.bob, 'DELETE', `/notes/${ID(35)}/pictures/pic_35234567`); } finally { t.ctx.workbenchMedia.remove = gone; }
+            assert.strictEqual(meanwhile, 'sent'); assert.strictEqual(await status(35), 'waiting');
+            assert.strictEqual(await claim(), null, 'no agent gets a note without a picture the owner let go with it');
+            await call(people.bob, 'POST', `/notes/${ID(35)}/back`, { json: {} });
             // The owner's own "Send" on somebody else's note: what they had before them goes, not what came since.
             await write(people.bob, 32);
             const seen = (await call(people.ada, 'GET', `/notes/${ID(32)}`)).json(), as = (p) => ({ revision: p.revision, comments: p.comments.length, pictures: p.pictures_version });
@@ -291,7 +299,11 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             const html = (await t.get(`/workbench/${ID(33)}`, { as: people.ada })).text;
             assert.ok(html.includes('id="answer"') && html.includes('Send the answer') && !html.includes('Send to our agents'));
             assert.strictEqual((await send(people.ada, 33)).json().code, 'workbench.answer', 'an answer needs words');
+            // A note full of comments can still be answered, or its job would wait for ever.
+            await t.ctx.store.db.exec("INSERT INTO workbench_comments (id, note_id, author, author_name, text, created_at) SELECT 'cm_full' || g, $1, $2, 'Ada', 'x', g FROM generate_series(1, 400) g", [ID(33), people.ada.subject]);
+            assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(33)}/comments`, { json: { text: 'one more' } })).json().code, 'workbench.comments');
             assert.strictEqual((await send(people.ada, 33, { text: 'Try again now.' })).json().status, 'sent');
+            await t.ctx.store.db.exec("DELETE FROM workbench_comments WHERE id LIKE 'cm_full%'", []);
             const again = await claim(); assert.deepStrictEqual([again.id, again.job, again.comments.map((c) => c.text)], [ID(33), null, ['Try again now.']]);
             await help('POST', `/notes/${ID(33)}`, { json: { claim: again.claim, state: 'done' } });
         });
