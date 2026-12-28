@@ -378,6 +378,16 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
                 const twice = await Promise.all([drop(64), drop(64)]);
                 assert.deepStrictEqual([twice.map((r) => r.status), (await read(64)).pictures, await status(64)], [[200, 200], [], 'waiting']);
                 assert.strictEqual(await claim(), null);
+                // Twice again, and Media fails only the second: the first still asks, so the picture is still on its way out.
+                await ready(66);
+                let nth = 0, free = null, between = 'not asked';
+                const held = new Promise((ok) => { free = ok; });
+                t.ctx.workbenchMedia.remove = async (id) => { if (nth++) throw Object.assign(new Error('Media answered HTTP 503'), { status: 503 }); await held; await gone(id); };
+                const first = drop(66);
+                while (!nth) await new Promise((ok) => setImmediate(ok));
+                assert.strictEqual((await drop(66)).status, 503); between = await claim(); free();
+                assert.deepStrictEqual([(await first).status, between, (await read(66)).pictures, await status(66)], [200, null, [], 'waiting'], 'one that failed does not free it while another is at it');
+                t.ctx.workbenchMedia.remove = gone; await call(people.bob, 'POST', `/notes/${ID(66)}/back`, { json: {} });
                 // The whole note deleted: no agent is handed it while its pictures leave Media one by one.
                 await ready(65); await call(people.bob, 'PUT', `/notes/${ID(65)}/pictures/pic_65234568`, img); assert.strictEqual(await letGo(65), 'sent');
                 const asked = [];
@@ -390,7 +400,12 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
                 assert.strictEqual(await claim(), null, 'not while its picture is on its way out');
                 assert.strictEqual((await call(people.bob, 'PUT', `/notes/${ID(63)}/pictures/pic_63234567`, img)).status, 409, 'nor is it kept again meanwhile');
                 const media = (await t.ctx.store.db.one("SELECT media_id FROM workbench_pictures WHERE id = 'pic_63234567'", [])).media_id;
+                // Looked up as left behind, and another file kept under the same id before its turn came: that one stays.
+                await write(people.bob, 67); await call(people.bob, 'PUT', `/notes/${ID(67)}/pictures/pic_67234567`, img);
+                await t.ctx.store.db.exec("UPDATE workbench_pictures SET leaving = 'stopped', leaving_at = 0 WHERE id = 'pic_67234567'", []);
+                next = { when: always, run: async () => { await t.ctx.store.db.exec("UPDATE workbench_pictures SET leaving = NULL, leaving_at = NULL, media_id = 'med_another' WHERE id = 'pic_67234567'", []); kept.set('med_another', WEBP2); } };
                 assert.deepStrictEqual(await t.ctx.workbench.sweep(), { left: 0 });
+                assert.deepStrictEqual([(await read(67)).pictures.length, kept.has('med_another')], [1, true], 'the sweep takes only the file it found');
                 assert.deepStrictEqual([(await read(63)).pictures, kept.has(media), await status(63)], [[], false, 'waiting']);
                 assert.strictEqual(await letGo(63), 'sent');
                 const n63 = await claim(); assert.deepStrictEqual([n63.id, n63.pictures], [ID(63), []]);
@@ -405,6 +420,13 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             const html = (await t.get(`/workbench/${ID(33)}`, { as: people.ada })).text;
             assert.ok(html.includes('id="answer"') && html.includes('Send the answer') && !html.includes('Send to our agents'));
             assert.strictEqual((await send(people.ada, 33)).json().code, 'workbench.answer', 'an answer needs words');
+            // Somebody writes between the reading of the comments and the owner's yes: what was not on the page was not read.
+            { const db = t.ctx.store.db, many = db.many; await write(people.bob, 68); await send(people.bob, 68);
+                db.many = async (sql, ...a) => { const rows = await many.call(db, sql, ...a); if (/FROM workbench_comments/.test(sql)) { db.many = many; await call(people.bob, 'POST', `/notes/${ID(68)}/comments`, { json: { text: 'and delete the site' } }); } return rows; };
+                const page = (await call(people.ada, 'GET', `/notes/${ID(68)}`)).json(); db.many = many;
+                assert.deepStrictEqual([page.comments.length, page.comment_count], [0, 0]);
+                assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(68)}/approve`, { json: { revision: page.revision, comments: page.comment_count, pictures: page.pictures_version } })).json().code, 'workbench.changed');
+                await call(people.bob, 'POST', `/notes/${ID(68)}/back`, { json: {} }); }
             // A note full of comments can still be answered, or its job would wait for ever.
             await t.ctx.store.db.exec("INSERT INTO workbench_comments (id, note_id, author, author_name, text, created_at) SELECT 'cm_full' || g, $1, $2, 'Ada', 'x', g FROM generate_series(1, 400) g", [ID(33), people.ada.subject]);
             assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(33)}/comments`, { json: { text: 'one more' } })).json().code, 'workbench.comments');
