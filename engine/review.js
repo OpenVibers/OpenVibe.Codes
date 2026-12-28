@@ -24,7 +24,7 @@
  * finding is addressed, reappeared, still open or new rather than lost in a fresh paragraph.
  */
 
-const { MAX_FINDINGS, priorBrief, fromReview, lifecycleLine, parse: parseFindings } = require('./findings');
+const { MAX_FINDINGS, priorBrief, fromReview, lifecycleLine, read: readFindings, normalize } = require('./findings');
 
 /** The families this knows, by the model's own name. */
 const FAMILIES = [
@@ -120,28 +120,51 @@ function reviewPrompt({ patch = '', summary = '', tests = null, prior = [], revi
     ].filter(Boolean).join('\n');
 }
 
-/** The answer as JSON, or as the words in it, with the findings it raised (an empty list on approval). */
+/**
+ * Approval wording that is no approval: negated ("not approved", "can't approve", "disapproved"), withheld or
+ * deferred ("approval pending", "awaiting approval", "approval denied", "approved pending CI", "conditionally
+ * approved"). Any of these reads as a change request, which with no findings is inconclusive and resolves nothing.
+ */
+const NOT_APPROVED = new RegExp([
+    /\b(?:dis|un)approv|\bno\s+approv/.source,
+    /\b(?:not|never|cannot|can't|can not|won't|wouldn't|don't|doesn't|do not|does not|isn't|is not|unable to)\s+(?:(?:yet|be|been|i|we|really|fully|quite|ready to|able to)\s+){0,2}(?:approv|lgtm|looks? (?:good|fine))/.source,
+    /\b(?:pending|awaiting|awaits?|withh[oe]ld\w*|den(?:y|ies|ied|ying)|refus\w*|reject\w*|declin\w*|revok\w*|withdr[ae]w\w*|block\w*|requir\w*|needs?|needed|needing|seek\w*|sought|request\w*|subject to|before|until|without|for|conditional(?:ly)?|provisional(?:ly)?|tentative(?:ly)?|partial(?:ly)?|partly)\s+(?:(?:the|an?|your|my|our|their|its|final|formal|full|further|any)\s+){0,2}approv/.source,
+    /\bapprov\w*[\s:,\u2013\u2014-]+(?:(?:is|was|has|have|had|been|be|being|are|were|remains?|remained|still|currently|stays?|now|yet|on)\s+){0,3}(?:pending|denied|withheld|refused|rejected|declined|revoked|withdrawn|blocked|required|needed|requested|conditional|deferred|postponed|hold|outstanding|missing|not\b|subject to|until|once|if|when|after)/.source,
+].join('|'), 'i');
+const APPROVED_WORDS = /\bapprov|looks good|looks fine|lgtm|no changes\b/i;
+/** A verdict field that approves: one of the approval words alone. "approval pending" or "approved?" is not one. */
+const APPROVED_VERDICT = /^(?:approved?|lgtm|ship(?: it)?|looks good(?: to me)?)[.!]?$/;
+
+/**
+ * The answer as JSON, or as the words in it, with the findings it raised (an empty list on approval).
+ *
+ * `complete` says whether this reply may resolve prior findings: an approval, or a change request whose findings
+ * list was read whole (engine/findings.js read: every entry a finding, none past the cap). The findings are the
+ * same records the ledger is built from, so what counts as read here is what the merge sees.
+ */
 function readReview(text) {
     const raw = String(text || '').trim();
-    if (!raw) return { verdict: 'changes_requested', summary: 'the reviewer said nothing', findings: [] };
+    if (!raw) return { verdict: 'changes_requested', summary: 'the reviewer said nothing', findings: [], complete: false };
+    const { records, intact } = readFindings(raw);
+    const findings = records.map((r) => ({ file: r.file, line: r.line, text: r.text, severity: r.severity }));
+    const out = (verdict, summary) => ({
+        verdict, summary: String(summary).slice(0, 4000), findings,
+        complete: intact && (verdict === 'approved' || findings.length > 0),
+    });
     const start = raw.indexOf('{');
     const end = raw.lastIndexOf('}');
     if (start >= 0 && end > start) {
-        try {
-            const doc = JSON.parse(raw.slice(start, end + 1));
-            const findings = Array.isArray(doc.findings) ? doc.findings.map((f) => ({
-                file: String(f.file || '').trim(), line: Number.isInteger(f.line) ? f.line : null,
-                text: String(f.text || f.description || '').trim(), severity: f.severity || null,
-            })).filter((f) => f.file && f.text).slice(0, MAX_FINDINGS) : [];
-            const verdict = String(doc.verdict || '').toLowerCase();
-            if (/approv|looks good|lgtm/.test(verdict)) return { verdict: 'approved', summary: String(doc.summary || raw).slice(0, 4000), findings };
-            if (/change|reject|not good/.test(verdict)) return { verdict: 'changes_requested', summary: String(doc.summary || raw).slice(0, 4000), findings };
-            if (doc.summary) return { verdict: 'changes_requested', summary: String(doc.summary).slice(0, 4000), findings };
-        } catch { /* not JSON: read the words */ }
+        let doc = null;
+        try { doc = JSON.parse(raw.slice(start, end + 1)); } catch { /* not JSON: read the words */ }
+        if (doc && typeof doc === 'object') {
+            const verdict = String(doc.verdict || '').toLowerCase().trim();
+            // A verdict the reviewer wrote is read as written: only a bare approval word approves; any other
+            // verdict ("not approved", "approval pending", "approval denied", "needs work") is a change request.
+            if (verdict) return out(APPROVED_VERDICT.test(verdict.replace(/[\s_]+/g, ' ')) ? 'approved' : 'changes_requested', doc.summary || raw);
+            if (doc.summary) return out('changes_requested', doc.summary);
+        }
     }
-    const findings = parseFindings(raw);
-    if (/\bapprov|looks good|looks fine|lgtm|no changes\b/i.test(raw)) return { verdict: 'approved', summary: raw.slice(0, 4000), findings };
-    return { verdict: 'changes_requested', summary: raw.slice(0, 4000), findings };
+    return out(!NOT_APPROVED.test(raw) && APPROVED_WORDS.test(raw) ? 'approved' : 'changes_requested', raw);
 }
 
 /** The verdict alone (the older callers). */
@@ -216,7 +239,9 @@ async function reviewWithAi({
         : (body && body.content && Array.isArray(body.content) ? body.content.map((c) => c && c.text).filter(Boolean).join(' ') : '');
     const read = readReview(text);
     // A reviewer that said nothing reviewed nothing: its prior findings are kept, never silently marked addressed.
-    const ledger = String(text || '').trim() ? fromReview(text, prior) : { findings: Array.isArray(prior) ? prior : [], lifecycle: null, line: null };
+    // The same holds for an inconclusive reply (a change request whose findings could not all be read): only an
+    // approval, or a reply whose findings were read whole, may resolve missing priors (readReview's complete).
+    const ledger = String(text || '').trim() ? fromReview(text, prior, { complete: read.complete }) : { findings: normalize(prior), lifecycle: null, line: null };
     // The route disclosure (D3'): the model that actually ran, the deployment and the cost, inside x_openvibe.
     const x = body && body.x_openvibe && typeof body.x_openvibe === 'object' ? body.x_openvibe : null;
     const resolved = x && x.resolved_model ? String(x.resolved_model) : (body && body.model ? String(body.model) : model);
@@ -231,6 +256,7 @@ async function reviewWithAi({
         verdict: read.verdict,
         summary: read.summary.trim().split(/\s+/).slice(0, 400).join(' '),
         raw_findings: read.findings,
+        complete: read.complete,
         reviewed: !!String(text || '').trim(),
         // The persisted lifecycle: ACTIVE/RESOLVED records and the addressed/reappeared/still open/new line.
         findings: ledger.findings,
@@ -244,7 +270,7 @@ async function reviewLocally({ ask, prompt, model, family, prior = [], reviewedH
     const answer = await ask(prompt);
     const text = String((answer && answer.text) || '');
     const read = readReview(text);
-    const ledger = text.trim() ? fromReview(text, prior) : { findings: Array.isArray(prior) ? prior : [], lifecycle: null, line: null };
+    const ledger = text.trim() ? fromReview(text, prior, { complete: read.complete }) : { findings: normalize(prior), lifecycle: null, line: null };
     const ran = (answer && answer.model) || model || null;
     return {
         family: (answer && answer.family) || familyOf(ran) || family || null,
@@ -257,6 +283,7 @@ async function reviewLocally({ ask, prompt, model, family, prior = [], reviewedH
         verdict: read.verdict,
         summary: read.summary.trim().split(/\s+/).slice(0, 400).join(' '),
         raw_findings: read.findings,
+        complete: read.complete,
         reviewed: !!text.trim(),
         findings: ledger.findings,
         lifecycle: ledger.lifecycle,
@@ -268,28 +295,39 @@ async function reviewLocally({ ask, prompt, model, family, prior = [], reviewedH
 async function reviewTwoAxes(options = {}) {
     const spec = String(options.summary || '').trim();
     const prior = Array.isArray(options.prior) ? options.prior : [];
-    const standards = await reviewWithAi({ ...options, axis: 'standards', summary: '', prior: prior.filter((f) => !f.axis || f.axis === 'standards') });
-    const specification = spec ? await reviewWithAi({ ...options, axis: 'spec', prior: prior.filter((f) => !f.axis || f.axis === 'spec') }) : null;
+    // Each axis is shown its own priors, the ones both raised, and those with no axis.
+    const standards = await reviewWithAi({ ...options, axis: 'standards', summary: '', prior: prior.filter((f) => f.axis !== 'spec') });
+    const specification = spec ? await reviewWithAi({ ...options, axis: 'spec', prior: prior.filter((f) => f.axis !== 'standards') }) : null;
     const { merge, lifecycleLine, parse } = require('./findings');
     if (!standards.reviewed || (specification && !specification.reviewed)) return {
         ...standards, verdict: 'changes_requested', summary: 'a reviewer said nothing',
         axes: { standards: { verdict: standards.reviewed ? standards.verdict : 'not_run' }, spec: { verdict: specification ? (specification.reviewed ? specification.verdict : 'not_run') : 'not_run' } },
-        findings: prior, lifecycle: null, lifecycle_line: null,
+        complete: false, findings: normalize(prior), lifecycle: null, lifecycle_line: null,
     };
     const standardFindings = parse(JSON.stringify({ findings: standards.raw_findings.map((f) => ({ ...f, axis: 'standards' })) }));
     const specFindings = specification ? parse(JSON.stringify({ findings: specification.raw_findings.map((f) => ({ ...f, axis: 'spec' })) })) : [];
-    const current = [];
+    const interleaved = [];
     for (let i = 0; i < MAX_FINDINGS; i++) {
-        if (standardFindings[i]) current.push(standardFindings[i]);
-        if (specFindings[i]) current.push(specFindings[i]);
+        if (standardFindings[i]) interleaved.push(standardFindings[i]);
+        if (specFindings[i]) interleaved.push(specFindings[i]);
     }
-    const merged = merge(spec ? prior : prior.filter((f) => f.axis !== 'spec'), current);
-    if (!spec) merged.findings.push(...prior.filter((f) => f.axis === 'spec'));
+    // One finding raised on both axes is one record owned by both: a later round that skips either axis then
+    // never resolves it (nor drops its acknowledgement) just because the axis that happened to be kept was quiet.
+    const onSpec = new Set(specFindings.map((f) => f.finding_id));
+    const onBoth = new Set(standardFindings.filter((f) => onSpec.has(f.finding_id)).map((f) => f.finding_id));
+    const current = interleaved.map((f) => (onBoth.has(f.finding_id) ? { ...f, axis: 'both' } : f));
+    // Either axis inconclusive (a change request whose findings were not all read) resolves nothing this round.
+    const complete = standards.complete === true && (!specification || specification.complete === true);
+    // Without a ticket spec the spec axis did not run: its priors (spec, or both axes) are out of scope — never
+    // resolved by their absence, and one Standards raises again is matched against them (still open or
+    // reappeared, never new) while an ACTIVE one keeps its axis and acknowledgement.
+    const merged = merge(prior, current, { complete, inScope: spec ? null : (f) => f.axis !== 'spec' && f.axis !== 'both' });
     const failed = standards.verdict !== 'approved' || (specification && specification.verdict !== 'approved');
     return {
         ...standards,
         ...(specification ? { cost_usd: (standards.cost_usd || 0) + (specification.cost_usd || 0) } : {}),
         verdict: failed ? 'changes_requested' : 'approved',
+        complete,
         summary: `Standards: ${standards.summary}; Spec: ${specification ? specification.summary : 'not run (no ticket spec)'}`.slice(0, 4000),
         axes: {
             standards: { verdict: standards.verdict, summary: standards.summary },

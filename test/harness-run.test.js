@@ -100,13 +100,41 @@ const results = (events) => events.filter((e) => e.type === 'result');
 
     await check('an agent that goes quiet is stopped and the task handed on', async () => {
         const g = fakeAgents({ claude: 'hang' });
-        const run = createHarness({ env: g.env, store: createStore({ env: g.env }) }).run({ prompt: 'x', agent: 'claude-code', cwd: g.work, stallMs: 400, maxAttempts: 2 });
-        const events = await collect(run);
-        const handoff = events.find((e) => e.subtype === 'handoff');
-        assert.ok(handoff, 'handed on');
-        assert.match(handoff.reason, /went quiet/);
-        assert.strictEqual(results(events)[0].is_error, false, 'the next agent finished');
-        g.cleanup();
+        // Advance the real stall path only after the subprocess has emitted init.
+        const pending = new Set();
+        const stallMs = 400;
+        const stallTimers = {
+            setTimeout(callback, delay) {
+                assert.strictEqual(delay, stallMs);
+                pending.add(callback);
+                return callback;
+            },
+            clearTimeout(callback) { pending.delete(callback); },
+        };
+        const h = createHarness({ env: g.env, store: createStore({ env: g.env }), stallTimers });
+        const run = h.run({ prompt: 'x', agent: 'claude-code', cwd: g.work, stallMs, maxAttempts: 2 });
+        try {
+            const { value: init } = await run.next();
+            assert.strictEqual(init.session_id, 'cl-hang', 'the silent agent started before its deadline');
+            assert.strictEqual(pending.size, 0, 'the initial output cancelled its deadline');
+            const signal = run.next();
+            assert.strictEqual(pending.size, 1, 'waiting for the next event arms another deadline');
+            const [expire] = pending;
+            expire();
+            const { value: handoff } = await signal;
+            assert.strictEqual(handoff.subtype, 'handoff');
+            assert.strictEqual(handoff.from, 'claude-code');
+            assert.match(handoff.reason, /went quiet/);
+            const final = results(await collect(run));
+            assert.strictEqual(final.length, 1, 'the next agent finished once');
+            assert.strictEqual(final[0].is_error, false, 'the next agent finished successfully');
+            const { attempts } = run.summary();
+            assert.deepStrictEqual(attempts.map(attempt => attempt.ok), [false, true]);
+            assert.strictEqual(pending.size, 0, 'the successful hand-off clears its deadline');
+        } finally {
+            run.cancel();
+            g.cleanup();
+        }
     });
 
     await check('a crash ends with a reason a person can act on, and a key in it is redacted', async () => {

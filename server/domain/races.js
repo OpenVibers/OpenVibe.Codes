@@ -446,19 +446,31 @@ function createRaces({ store, config = {}, run = null, tasks = null, github = nu
                     [checkId, race.id, side.slot, race.subject, race.project_id, race.repo, side.branch, clock()],
                 );
             }
+            let free = null;
+            let submitting = false;
             try {
                 // A repository on OpenVibe Git is checked with the person's credential line, as a code job is; a
                 // GitHub repository uses the machine's own GITHUB_TOKEN.
                 const git = forge && forge.jobEnv ? await forge.jobEnv(race.subject, race.repo).catch(() => null) : null;
+                const args = { kind: 'check', repo: race.repo, ref: side.branch, event: 'pull_request', ...(git ? { env: git } : {}) };
+                // Free minutes on shared nodes (plan new 269): Run places a check job, so it may land on a shared node.
+                // It holds its minutes before it is sent and runs no longer than its hold; none left today and the
+                // check is skipped with the reason (below), nothing sent.
+                free = tasks && tasks.freePlacement
+                    ? await tasks.freePlacement({ subject: race.subject, agent: null, pin: null, taskId: side.task_id || null, key: checkId, args })
+                    : null;
+                submitting = true;
                 const job = await run.submit({
-                    subject: race.subject, project: race.project_id,
-                    args: { kind: 'check', repo: race.repo, ref: side.branch, event: 'pull_request', ...(git ? { env: git } : {}) },
-                    key: checkId,
+                    subject: race.subject, project: race.project_id, args, key: checkId,
+                    ...(free && free.node ? { node: free.node } : {}), ...(free && free.limits ? { limits: free.limits } : {}),
                 });
+                if (tasks && tasks.freeAttach) await tasks.freeAttach(free, job.id);
                 await db.exec('UPDATE codes_race_checks SET job_id = $2, state = $3, updated_at = $4 WHERE id = $1',
                     [checkId, job.id, CHECK_STATE[job.state] || 'queued', clock()]);
                 race = await updateSide(race, side.slot, { check: { id: checkId, state: CHECK_STATE[job.state] || 'queued', job_id: job.id, score: null } });
             } catch (e) {
+                // Run's answer unknown: it may run the check, so its hold stays; a refusal gives it back.
+                if (tasks && tasks.freeAfterFailedSubmit) await tasks.freeAfterFailedSubmit(free, e, submitting);
                 log.warn(`[Codes] race ${race.id}: the check for side ${side.slot} did not start: ${clampText(e && e.message, 300)}`);
                 await skipCheck(race.id, side.slot, `the check job did not start: ${clampText(e && e.message, 300)}`);
             }
@@ -478,8 +490,10 @@ function createRaces({ store, config = {}, run = null, tasks = null, github = nu
     }
 
     /** A run.job.* event of a check job: its result, then the race's test judgement when both sides answered. */
-    async function applyCheck(check, { state, job = null, error = null } = {}) {
+    async function applyCheck(check, { state, job = null, error = null, timings = null, placement = null } = {}) {
         const next = CHECK_STATE[state] || 'failed';
+        // The check job's free-minutes hold (plan new 269): when it started, and at its end what it ran.
+        if (check.job_id && tasks && tasks.freeJobEvent) await tasks.freeJobEvent(check.job_id, { state, job, timings, placement, subject: check.subject });
         if (CHECK_TERMINAL.has(check.state)) return check;
         const result = asObject(job && job.result) || null;
         const updated = await db.one(

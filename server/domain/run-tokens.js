@@ -17,13 +17,18 @@
  * The credential header (x-openvibe-credential) names the provider whose key the run uses, when the person has one.
  *
  *   createRunTokens({ config, store, fetchImpl, log })
- *     mint({ subject, task, attempt, harness, provider, ownKey, budget }) → { token, expiresAt, jti, env }
+ *     mint({ subject, task, attempt, harness, provider, ownKey, budget, admission, ttlSeconds }) → { token, expiresAt, jti, env }
  *     record({ subject, task, attempt, provider, jti, expiresAt, budget }) → the row (no token in it)
  *     spend(jti) → what the run spent, per OpenVibe.AI (null when it cannot be read)
  *
  * The budget of a run token (the hard spend cap): the token's jti is registered with OpenVibe.AI, which counts
  * every request of that token and refuses the next one when the budget is spent. The budget is a row in AI, keyed by
  * the jti, not a claim in the token: the holder of a token can neither raise the budget nor name another run's.
+ *
+ * `admission` (plan 271, a hosted job paid by OpenVibe): the way AI must admit each request of the token. 'reserve'
+ * asks AI to reserve a request's most it can cost from what is left of the budget, atomically, before the provider
+ * call, so simultaneous requests near the cap can never pass it together. The token is handed out only when AI's
+ * answer confirms that admission, the same jti and the same budget; otherwise it is `run_token.unmetered`.
  */
 
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
@@ -110,7 +115,7 @@ function createRunTokens({ config, store = null, fetchImpl = globalThis.fetch, l
      * Mint a run token for one attempt of one task of one person.
      * → { token, expiresAt, jti, env }; the token is in the answer and nowhere else.
      */
-    async function mint({ subject, task = null, attempt = null, harness = null, provider = null, ownKey = false, budget = null } = {}) {
+    async function mint({ subject, task = null, attempt = null, harness = null, provider = null, ownKey = false, budget = null, admission = null, ttlSeconds = null } = {}) {
         if (!USER.test(String(subject || ''))) throw Object.assign(new Error('subject must be a usr_ subject'), { status: 400, code: 'subject.required' });
         const clientId = config.oauth && config.oauth.clientId;
         const clientSecret = config.oauth && config.oauth.clientSecret;
@@ -118,9 +123,11 @@ function createRunTokens({ config, store = null, fetchImpl = globalThis.fetch, l
             throw Object.assign(new Error('Codes has no Network client secret, so it cannot mint a run token'), { status: 503, code: 'run_token.unavailable' });
         }
         const tokenUrl = `${config.networkInternalUrl}/oauth/token`;
+        // A job that lives less than the default asks for a token that lives as long as the job, never longer than the default.
+        const life = Number(ttlSeconds) > 0 ? Math.min(ttl, Math.max(60, Math.round(Number(ttlSeconds)))) : ttl;
         const body = new URLSearchParams({
             grant_type: 'client_credentials', client_id: clientId, client_secret: clientSecret,
-            audience: 'openvibe.ai', scope: 'ai.run.create', on_behalf_of: String(subject), ttl: String(ttl),
+            audience: 'openvibe.ai', scope: 'ai.run.create', on_behalf_of: String(subject), ttl: String(life),
         });
         let res;
         try {
@@ -142,13 +149,26 @@ function createRunTokens({ config, store = null, fetchImpl = globalThis.fetch, l
         const out = {
             token,
             jti: c.jti || null,
-            expiresAt: c.exp ? new Date(c.exp * 1000).toISOString() : new Date(Date.now() + ttl * 1000).toISOString(),
+            expiresAt: c.exp ? new Date(c.exp * 1000).toISOString() : new Date(Date.now() + life * 1000).toISOString(),
             env: envFor({ config, harness, token, provider, ownKey }),
         };
         require('./redact').remember(token);
         // The budget of the token: OpenVibe.AI holds the counter for it. A token with a budget that cannot be
         // registered is not handed out: a run that spends without a cap is a hole in the owner's money.
-        if (budget && (Number(budget.usd) > 0 || Number(budget.tokens) > 0)) await registerBudget(out.jti, budget, out.expiresAt, task);
+        if (admission && !(budget && Number(budget.usd) > 0)) {
+            throw Object.assign(new Error('an admitted run token needs a dollar budget'), { status: 503, code: 'run_token.unmetered' });
+        }
+        if (budget && (Number(budget.usd) > 0 || Number(budget.tokens) > 0)) {
+            const registered = await registerBudget(out.jti, budget, out.expiresAt, task, { admission });
+            if (admission) {
+                // Verified, not assumed: AI's answer names this token, this budget and the admission it enforces.
+                const doc = registered && typeof registered === 'object' ? registered : {};
+                if (doc.jti !== out.jti || Number(doc.budget_usd) !== Number(budget.usd) || doc.admission !== admission) {
+                    throw Object.assign(new Error(`OpenVibe.AI did not confirm ${admission} admission for this run budget`), { status: 503, code: 'run_token.unmetered' });
+                }
+                out.admission = doc.admission;
+            }
+        }
         await record({ subject, task, attempt, provider, jti: out.jti, expiresAt: out.expiresAt, budget });
         return out;
     }
@@ -161,7 +181,7 @@ function createRunTokens({ config, store = null, fetchImpl = globalThis.fetch, l
      * 12-12 (plan item 17): the budget names the task this token is an attempt of (task_ref codes:<task>), so the person's
      * Vibes cap at OpenVibe.AI counts the whole task, not each attempt on its own.
      */
-    async function registerBudget(jti, budget, expiresAt, task = null) {
+    async function registerBudget(jti, budget, expiresAt, task = null, { admission = null } = {}) {
         if (!jti) throw Object.assign(new Error('the run token has no id, so its budget cannot be registered'), { status: 503, code: 'run_token.budget_unavailable' });
         if (!tokens) throw Object.assign(new Error('Codes has no Network client secret, so it cannot register a run budget'), { status: 503, code: 'run_token.budget_unavailable' });
         const expires = expiresAt ? Math.floor(Date.parse(expiresAt) / 1000) : Math.floor(Date.now() / 1000) + ttl;
@@ -170,7 +190,7 @@ function createRunTokens({ config, store = null, fetchImpl = globalThis.fetch, l
             res = await fetchImpl(`${aiInternal(config)}/api/v1/run-budgets/${encodeURIComponent(jti)}`, {
                 method: 'PUT',
                 headers: { ...(await tokens.authHeaders()), Accept: 'application/json', 'Content-Type': 'application/json' },
-                body: JSON.stringify({ budget_usd: Number(budget.usd) > 0 ? Number(budget.usd) : null, budget_tokens: Number(budget.tokens) > 0 ? Math.round(Number(budget.tokens)) : null, expires_at: expires , ...(task && /^[A-Za-z0-9_.:-]{1,160}$/.test(String(task)) ? { task_ref: `codes:${task}` } : {}) }),
+                body: JSON.stringify({ budget_usd: Number(budget.usd) > 0 ? Number(budget.usd) : null, budget_tokens: Number(budget.tokens) > 0 ? Math.round(Number(budget.tokens)) : null, expires_at: expires , ...(task && /^[A-Za-z0-9_.:-]{1,160}$/.test(String(task)) ? { task_ref: `codes:${task}` } : {}), ...(admission ? { admission: String(admission) } : {}) }),
                 signal: AbortSignal.timeout(20_000),
             });
         } catch (e) {
@@ -180,10 +200,15 @@ function createRunTokens({ config, store = null, fetchImpl = globalThis.fetch, l
             const doc = await res.json().catch(() => null);
             throw Object.assign(new Error((doc && (doc.detail || doc.title)) || `OpenVibe.AI answered ${res.status}`), { status: 503, code: 'run_token.budget_unavailable' });
         }
-        return true;
+        // AI's answer: the budget as it is stored there (jti, budget, admission when AI enforces one).
+        return (await res.json().catch(() => null)) || {};
     }
 
-    /** What a run token has spent, per OpenVibe.AI (the counter of its jti): null when it cannot be read. */
+    /**
+     * What a run token has spent, per OpenVibe.AI (the counter of its jti): null when it cannot be read, or when the
+     * answer is about another jti. `registered` is false when AI holds no budget for the jti (it never had one, or the
+     * row is gone): then the zeros are not a reading, and a caller that bills by them must call it unknown.
+     */
     async function spend(jti) {
         if (!jti || !tokens) return null;
         try {
@@ -192,8 +217,10 @@ function createRunTokens({ config, store = null, fetchImpl = globalThis.fetch, l
             });
             if (!res.ok) return null;
             const doc = await res.json().catch(() => null);
-            if (!doc) return null;
+            if (!doc || (doc.jti != null && String(doc.jti) !== String(jti))) return null;
             return {
+                jti: String(jti),
+                registered: doc.budget_usd != null || doc.budget_tokens != null,
                 budget_usd: doc.budget_usd == null ? null : Number(doc.budget_usd),
                 budget_tokens: doc.budget_tokens == null ? null : Number(doc.budget_tokens),
                 spent_usd: Number(doc.spent_usd) || 0,

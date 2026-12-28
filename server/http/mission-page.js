@@ -12,11 +12,19 @@
  * It refreshes nothing (no Bot call, no Network call, no balance or other provider read): it shows what Codes already
  * stored for this person, and says how old it is. An agent counts as having room only on a fresh reading from an online
  * machine, and evidence that could not be read is never Ready.
- * Off unless CODES_MISSION_CONTROL is on: with it off, /mission is not found.
+ * Off unless CODES_MISSION_CONTROL is on: with it off, /mission is not found, the rail has no link to it, and
+ * GET /api/v1/me/mission is not found either.
+ *
+ *   GET /api/v1/me/mission   → the same status as JSON (createMissionApi below), for the SDK and openvibe.my: the
+ *                             person's own Network token as a Bearer, or this site's session
  */
+const { http } = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
 const { esc } = require('../render/html');
 const { windowFull } = require('../../engine/router');
+const { corsOpenVibe } = require('./openvibe-origins');
+
+const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const STALE_MS = 30 * 60 * 1000;
@@ -102,10 +110,87 @@ function verdictOf({ fleet, waiting, conductor }) {
     return { word: 'Ready', tone: 'ok', why: 'Your agents have room and nothing waits for you.' };
 }
 
+/** Everything the page and the API show, read once for one person, from what Codes stored: never a refresh. */
+async function missionOf({ store, approvals, fleet, usage }, subject, now) {
+    const [evidence, waiting, conductor, work, today] = await Promise.all([
+        fleetOf(fleet, subject, now),
+        approvals.waiting(subject).catch(() => null),
+        conductorOf(store.db, subject),
+        workOf(store.db, subject, now),
+        usage.daily(subject, { days: 1 }).then((x) => x.totals),
+    ]);
+    return { evidence, waiting, conductor, work, today, verdict: verdictOf({ fleet: evidence, waiting, conductor }) };
+}
+
+const VERDICT_STATE = { ok: 'ready', open: 'needs_you', bad: 'not_ready' };
+/** A stored time (epoch milliseconds, possibly as a string, or a timestamp) as ISO 8601, or null. */
+const isoOf = (v) => {
+    const ms = typeof v === 'number' ? v : /^\d{10,}$/.test(String(v)) ? Number(v) : v instanceof Date ? v.getTime() : Date.parse(String(v || ''));
+    return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null;
+};
+
+/**
+ * The same reading as JSON. What could not be read is `read: false` (never zero), so a caller cannot mistake unknown
+ * for ready. No machine name, node id, repository or prompt: counts, states and times only.
+ */
+function missionJson(m, { base, now }) {
+    const e = m.evidence;
+    const c = m.conductor;
+    return {
+        verdict: { state: VERDICT_STATE[m.verdict.tone] || 'not_ready', word: m.verdict.word, why: m.verdict.why },
+        agents: e.ok ? { read: true, total: e.agents, room: e.room, sign_in: e.signIn, unverified: e.unverified } : { read: false },
+        machines: e.ok
+            ? { read: true, total: e.machines, fresh: e.fresh, newest_report_at: isoOf(e.newest), oldest_report_at: isoOf(e.oldest), fresh_within_minutes: STALE_MS / 60000 }
+            : { read: false },
+        decisions: m.waiting == null ? { read: false } : { read: true, waiting: m.waiting },
+        orchestrator: c ? { id: c.id, state: c.state, outcome: c.outcome || null, created_at: isoOf(c.created_at), url: `${base}/tasks/${encodeURIComponent(c.id)}` } : null,
+        work: m.work,
+        last_24h: { runs: m.today.runs, attempts: m.today.attempts, minutes: m.today.minutes, tokens: m.today.tokens },
+        read_at: new Date(now).toISOString(),
+        url: `${base}/mission`,
+    };
+}
+
+/**
+ * GET /api/v1/me/mission (mounted only when CODES_MISSION_CONTROL is on). Only the person themselves: this site's
+ * session, or their own Network access token as a Bearer (openvibe.my, the SDK). A service, app, mod or node token is
+ * refused, with or without X-OV-Subject: nobody reads a person's status for them. CORS only for OpenVibe origins,
+ * never with credentials.
+ */
+function createMissionApi(ctx) {
+    const r = asyncRouter();
+    const { config, keys, store, actorLimits } = ctx;
+    const clock = typeof store.now === 'function' ? store.now : Date.now;
+    const problem = (req, res, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
+    const reads = actorLimits ? actorLimits.reads('codes.read') : (req, res, next) => next();
+    r.use(corsOpenVibe({ methods: 'GET, OPTIONS', paths: ['/me/mission'] }));
+
+    async function personOf(req) {
+        if (req.viewer && req.viewer.kind === 'user' && USER.test(String(req.viewer.subject || ''))) return req.viewer.subject;
+        const header = String(req.headers.authorization || '');
+        if (!header.startsWith('Bearer ') || !keys) return null;
+        if (!keys.loaded()) await keys.ensure();
+        const v = await keys.verifyUser(header.slice(7).trim(), { issuer: config.networkIssuer, audience: [config.oauth.sessionAudience, config.serviceAudience] });
+        if (!v.ok) return null;
+        const claims = v.claims || {};
+        if (claims.actor_type !== undefined || /^(svc|app|mod|node):/.test(String(claims.sub || ''))) return null;
+        return USER.test(String(claims.subject_id || '')) ? claims.subject_id : null;
+    }
+
+    r.get('/me/mission', reads, async (req, res) => {
+        res.set('Cache-Control', 'private, no-store');
+        const subject = await personOf(req);
+        if (!subject) return problem(req, res, 401, 'auth.required', 'sign in, or send your own OpenVibe token, to read your Mission Control');
+        const now = clock();
+        const base = String(config.baseUrl || '').replace(/\/+$/, '');
+        return res.json(missionJson(await missionOf(ctx, subject, now), { base, now }));
+    });
+    return r;
+}
+
 function createMissionPage(ctx, { page, wrap, header, pill, viewer, signIn, age, conductorState }) {
     const r = asyncRouter();
-    const { store, approvals, fleet, usage } = ctx;
-    const db = store.db;
+    const { store } = ctx;
     const clock = typeof store.now === 'function' ? store.now : Date.now;
     const ago = (v) => { const a = age(v); return a === '0m ago' ? 'just now' : a; };
 
@@ -114,14 +199,7 @@ function createMissionPage(ctx, { page, wrap, header, pill, viewer, signIn, age,
         if (!viewer(req)) return page(req, res, title, wrap(`${header(title)}${signIn(req)}`));
         const subject = req.viewer.subject;
         const now = clock();
-        const [evidence, waiting, conductor, work, today] = await Promise.all([
-            fleetOf(fleet, subject, now),
-            approvals.waiting(subject).catch(() => null),
-            conductorOf(db, subject),
-            workOf(db, subject, now),
-            usage.daily(subject, { days: 1 }).then((x) => x.totals),
-        ]);
-        const verdict = verdictOf({ fleet: evidence, waiting, conductor });
+        const { evidence, waiting, conductor, work, today, verdict } = await missionOf(ctx, subject, now);
 
         const row = (ok, label, note, word, tone, href) => `<li class="c4-row mc-row"><span class="c4-row-dot${ok === true ? ' c4-dot-ok' : ok === false ? ' c4-dot-bad' : ''}" aria-hidden="true"></span><span class="c4-row-label">${href ? `<a href="${href}">${esc(label)}</a>` : esc(label)}</span><span class="c4-row-note">${esc(note)}</span>${pill(word, tone)}</li>`;
         const agentsRow = () => {
@@ -161,4 +239,4 @@ function createMissionPage(ctx, { page, wrap, header, pill, viewer, signIn, age,
     return r;
 }
 
-module.exports = { createMissionPage, verdictOf, fleetOf, workOf, STALE_MS };
+module.exports = { createMissionPage, createMissionApi, missionOf, missionJson, verdictOf, fleetOf, workOf, STALE_MS };

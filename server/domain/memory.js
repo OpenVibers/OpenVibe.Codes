@@ -12,6 +12,7 @@
  *   patch(token, id, body)              text, kind, scope or status
  *   remove(token, id)                   one note, gone
  *   removeBySource(token, source)       everything from one source, gone
+ *   removeWhere(token, { source, scope }) everything from one source, one scope, or both (OpenVibe.AI #1007)
  *   profile(token, scope)               the summary of one scope
  *   reads(token, limit)                 who read the person's memory (never the text)
  *   split(token, id)                    undo a merge
@@ -20,6 +21,8 @@
  *   preview(token, { body, contentType }) parse an export into redacted candidates; nothing is kept
  *   commit(token, id, keep)             keep the ticked candidates, and drop the draft
  *   discard(token, id)                  throw the draft away
+ *   previewFile(token, document)        what a portable file would do to the store (new, same, conflict, skip);
+ *                                       nothing is written
  *
  * Every call carries the person's own Bearer token. A refusal from AI arrives as an error with its problem
  * code (memory.not_found, input.invalid, …) and its detail — never a note's text.
@@ -110,10 +113,36 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
         return { deleted: Number(doc.deleted) || 0 };
     }
 
+    /**
+     * What a delete took. A 2xx answer without its count may still have deleted: it is never read as "0 deleted".
+     */
+    function deletedOf(doc) {
+        if (!doc || typeof doc.deleted !== 'number' || !Number.isFinite(doc.deleted)) {
+            log.warn('[Codes] the memory store answered a delete without its count');
+            throw Object.assign(new Error('The memory store did not confirm the delete'), { status: 502, code: 'memory.unconfirmed' });
+        }
+        return { deleted: Number(doc.deleted), unlinked: Number(doc.unlinked) || 0 };
+    }
+
     /** Everything from one source, gone: the store's own "delete means gone". */
     async function removeBySource(token, source) {
         const doc = await call(token, 'DELETE', `${MEMORY_PATH}/items?source=${encodeURIComponent(source)}`);
-        return { deleted: Number(doc.deleted) || 0 };
+        // OpenVibe.AI #1007 keeps a note another source holds too, without this one: `unlinked` counts those.
+        return deletedOf(doc);
+    }
+
+    /**
+     * Everything from one source, one scope (`user` or `project:<slug>`), or both. A store before OpenVibe.AI #1007
+     * ignores `scope=` and would delete the source everywhere, so only a caller behind CODES_MEMORY_PRECISE_FILTERS
+     * uses this. Naming neither is refused here, before the store is called.
+     */
+    async function removeWhere(token, { source, scope } = {}) {
+        const query = new URLSearchParams();
+        if (source) query.set('source', String(source));
+        if (scope) query.set('scope', String(scope));
+        if (!query.toString()) throw Object.assign(new Error('Name a source, a scope or both'), { status: 422, code: 'input.invalid' });
+        const doc = await call(token, 'DELETE', `${MEMORY_PATH}/items?${query}`);
+        return deletedOf(doc);
     }
 
     /** The summary of one scope: the profile the store builds from the person's own notes. */
@@ -199,19 +228,41 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
         };
     }
 
-    /** The one portable file, decrypted for the person's own export. */
-    async function exportFile(token, scope) {
-        const query = scope ? `?scope=${encodeURIComponent(scope)}` : '';
-        return await call(token, 'GET', `${MEMORY_PATH}/export${query}`);
+    /** The one portable file, decrypted for the person's own export; `source` needs OpenVibe.AI #1007. */
+    async function exportFile(token, scope, source) {
+        const query = new URLSearchParams();
+        if (scope) query.set('scope', String(scope));
+        if (source) query.set('source', String(source));
+        const suffix = query.toString() ? `?${query}` : '';
+        return await call(token, 'GET', `${MEMORY_PATH}/export${suffix}`);
     }
 
-    /** Import the same document, under the person's own token. */
+    /**
+     * Import the same document, under the person's own token. A reviewed import carries `keep` (the ticked indexes),
+     * `file_hash` and `store_revision` from its preview beside the file; the store writes only the ticked items.
+     */
     async function importFile(token, document) {
         const doc = await call(token, 'POST', `${MEMORY_PATH}/import`, document);
+        // A 200 that is not the store's receipt (a proxy's page, an empty body) says nothing about what was written:
+        // it is not "0 imported".
+        if (typeof doc.imported !== 'number' || !Number.isFinite(doc.imported)) {
+            throw Object.assign(new Error('The memory store did not answer with a receipt'), { status: 503, code: 'memory.unavailable' });
+        }
         return {
             imported: Number(doc.imported) || 0, created: Number(doc.created) || 0,
             deduped: Number(doc.deduped) || 0, skipped: Number(doc.skipped) || 0,
+            left: Number(doc.left) || 0, conflicts: Number(doc.conflicts) || 0,
         };
+    }
+
+    /** What the portable file would do to the store, item by item, with the file's fingerprint. Writes nothing. */
+    async function previewFile(token, document) {
+        const doc = await call(token, 'POST', `${MEMORY_PATH}/import:preview`, document);
+        if (typeof doc.file_hash !== 'string' || !doc.file_hash || typeof doc.store_revision !== 'string'
+            || !doc.store_revision || !Array.isArray(doc.items)) {
+            throw Object.assign(new Error('The memory store did not answer with a preview'), { status: 503, code: 'memory.unavailable' });
+        }
+        return { file_hash: doc.file_hash, store_revision: doc.store_revision, counts: doc.counts || {}, items: doc.items };
     }
 
     /** The stores other people shared with this person: owner ids and access only, never a note. */
@@ -227,8 +278,8 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
         return { owner: doc.owner || owner, items: Array.isArray(doc.items) ? doc.items : [], count: Number(doc.count) || 0 };
     }
 
-    return { items, patch, remove, removeBySource, profile, reads, split, settle, providers, preview, commit, discard,
-        services, connect, disconnect, syncService, exportFile, importFile, shared, sharedStore };
+    return { items, patch, remove, removeBySource, removeWhere, profile, reads, split, settle, providers, preview, commit, discard,
+        services, connect, disconnect, syncService, exportFile, importFile, previewFile, shared, sharedStore };
 }
 
 module.exports = { createMemory, MEMORY_PATH };

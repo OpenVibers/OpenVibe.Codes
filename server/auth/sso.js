@@ -174,10 +174,10 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
      * The Dock token, verified exactly as Network's own Dock guard verifies it (signature against Network's keys,
      * the private `<network issuer>/dock` issuer, audience openvibe.network) and then its claim shape: no typed
      * token, no role or staff caps, client `companion`, a refresh family, and a canonical person. Only a token
-     * that names the scope `agent.view` is a reader; the rest is a 403, and anything that does not verify is a 401.
+     * that names the asked scope (`agent.view`, or `workbench` for the staff's notes) is let in; the rest is a 403, and anything that does not verify is a 401.
      * Codes cannot see Network's oauth_tokens table, so a revoked access token is refused by its expiry here.
      */
-    async function dockViewer(token) {
+    async function dockViewer(token, scope = DOCK_SCOPE) {
         if (!token) return { status: 401, code: 'auth.required' };
         const issuer = `${String(config.networkIssuer || config.networkUrl).replace(/\/+$/, '')}/dock`;
         const v = await keys.verifyUser(token, { issuer, audience: DOCK_AUDIENCE });
@@ -188,7 +188,7 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
             && DOCK_FAMILY_RE.test(String(claims.fam || '')) && DOCK_SUBJECT_RE.test(String(claims.subject_id || ''));
         if (!shaped) return { status: 401, code: 'auth.required' };
         const scopes = String(claims.scope || '').split(/\s+/).filter(Boolean);
-        if (!scopes.includes(DOCK_SCOPE)) return { status: 403, code: 'auth.scope', scopes };
+        if (!scopes.includes(scope)) return { status: 403, code: 'auth.scope', scopes };
         return { viewer: { ...viewerFrom(claims, token), dock: true }, token, scopes };
     }
 

@@ -134,6 +134,17 @@ const DEVICE = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2N1';
             assert.strictEqual(view.messages.at(-1).result.summary, 'Everything is in order.');
         });
 
+        await check('a finished turn is the machine\'s last job for Claude Code, though the attempt waits', async () => {
+            const row = await rowOf(taskId);
+            const last = await db.maybe('SELECT * FROM codes_machine_last_jobs WHERE subject = $1 AND agent = $2', [ada.subject, 'claude-code']);
+            assert.ok(last, 'the turn is recorded');
+            assert.strictEqual(last.machine, NODE);
+            assert.strictEqual(last.task_id, taskId);
+            assert.strictEqual(last.job_id, row.job_id, 'the latest turn’s job');
+            assert.strictEqual(last.state, 'done');
+            assert.strictEqual(new Date(last.finished_at).toISOString(), new Date(row.finished_at).toISOString());
+        });
+
         await check('a conductor is started only where its folder is: no such machine on Bot, away, or Bot itself away', async () => {
             const other = 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2N2';
             t.network.addNode(ada.subject, { principal: other, node_id: 'node_ada_desktop', name: 'ada-desktop', status: 'active', last_seen_at: new Date().toISOString() });

@@ -51,6 +51,8 @@ const BUDGETS = {
     'codes.skill.write': { minute: 20, hour: 300 },
     // Adding a skill to the sync is how the Link is set up; the first run adds several, then almost never.
     'codes.skill.assign': { minute: 30, hour: 600 },
+    // The task bridge (plan new 268): a worker with 6 leases claims, reports progress and submits; never a flood.
+    'codes.bridge.write': { minute: 60, hour: 1200 },
 };
 
 /**

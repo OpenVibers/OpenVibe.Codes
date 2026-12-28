@@ -29,6 +29,14 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
                 assert.equal((await off.get('/mission', { as: ada })).status, 404);
                 assert.equal((await off.get('/mission')).status, 404);
             });
+            await check('off by default: no Mission Control in the rail, and /api/v1/me/mission is not found', async () => {
+                const rail = await off.get('/usage', { as: ada });
+                assert.equal(rail.status, 200);
+                assert.match(rail.text, /href="\/usage"/, 'the rail is on the page');
+                assert.doesNotMatch(rail.text, /href="\/mission"|Mission Control/);
+                assert.equal((await off.get('/api/v1/me/mission', { bearer: off.network.userToken(ada) })).status, 404);
+                assert.equal((await off.get('/api/v1/me/mission', { as: ada })).status, 404);
+            });
         } finally { await off.close(); }
     }
 
@@ -41,6 +49,7 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
     const cy = t.network.addUser('cy');
     const dee = t.network.addUser('dee');
     const db = t.ctx.store.db;
+    const mission = (o) => t.get('/api/v1/me/mission', o);
     const verdict = (body) => (/<h2 id="mc-verdict-h">([^<]*)<\/h2>/.exec(body) || [])[1];
     // Swap a method of a shared domain object for one check, and put it back whatever happens.
     const swapped = async (obj, methods, fn) => {
@@ -56,6 +65,25 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
             assert.doesNotMatch(r.text, /Work now|Last 24 hours/);
             assert.match(r.text, /<meta name="robots" content="noindex, nofollow"/);
             assert.match((await t.get('/robots.txt')).text, /Disallow: \/mission\n/);
+        });
+
+        await check('the rail: a Mission Control link on every signed-in page, marked on its own page', async () => {
+            const rail = await t.get('/usage', { as: ada });
+            assert.match(rail.text, /<a[^>]*href="\/mission"[^>]*>[\s\S]{0,600}?Mission Control/);
+            const own = await t.get('/mission', { as: ada });
+            assert.match(own.text, /<a[^>]*href="\/mission"[^>]*aria-current="page"|<a[^>]*aria-current="page"[^>]*href="\/mission"/);
+        });
+
+        await check('api: only the person: a guest, a bad token and a service acting for them are refused', async () => {
+            const guest = await mission({});
+            assert.equal(guest.status, 401);
+            assert.equal(guest.json().code, 'auth.required');
+            assert.equal(guest.headers.get('cache-control'), 'private, no-store');
+            assert.equal((await mission({ bearer: 'not.a.token' })).status, 401);
+            const svc = t.network.mintService('svc:actor', 'openvibe.codes', ['codes.task.read', 'codes.task.start']);
+            const r = await mission({ headers: { authorization: `Bearer ${svc}`, 'x-ov-subject': ada.subject } });
+            assert.equal(r.status, 401, 'nobody reads a person\'s status for them');
+            assert.doesNotMatch(r.text, /verdict/);
         });
 
         await check('stored-only: a cold load reads only the person\'s stored rows: no balance, no Bot, no provider read', async () => {
@@ -82,6 +110,10 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
             assert.match(r.text, /<h2 id="mc-verdict-h">Not ready<\/h2>/);
             assert.match(r.text, /No machine has reported its agents yet/);
             assert.match(r.text, /Not set up yet/);
+            const j = (await mission({ as: ada })).json();
+            assert.equal(j.verdict.state, 'not_ready');
+            assert.deepEqual(j.agents, { read: true, total: 0, room: 0, sign_in: 0, unverified: 0 });
+            assert.equal(j.orchestrator, null);
         });
 
         const now = Date.now();
@@ -123,12 +155,43 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
             assert.doesNotMatch(body, /<form|method="post"|[?&]t=/, 'read-only, and no token in any link');
         });
 
+        await check('api: the same status as JSON, from openvibe.my with the person\'s own token', async () => {
+            const r = await mission({ bearer: t.network.userToken(ada), headers: { origin: 'https://openvibe.my' } });
+            assert.equal(r.status, 200, r.text.slice(0, 300));
+            assert.equal(r.headers.get('access-control-allow-origin'), 'https://openvibe.my');
+            assert.equal(r.headers.get('access-control-allow-credentials'), null);
+            assert.equal(r.headers.get('cache-control'), 'private, no-store');
+            const j = r.json();
+            assert.equal(j.verdict.state, 'needs_you');
+            assert.equal(j.verdict.word, 'Needs you');
+            assert.deepEqual(j.agents, { read: true, total: 2, room: 1, sign_in: 1, unverified: 0 });
+            assert.equal(j.machines.total, 1);
+            assert.equal(j.machines.fresh, 1);
+            assert.ok(Date.now() - Date.parse(j.machines.newest_report_at) < 120_000);
+            assert.deepEqual(j.decisions, { read: true, waiting: 1 });
+            assert.equal(j.orchestrator.id, CONDUCTOR);
+            assert.equal(j.orchestrator.state, 'succeeded');
+            assert.match(j.orchestrator.url, new RegExp(`/tasks/${CONDUCTOR}$`));
+            assert.equal(Date.parse(j.orchestrator.created_at), now - 60_000);
+            assert.deepEqual(j.work, { running: 1, queued: 0, done: 0, failed: 1 });
+            assert.deepEqual(j.last_24h, { runs: 1, attempts: 1, minutes: 15, tokens: 4321 });
+            assert.match(j.url, /\/mission$/);
+            assert.doesNotMatch(r.text, /ada-laptop|lnk_ada|dev_ada|OpenVibe\.Codes|git push/, 'counts and states, no machine, repository or command');
+            const pre = await t.get('/api/v1/me/mission', { method: 'OPTIONS', headers: { origin: 'https://openvibe.my' } });
+            assert.equal(pre.status, 204);
+            assert.match(pre.headers.get('access-control-allow-methods'), /GET/);
+            const elsewhere = await mission({ bearer: t.network.userToken(ada), headers: { origin: 'https://evil.example' } });
+            assert.equal(elsewhere.headers.get('access-control-allow-origin'), null, 'only OpenVibe origins may read it');
+            assert.deepEqual((await mission({ as: ada })).json().work, j.work, 'the session reads the same');
+        });
+
         await check('the decision answered: Ready', async () => {
             await db.exec('UPDATE codes_approvals SET decision = \'allow\', decided_at = now()');
             await db.exec('DELETE FROM codes_machine_fleet WHERE agent = \'opencode\'');
             const body = main((await t.get('/mission', { as: ada })).text);
             assert.match(body, /<h2 id="mc-verdict-h">Ready<\/h2>/);
             assert.match(body, /Nothing waits for you/);
+            assert.equal((await mission({ bearer: t.network.userToken(ada) })).json().verdict.state, 'ready');
         });
 
         await check('fresh-mixed-unknown: only a fresh, online reading counts as room, and unknown evidence is never Ready', async () => {
@@ -171,6 +234,9 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
             assert.equal(verdict(body), 'Not ready');
             assert.match(body, /Codes could not read your decisions/);
             assert.doesNotMatch(body, /Nothing waits for you/);
+            const noDecisions = await swapped(t.ctx.approvals, { inbox: broken, waiting: broken }, async () => (await mission({ as: cy })).json());
+            assert.deepEqual(noDecisions.decisions, { read: false }, 'unknown is not zero');
+            assert.equal(noDecisions.verdict.state, 'not_ready');
 
             // What the machines reported cannot be read: not Ready, and not "nothing reported".
             await swapped(t.ctx.fleet, { latest: broken, agents: broken, byHarness: broken }, async () => {
@@ -178,6 +244,10 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
             });
             assert.equal(verdict(body), 'Not ready');
             assert.match(body, /Codes could not read what your machines reported/);
+            const noFleet = await swapped(t.ctx.fleet, { latest: broken, agents: broken, byHarness: broken }, async () => (await mission({ as: cy })).json());
+            assert.deepEqual(noFleet.agents, { read: false });
+            assert.deepEqual(noFleet.machines, { read: false });
+            assert.equal(noFleet.verdict.state, 'not_ready');
         });
 
         await check('work-and-approval-counts: a placed job is getting ready, a finish counts by when it finished, and every decision counts', async () => {
@@ -214,6 +284,10 @@ const main = (html) => (/<main class="c4-main">([\s\S]*?)<\/main>/.exec(html) ||
             assert.match(body, /<h2 id="mc-verdict-h">Not ready<\/h2>/);
             assert.match(body, /<dt>Running<\/dt><dd>0<\/dd>/);
             assert.doesNotMatch(body, new RegExp(CONDUCTOR));
+            const j = (await mission({ bearer: t.network.userToken(bo) })).json();
+            assert.equal(j.orchestrator, null);
+            assert.deepEqual(j.work, { running: 0, queued: 0, done: 0, failed: 0 });
+            assert.doesNotMatch(JSON.stringify(j), new RegExp(CONDUCTOR));
         });
 
         await check('stored-only, after every load: still no balance read', async () => {

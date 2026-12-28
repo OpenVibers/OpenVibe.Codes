@@ -30,7 +30,7 @@ const CHECK = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><pa
 
 function createSetupRoutes(ctx, kit) {
     const { page, wrap, pill, flash, sameOrigin, viewer, form, signIn, note, machinesOf, computeOf, usageMeter, SAFETY_OPTIONS = [], YOUR_AI, PROVIDER_NAMES = {} } = kit;
-    const { store, fleet, harnesses, connections, sso, forge, userSettings, homes } = ctx;
+    const { store, fleet, harnesses, connections, sso, forge, userSettings, homes, freeMinutes } = ctx;
     const db = store.db;
     const r = asyncRouter();
 
@@ -57,7 +57,8 @@ function createSetupRoutes(ctx, kit) {
         const settings = await userSettings.get(subject);
         const saved = !!(await db.maybe('SELECT 1 AS one FROM codes_user_settings WHERE subject = $1', [subject]));
         const home = homes ? await homes.get(subject).catch(() => null) : null;
-        return { machines: machineList, compute, rows, fleetProblem, keys, git, settings, saved, home };
+        const free = freeMinutes ? await freeMinutes.policy(subject).catch(() => null) : null;
+        return { machines: machineList, compute, rows, fleetProblem, keys, git, settings, saved, home, free };
     }
 
     function stepsOf(d) {
@@ -87,11 +88,14 @@ function createSetupRoutes(ctx, kit) {
         const sources = d.compute.sources || [];
         const sourceRows = sources.map((s) => `<li class="c4-row c4-row-flat"><span class="c4-row-dot${s.status === 'ready' ? ' c4-dot-ok' : ''}" aria-hidden="true"></span><span class="c4-row-label">${esc(s.name)}</span><span class="c4-row-note">${s.status === 'ready' ? 'Ready' : s.status === 'coming_soon' ? 'Coming soon' : 'Unavailable'}${s.price && s.price.amount_usd != null ? ` · $${esc(s.price.amount_usd)}/${esc(s.price.unit)}` : ''}${s.reason ? ` · ${esc(s.reason)}` : ''}</span></li>`).join('');
         const problem = d.machines.ok === false && d.machines.problem ? note(esc(d.machines.problem.detail || 'Your machines could not be read.'), 'bad') : '';
+        // The daily free minutes on shared nodes, from the same policy GET /api/v1/me/free-minutes answers (plan new 269).
+        const f = d.free && d.free.enforced ? d.free : null;
+        const freeRow = f ? `<li class="c4-row c4-row-flat" id="free-minutes"><span class="c4-row-dot${f.left_minutes > 0 ? ' c4-dot-ok' : ' c4-dot-bad'}" aria-hidden="true"></span><span class="c4-row-label">Free time on shared nodes</span><span class="c4-row-note">${esc(f.used_minutes)} of ${esc(f.daily_minutes)} minute${f.daily_minutes === 1 ? '' : 's'} used today · resets ${esc(String(f.resets_at).slice(11, 16))} UTC · your own machine is not counted</span>${f.left_minutes > 0 ? pill(`${f.left_minutes} min left`, 'ok') : pill('Used up today', 'bad')}</li>` : '';
         const how = `<ol class="c4-setup-how">
 <li><b>Get a one-time code</b> on <a href="https://openvibe.my/#machines" rel="noopener">openvibe.my</a>. It lasts ten minutes.</li>
 <li><b>Run the installer on that computer</b> and give it the code:${command('curl -fsSL https://openvibe.link/install | sh -s -- --worker', 'On the machine')}</li>
 <li><b>It pairs itself</b> and shows up here as Online. It runs your work and nobody else's.</li></ol>`;
-        return `${problem}${d.compute.ok === false && d.compute.problem ? note(esc(d.compute.problem.detail), 'bad') : ''}<p class="c4-hint">Choose a place for your work. Link checks readiness before a task can start. Rentals need a live price and a spending limit.</p>${sourceRows ? `<ul class="c4-rows">${sourceRows}</ul>` : ''}${how}
+        return `${problem}${d.compute.ok === false && d.compute.problem ? note(esc(d.compute.problem.detail), 'bad') : ''}<p class="c4-hint">Choose a place for your work. Link checks readiness before a task can start. Rentals need a live price and a spending limit.</p>${sourceRows || freeRow ? `<ul class="c4-rows">${sourceRows}${freeRow}</ul>` : ''}${how}
 <div class="c4-setup-actions"><a class="c4-button${list.length ? ' c4-button-light' : ''}" href="https://openvibe.my/#machines">${list.length ? 'Manage machines' : 'I have a code'}</a><a class="c4-opill" href="/setup#step-machine">Check again</a></div>`;
     }
 

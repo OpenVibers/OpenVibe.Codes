@@ -91,7 +91,7 @@
 
     function follow(section) {
         var log = section.querySelector('[data-log]');
-        var pill = document.querySelector('[data-state]');
+        var pill = document.querySelector('.run-pill[data-state]');
         var buffer = '';
         if (!log || !window.EventSource) return;
         var view = null;
@@ -100,7 +100,7 @@
             log.parentNode.replaceChild(host, log);
             view = window.OpenVibeAgentSession.mount(host, { title: section.getAttribute('data-title') || 'Task', status: 'queued', empty: 'Waiting for your machine to take the task…' });
             log = null;
-            agentRun(section, host, view);
+            agentRun(section, host, { destroy: function () { view.destroy(); } });
         }
         var source = new EventSource(section.getAttribute('data-events'));
         source.addEventListener('output', function (e) {
@@ -128,16 +128,32 @@
         var lastState = section.getAttribute('data-state') || 'queued';
         source.addEventListener('end', function () {
             source.close();
+            settle(section, function (state) {
+                lastState = state;
+                if (view && section.dataset.agentUi !== '1') view.status(state, LABEL[state] || state);
+            });
             // Switch from live streaming to replay without a full reload: the session lines are read back from
             // /run/tasks/:id/session.json and pushed into the same agent-session view.
             if (view && window.fetch && section.dataset.agentUi !== '1') {
-                var sessionUrl = section.getAttribute('data-events').replace('/events', '/session.json') + '?after=0';
-                fetch(sessionUrl, { credentials: 'same-origin' })
+                var sessionBase = section.getAttribute('data-events').replace('/events', '/session.json');
+                fetch(sessionBase + '?after=0', { credentials: 'same-origin' })
                     .then(function (r) { return r.json(); })
                     .then(function (data) {
                         if (!data || !Array.isArray(data.lines)) return;
-                        view.pushAll(data.lines.map(function (l) { return l.body; }));
+                        var lines = data.lines.map(function (l) { return l.body; });
+                        view.pushAll(lines);
                         view.status(lastState, LABEL[lastState] || lastState);
+                        // A busy picture can sit on any page (500 lines each): the rest of the session is read before
+                        // looking for one, so a picture past the first page still comes back.
+                        var rest = data.has_more && data.next_after > 0
+                            ? readSession(sessionBase, data.next_after, [], SESSION_PAGES - 1).catch(function () { return null; })
+                            : Promise.resolve([]);
+                        return rest.then(function (more) {
+                            whenPicturesFree(section, lines.concat(more || []), function (fresh) {
+                                view.destroy();
+                                view = mountLines(host, section, lastState, fresh);
+                            });
+                        });
                     })
                     .catch(function () { /* leave the streamed lines as they are */ });
             }
@@ -147,6 +163,129 @@
             // reloaded, not too often while the stream stays away.
             if (source.readyState === 2) setTimeout(function () { window.location.reload(); }, 15000);
         };
+    }
+
+    /**
+     * The job's end is only a cue: Codes writes how the task ended after the job's stream closes (server/http/run.js
+     * reads the result then), and a hand-over starts another job. So the task's own page is read again, as its viewer
+     * (the same check as the page), and this page follows it: the state pill, the timeline with how it ended, and
+     * Cancel only while the server still draws it. A task the server still has live is read again (0.4 s, 0.9 s, then
+     * twice as long each time) and then the page is drawn again, which joins the stream of whatever job runs now; a
+     * newer attempt running (a hand-over) draws the page again at once. One read at a time; nothing lands on a page
+     * that is gone.
+     */
+    function settle(section, onState) {
+        var events = section.getAttribute('data-events') || '';
+        var url = events.replace(/\/events$/, '');
+        if (!url || url === events || !window.fetch || !window.DOMParser) return;
+        var gone = function () { return section.isConnected === false; };
+        var attemptsOf = function (doc) {
+            var t = doc.querySelector('[data-timeline]');
+            return t ? Number(t.getAttribute('data-attempts')) || 0 : 0;
+        };
+        var read = function (wait) {
+            if (gone()) return;
+            fetch(url, { headers: { Accept: 'text/html' }, credentials: 'same-origin' })
+                .then(function (r) { return r.ok ? r.text() : ''; })
+                .then(function (text) {
+                    if (gone()) return;
+                    if (!text) { window.location.reload(); return; }
+                    var doc = new window.DOMParser().parseFromString(text, 'text/html');
+                    var freshPill = doc.querySelector('.run-pill[data-state]');
+                    var pill = document.querySelector('.run-pill[data-state]');
+                    if (!freshPill) { window.location.reload(); return; }
+                    if (doc.querySelector('[data-events]')) {
+                        if (attemptsOf(doc) > attemptsOf(document)) { window.location.reload(); return; }
+                        if (wait > 8000) window.location.reload(); else setTimeout(function () { read(wait * 2); }, wait);
+                        return;
+                    }
+                    if (pill) { pill.className = freshPill.className; pill.textContent = freshPill.textContent; }
+                    var timeline = document.querySelector('[data-timeline]');
+                    var freshTimeline = doc.querySelector('[data-timeline]');
+                    if (timeline && freshTimeline) timeline.innerHTML = freshTimeline.innerHTML;
+                    // A finished task has nothing left to cancel: the server's page has no Cancel, and neither has this one.
+                    document.querySelectorAll('form[action$="/cancel"]').forEach(function (f) {
+                        if (!doc.querySelector('form[action="' + f.getAttribute('action') + '"]')) f.hidden = true;
+                    });
+                    var state = (/run-pill-([a-z]+)/.exec(freshPill.className) || [])[1];
+                    if (state && LABEL[state]) onState(state);
+                })
+                .catch(function () { if (!gone()) window.location.reload(); });
+        };
+        setTimeout(function () { read(900); }, 400);
+    }
+
+    /** A finished session's lines, drawn in a new view. */
+    function mountLines(host, section, state, lines) {
+        var view = window.OpenVibeAgentSession.mount(host, { title: section.getAttribute('data-title') || 'Task', status: 'running', follow: false });
+        view.pushAll(lines);
+        view.status(state, LABEL[state] || state);
+        return view;
+    }
+
+    /**
+     * A picture Media was too busy to sign comes back with `busy: true`, `retry_after` (seconds) and no URL, and the
+     * view leaves it out. Once Media's wait has passed, session.json is read again and, when a picture has come back,
+     * the session is drawn again: the picture shows without a reload. At most BUSY_TRIES reads, each 1 to 60 s apart.
+     */
+    var BUSY_TRIES = 3;
+    var SESSION_PAGES = 20;
+    function busyPictures(lines) {
+        var n = 0, wait = 0;
+        (lines || []).forEach(function (l) {
+            (l && Array.isArray(l.attachments) ? l.attachments : []).forEach(function (a) {
+                if (!a || !a.busy || a.url) return;
+                n++;
+                wait = Math.max(wait, Math.min(60, Math.max(1, Math.ceil(Number(a.retry_after)) || 5)));
+            });
+        });
+        return { n: n, wait: wait };
+    }
+
+    /**
+     * Whether a picture that was busy has come back signed. A session read back with fewer busy pictures is not enough:
+     * one whose lines were deleted meanwhile (retention) has none, and drawing it would empty the page.
+     */
+    function cameBack(before, fresh) {
+        var busy = Object.create(null);
+        (before || []).forEach(function (l) {
+            (l && Array.isArray(l.attachments) ? l.attachments : []).forEach(function (a) { if (a && a.busy && !a.url && a.media) busy[a.media] = true; });
+        });
+        return (fresh || []).some(function (l) {
+            return (l && Array.isArray(l.attachments) ? l.attachments : []).some(function (a) { return a && a.url && !a.busy && busy[a.media] === true; });
+        });
+    }
+
+    /**
+     * Every line of the session, page by page (500 lines a page), as the page drew them: session.json also carries
+     * the stream's state and end lines, which the page leaves out (linesForRow). A session not read whole within
+     * SESSION_PAGES pages, or one whose pages stop moving on, is null: a part of it is never drawn in place of it all.
+     */
+    function readSession(url, after, into, pages) {
+        return fetch(url + '?after=' + after, { credentials: 'same-origin' })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (data) {
+                if (!data || !Array.isArray(data.lines)) return null;
+                data.lines.forEach(function (l) { if (l && l.kind !== 'state' && l.kind !== 'end') into.push(l.body); });
+                if (!data.has_more) return into;
+                if (pages > 1 && data.next_after > after) return readSession(url, data.next_after, into, pages - 1);
+                return null;
+            });
+    }
+
+    function whenPicturesFree(section, lines, redraw, tries) {
+        tries = tries || 0;
+        var busy = busyPictures(lines);
+        var id = (section.getAttribute('data-run-id') || '').trim();
+        if (!busy.n || !id || !window.fetch || tries >= BUSY_TRIES) return;
+        setTimeout(function () {
+            if (section.isConnected === false || section.dataset.agentUi === '1') return;
+            readSession('/run/tasks/' + encodeURIComponent(id) + '/session.json', 0, [], SESSION_PAGES).then(function (fresh) {
+                if (!fresh || section.dataset.agentUi === '1') return;
+                if (cameBack(lines, fresh)) redraw(fresh);
+                whenPicturesFree(section, fresh, redraw, tries + 1);
+            }).catch(function () { /* the session stays as it is */ });
+        }, busy.wait * 1000);
     }
 
     function colour(pre) {
@@ -170,10 +309,13 @@
         var lines;
         try { lines = JSON.parse(data.textContent); } catch (err) { section.hidden = true; return; }
         var state = section.getAttribute('data-state');
-        var view = window.OpenVibeAgentSession.mount(into, { title: section.getAttribute('data-title') || 'Task', status: 'running', follow: false });
-        view.pushAll(lines);
-        view.status(state, LABEL[state]);
-        agentRun(section, into, view);
+        var view = mountLines(into, section, state, lines);
+        whenPicturesFree(section, lines, function (fresh) {
+            view.destroy();
+            view = mountLines(into, section, state, fresh);
+        });
+        // The AG-UI view replaces whichever session view is on the page by then.
+        agentRun(section, into, { destroy: function () { view.destroy(); } });
     }
 
     document.querySelectorAll('[data-events]').forEach(follow);

@@ -93,6 +93,53 @@ const DAY = 86_400_000;
             assert.deepStrictEqual(times, [...times].sort().reverse(), 'newest updated_at first');
         });
 
+        await check('only a task stopped by a merge conflict has conflict state in the Action Center', async () => {
+            const owner = t.network.addUser('fixture');
+            const gitStop = 'CONFLICT (content): Merge conflict in fixture.js\nAutomatic merge failed; fix conflicts and then commit the result.';
+            // A nonzero Run job reports code/detail as row.error (run-tasks.errorOf). The Codes CLI
+            // also returns exit 0 with ok:false when it handed Run a failed harness result.
+            const cases = [
+                [{ state: 'failed', error: 'run.job.failed: Merge conflict' }, 'conflict', 'failed'],
+                [{ state: 'failed', error: 'CONFLICT (content): Merge conflict in fixture.js' }, 'conflict', 'failed'],
+                // Git names the conflict kind in the parentheses; add/add is the same stop as content.
+                [{ state: 'failed', error: 'CONFLICT (add/add): Merge conflict in fixture.js' }, 'conflict', 'failed'],
+                [{ state: 'succeeded', outcome: 'unfinished', result: { ok: false, summary: gitStop } }, 'conflict', 'failed'],
+                [{ state: 'succeeded', outcome: 'done', result: { ok: false, summary: gitStop } }, 'succeeded', 'done'],
+                [{ state: 'succeeded', outcome: 'stopped', result: { ok: false, summary: gitStop } }, 'succeeded', 'done'],
+                [{ state: 'succeeded', result: { ok: false, error: 'Merge conflict' } }, 'conflict', 'failed'],
+                [{ state: 'succeeded', result: { ok: false, error: 'CONFLICT (add/add): Merge conflict in fixture.js' } }, 'conflict', 'failed'],
+                [{ state: 'failed', error: 'CONFLICT (modify/delete): fixture.js deleted in HEAD and modified in topic.' }, 'conflict', 'failed'],
+                [{ state: 'failed', error: 'CONFLICT (add/add): Merge conflict in fixture.js\nCONFLICT (content): Merge conflict in other.js' }, 'conflict', 'failed'],
+                [{ state: 'failed', error: 'CONFLICT (add/add): Merge conflict in fixture.js\ndisk full' }, 'failed', 'failed'],
+                [{ state: 'failed', error: 'CONFLICT (add/add) Merge conflict in fixture.js' }, 'failed', 'failed'],
+                [{ state: 'succeeded', result: { ok: true, summary: gitStop } }, 'succeeded', 'done'],
+                [{ state: 'succeeded', result: { summary: gitStop } }, 'succeeded', 'done'],
+                [{ state: 'failed', error: 'run.job.failed: No merge conflict', result: { ok: false, summary: gitStop } }, 'failed', 'failed'],
+                [{ state: 'succeeded', result: { ok: false, error: 'disk full', summary: gitStop } }, 'succeeded', 'done'],
+                [{ state: 'failed', error: 'run.idempotency.conflict', prompt: 'Fix a merge conflict' }, 'failed', 'failed'],
+                [{ state: 'failed', result: { ok: false, summary: gitStop } }, 'failed', 'failed'],
+                [{ state: 'running', result: { ok: false, summary: gitStop } }, 'running', 'running'],
+                [{ state: 'cancelled', error: gitStop }, 'cancelled', 'failed'],
+                [{ state: 'expired', error: gitStop }, 'expired', 'failed'],
+            ];
+            const ids = [];
+            for (const [row] of cases) {
+                const id = await addTask({ ...row, subject: owner.subject });
+                if (row.outcome) await db.query('UPDATE run_tasks SET outcome = $1 WHERE id = $2', [row.outcome, id]);
+                ids.push(id);
+            }
+            const res = await t.get(`/api/v1/actions?subject=${owner.subject}`, { headers: { Authorization: `Bearer ${reader}` } });
+            assert.strictEqual(res.status, 200);
+            const body = res.json();
+            assert.ok(validate('common.action-list-result@1', body).valid);
+            const byId = new Map(body.items.map((item) => [item.id, item]));
+            for (const [i, [row, state, bucket]] of cases.entries()) {
+                const item = byId.get(ids[i]);
+                assert.deepStrictEqual([item.state, item.bucket, item.actions], [state, bucket, bucket === 'running' ? ['open', 'cancel'] : ['open']], JSON.stringify(row));
+            }
+            assert.strictEqual((await db.one('SELECT state FROM run_tasks WHERE id = $1', [ids[0]])).state, 'failed', 'feed projection does not change the task');
+        });
+
         await check('at most 50 items, newest first', async () => {
             const mara = t.network.addUser('mara');
             const newest = ids.newId('task');
