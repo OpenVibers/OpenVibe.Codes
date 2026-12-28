@@ -21,3 +21,8 @@
 .wb-write { display: grid; gap: .5rem; justify-items: start; margin: 1rem 0; } .wb-write label { font-weight: 650; }
 .wb-history { margin-top: 1.6rem; color: var(--text-secondary); font-size: .88rem; } .wb-history summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
 .wb-person { flex: 1; min-width: 0; display: grid; gap: .15rem; padding: .7rem 0 .7rem .9rem; } .wb-notes form { flex: none; }
+.wb-likely { overflow-wrap: anywhere; } .wb-likely code { font-size: .8rem; }
+.wb-found { display: grid; gap: .5rem; margin: 0; padding: 0; list-style: none; }
+.wb-found li { display: grid; gap: .15rem; padding: .3rem .8rem; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-card); }
+.wb-found a { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; min-height: 44px; color: inherit; overflow-wrap: anywhere; }
+.wb-found code { font-size: .82rem; overflow-wrap: anywhere; } .wb-found small { padding-bottom: .4rem; color: var(--text-secondary); overflow-wrap: anywhere; }
