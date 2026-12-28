@@ -53,14 +53,15 @@ function setup() {
     return { root, dumps, env, store, link: path.join(root, 'tools', 'bin', 'claude') };
 }
 
-// A /proc of one process, with the given program, folder and command line.
-function fakeProc(root, { exe, cwd, cmdline }) {
+// A /proc of one process, with the given program, folder, command line and (when given) environment.
+function fakeProc(root, { exe, cwd, cmdline, environ }) {
     const dir = path.join(root, 'proc', '4242');
     fs.mkdirSync(dir, { recursive: true });
     if (exe) fs.symlinkSync(exe, path.join(dir, 'exe'));
     if (cwd) fs.symlinkSync(cwd, path.join(dir, 'cwd'));
     fs.writeFileSync(path.join(dir, 'cmdline'), `${(cmdline || []).join('\0')}\0`);
     fs.writeFileSync(path.join(dir, 'maps'), '7f00-7f01 r-xp 00000000 fd:01 1 /usr/lib/libc.so.6\n');
+    if (environ) fs.writeFileSync(path.join(dir, 'environ'), `${Object.entries(environ).map(([k, v]) => `${k}=${v}`).join('\0')}\0`);
     return path.join(root, 'proc');
 }
 
@@ -165,6 +166,69 @@ function fakeProc(root, { exe, cwd, cmdline }) {
         const fromCopy = provision.prune(env, { procRoot: at({ exe: '/sandbox/codes/tools/versions/@anthropic-ai+claude-code/1.0.0/bin/claude', cwd: '/sandbox/work' }) });
         assert.deepEqual([fromCopy.agents[0].removed, fromCopy.agents[0].kept.map((k) => k.version)], [['1.10.0'], ['1.0.0']], 'a program in the sandbox\'s 1.0.0 keeps 1.0.0');
         assert.deepEqual(fs.readdirSync(store).sort(), ['1.0.0', '1.9.0']);
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    await check('a job that renamed itself (Claude Code sets process.title) keeps the version it started on', async () => {
+        const { root, env, store, link } = setup();
+        const row = (r) => r.agents.find((a) => a.id === 'claude-code');
+        const stop = async (child) => { child.kill('SIGKILL'); await new Promise((resolve) => child.once('exit', resolve)); };
+        // The real /proc entries of this test's own processes only, so nothing else running on the machine decides.
+        const only = (...pids) => {
+            const at = path.join(root, `proc-${pids.join('-')}`);
+            fs.mkdirSync(at, { recursive: true });
+            fs.symlinkSync('/proc/self', path.join(at, 'self'));
+            for (const pid of pids) fs.symlinkSync(`/proc/${pid}`, path.join(at, String(pid)));
+            return at;
+        };
+        assert.equal(provision.upgrade('claude-code', env, { to: '1.0.0' }).ok, true);
+        // 1.0.0 as Claude Code's cli.js behaves: node, then process.title = "claude", which overwrites /proc/<pid>/cmdline.
+        fs.writeFileSync(path.join(store, '1.0.0', 'bin', 'claude'), `#!${process.execPath}\n`
+            + 'if (process.argv[2] === \'--version\') { console.log(\'1.0.0 (Claude Code)\'); process.exit(0); }\n'
+            + 'process.title = \'claude\';\nprocess.stdout.write(\'ready\\n\');\nsetInterval(() => {}, 1000);\n', { mode: 0o755 });
+        // As the adapter starts it: `claude` found on PATH, tools/bin first, in the job's own folder.
+        const job = spawn('claude', ['-p', 'fix it'], { env, cwd: root, stdio: ['ignore', 'pipe', 'ignore'] });
+        try {
+            await new Promise((resolve, reject) => { job.stdout.once('data', resolve); job.once('error', reject); });
+            const shown = fs.readFileSync(`/proc/${job.pid}/cmdline`, 'utf8');
+            assert.ok(!shown.includes(link) && !shown.includes(store), `the job no longer shows the link or the copy it runs: ${JSON.stringify(shown)}`);
+            assert.equal(provision.upgrade('claude-code', env, { to: '1.9.0' }).ok, true);
+            const r = row(provision.prune(env, { procRoot: only(job.pid) }));
+            assert.deepEqual([r.removed, r.kept.map((k) => k.version)], [[], ['1.10.0', '1.0.0']]);
+            assert.match(r.kept[1].why, new RegExp(`started through claude is still running \\(pid ${job.pid}\\)`));
+            assert.ok(fs.existsSync(path.join(store, '1.0.0', 'bin', 'claude')), 'the copy the job runs is still there');
+        } finally { await stop(job); }
+        // A process that names its program, with tools/bin on its PATH too (a login shell, -sleep here), is no job.
+        const shell = spawn('sleep', ['30'], { argv0: '-sleep', env, cwd: root, stdio: 'ignore' });
+        try {
+            assert.equal(fs.readFileSync(`/proc/${shell.pid}/cmdline`, 'utf8').split('\0')[0], '-sleep');
+            assert.deepEqual(row(provision.prune(env, { procRoot: only(job.pid, shell.pid) })).removed, ['1.10.0', '1.0.0'], 'once the job ends, the older versions go');
+        } finally { await stop(shell); }
+        assert.deepEqual(fs.readdirSync(store), ['1.9.0']);
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    await check('a renamed process: a runner\'s tools/bin on its PATH (at /sandbox too) keeps the versions, an unreadable environment too', () => {
+        const { root, env, store } = setup();
+        const at = (opts, closed = false) => {
+            fs.rmSync(path.join(root, 'proc'), { recursive: true, force: true });
+            const procRoot = fakeProc(root, opts);
+            if (closed) {
+                fs.chmodSync(path.join(procRoot, '4242', 'environ'), 0o000);
+                assert.throws(() => fs.readFileSync(path.join(procRoot, '4242', 'environ')), { code: 'EACCES' }, 'environ must be closed to this test');
+            }
+            return procRoot;
+        };
+        const renamed = { exe: '/usr/bin/node', cwd: '/sandbox/work', cmdline: ['claude', '', ''] };
+        const sandboxed = provision.prune(env, { procRoot: at({ ...renamed, environ: { HOME: '/sandbox', PATH: '/sandbox/codes/tools/bin:/usr/bin' } }) });
+        assert.deepEqual([sandboxed.agents[0].removed, sandboxed.agents[0].kept.map((k) => k.version)], [[], ['1.10.0', '1.0.0']]);
+        assert.match(sandboxed.agents[0].kept[0].why, /started through claude is still running \(pid 4242\)/);
+        const unreadable = provision.prune(env, { procRoot: at({ ...renamed, environ: { PATH: '/usr/bin' } }, true) });
+        assert.match(unreadable.agents[0].kept[0].why, /cannot be looked into \(pid 4242: EACCES\)/);
+        assert.deepEqual(fs.readdirSync(store).sort(), ['1.0.0', '1.10.0', '1.9.0'], 'nothing was removed');
+        // npm renames itself too; another tool's tools/bin on its PATH (an Android SDK's) does not make it a job.
+        const npmTitle = provision.prune(env, { procRoot: at({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['npm'], environ: { PATH: '/opt/android/sdk/tools/bin:/usr/bin' } }) });
+        assert.deepEqual(npmTitle.agents[0].removed, ['1.10.0', '1.0.0'], 'a renamed process without this runner\'s tools/bin on its PATH is no job');
         fs.rmSync(root, { recursive: true, force: true });
     });
 
