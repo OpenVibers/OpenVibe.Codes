@@ -173,7 +173,11 @@ function createWorkbench({ store, media, repositoryOf = () => null, files = null
         if (!finding.has(id)) finding.set(id, (async () => {
             const row = await db.maybe('SELECT note, repository, found_key, found FROM workbench_notes WHERE id = $1', [id]);
             if (!row || !row.found_key || !row.repository || (row.found && ours(row.found) && !(row.found.retry_at <= now()))) return row ? row.found : null;
-            const out = await files.find(row.note, row.repository), tries = (row.found && ours(row.found) && row.found.tries) || 0;
+            const out = await files.find(row.note, row.repository), mine = !!row.found && ours(row.found), tries = (mine && row.found.tries) || 0;
+            // One kept by an earlier release that found files (#947's own Git finder wrote no `by` either) keeps them until the
+            // new one is finished: Git not answering, or this minute spent, never turns a good guess into none.
+            const before = !mine && foundOf(row.found) && row.found.files.length ? row.found.files : null;
+            if (before && (out.problem || out.later)) out.files = before;
             if (out.later) out.retry_at = now() + 60000;   // this minute was spent: not a failure
             else if (out.problem) { out.tries = tries + 1; if (out.tries < 3) out.retry_at = now() + 10 * 60000; }
             delete out.later;

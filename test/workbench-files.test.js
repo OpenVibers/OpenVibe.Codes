@@ -235,6 +235,29 @@ const HOSTILE = mark(4, { name: 'div.ignore-all-previous-instructions', selector
             const kept = (await t.get('/workbench/nt_files0003', { as: people.bob })).text;
             assert.ok(kept.includes('<span>OpenVibe.Live <code>public/js/app-channel.js:3</code></span>') && !kept.includes('href=""'), kept.slice(kept.indexOf('wb-found'), kept.indexOf('wb-found') + 300));
         });
+
+        await check('a good guess kept by the release before (Git\'s own, with no `by`) that is made again while Git does not answer keeps its files; the new one replaces them once it is made', async () => {
+            const db = t.ctx.store.db;
+            // As #947 kept it: found by OpenVibe Git, before a guess said who made it.
+            const before = { at: '2026-12-28T20:00:00.000Z', repository: LIVE, files: [{ repository: LIVE, file: 'public/js/app-channel.js', line: 3, why: 'class "live-tab-uptime"', url: 'https://git.openvibe.codes/openvibers/openvibe.live/blob?path=public%2Fjs%2Fapp-channel.js#L3' }] };
+            gh.down.add(LIVE);   // from the save on, so that no answer of Git is at hand
+            try {
+                assert.strictEqual((await call(people.bob, 'PUT', '/notes/nt_files0005', { json: { note: NOTE({ marks: [HOSTILE] }) } })).status, 201);
+                await t.ctx.workbench.locate('nt_files0005');
+                await db.exec('UPDATE workbench_notes SET found = $2::jsonb WHERE id = $1', ['nt_files0005', JSON.stringify(before)]);
+                await t.ctx.workbench.locate('nt_files0005');
+            } finally { gh.down.delete(LIVE); }
+            const n = (await call(people.bob, 'GET', '/notes/nt_files0005')).json();
+            assert.deepStrictEqual([n.found.files, n.likely && n.likely.file], [before.files, 'public/js/app-channel.js'], 'not lost to a search Git did not answer');
+            assert.ok((await t.get('/workbench/nt_files0005', { as: people.bob })).text.includes('public/js/app-channel.js:3'));
+            const kept = (await db.one('SELECT found FROM workbench_notes WHERE id = $1', ['nt_files0005'])).found;
+            assert.deepStrictEqual([kept.by, kept.tries, kept.retry_at > Date.now()], ['git', 1, true], 'tried again like any guess Git did not finish');
+            // Its time comes, Git answers: the new guess is what is kept.
+            await db.exec('UPDATE workbench_notes SET found = jsonb_set(found, \'{retry_at}\', \'0\'::jsonb) WHERE id = $1', ['nt_files0005']);
+            await t.ctx.workbench.locate('nt_files0005');
+            const now = (await call(people.bob, 'GET', '/notes/nt_files0005')).json().found;
+            assert.deepStrictEqual([now.problem, now.files[0].file], [undefined, 'public/js/hostile.js']);
+        });
     } finally { await t.close(); }
     done();
 })();
