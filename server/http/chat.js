@@ -820,7 +820,16 @@ function createChatRoutes(ctx) {
             for (const [i, x] of targets.entries()) {
                 const note = `\n\n(This request spans ${names.join(', ')}. This task is the ${names[i]} part; the others are separate tasks. Change only what this repository needs, and keep the names and behaviour consistent with the other parts.)`;
                 const each = parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000)));
-                const row = await tasks.start({ subject: req.viewer.subject, project: project.id || project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                let row;
+                try {
+                    row = await tasks.start({ subject: req.viewer.subject, project: project.id || project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                } catch (e) {
+                    // The day's free minutes on shared nodes ran out part way (plan new 269): the person lands on the part
+                    // that runs and is told which did not start, and why.
+                    if (!first || !e || e.code !== 'codes.free_minutes_used') throw e;
+                    const why = `${names.slice(i).join(', ')} did not start: ${e.message}`.slice(0, 200);
+                    return res.redirect(303, `/tasks/${encodeURIComponent(first.id)}?error=${encodeURIComponent(why)}`);
+                }
                 if (!first) first = row;
             }
             return res.redirect(303, `/tasks/${encodeURIComponent(first.id)}`);
