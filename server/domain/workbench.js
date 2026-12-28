@@ -81,7 +81,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, files = null
     /** Written on somebody's device, kept there first, sent when it could be: the same note twice is one note. */
     async function save(who, id, body) {
         const r = await saved(who, id, body);
-        locate(id).catch((e) => log.warn(`[workbench] the files of a note were not looked for: ${String(e && e.message).slice(0, 160)}`));   // after the answer: GitHub never holds a save up
+        locate(id).catch((e) => log.warn(`[workbench] the files of a note were not looked for: ${String(e && e.message).slice(0, 160)}`));   // after the answer: a search never holds a save up
         return r;
     }
     async function saved(who, id, { note: input, revision } = {}) {
@@ -162,7 +162,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, files = null
 
     /**
      * The files a note's marks most likely come from, worked out once per marks (files.keyOf) and kept on the note. Only
-     * for a page of ours; a guess GitHub could not finish is tried again by locateDue, at most three times.
+     * for a page of ours; a guess Git could not finish is tried again by locateDue, at most three times.
      */
     const finding = new Map();
     const keyOf = (note, repository) => (files && repository ? files.keyOf(note, repository) : null);
@@ -172,7 +172,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, files = null
             const row = await db.maybe('SELECT note, repository, found_key, found FROM workbench_notes WHERE id = $1', [id]);
             if (!row || !row.found_key || !row.repository || (row.found && !(row.found.retry_at <= now()))) return row ? row.found : null;
             const out = await files.find(row.note, row.repository), tries = (row.found && row.found.tries) || 0;
-            if (out.later) out.retry_at = now() + 60000;   // GitHub's minute was spent: not a failure
+            if (out.later) out.retry_at = now() + 60000;   // this minute was spent: not a failure
             else if (out.problem) { out.tries = tries + 1; if (out.tries < 3) out.retry_at = now() + 10 * 60000; }
             delete out.later;
             await db.exec('UPDATE workbench_notes SET found = $2::jsonb WHERE id = $1 AND found_key = $3', [id, JSON.stringify(out), row.found_key]);

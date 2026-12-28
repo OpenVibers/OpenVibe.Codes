@@ -169,7 +169,7 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
     function guess(found) {
         if (!found) return '';
         if (!found.files.length) return found.problem ? `<p class="wb-meta">Which file draws it: ${esc(found.problem)}.</p>` : '';
-        return `<h2>Most likely from</h2><p class="wb-meta">A guess from the names on the page, best first.</p><ol class="wb-found">${found.files.map((f) => `<li><a href="${esc(f.url || `https://github.com/${f.repository}`)}" rel="noopener noreferrer">${at(f)}</a><small>${esc(f.why)}</small></li>`).join('')}</ol>`;
+        return `<h2>Most likely from</h2><p class="wb-meta">A guess from the names on the page, best first.</p><ol class="wb-found">${found.files.map((f) => `<li><a href="${esc(f.url)}" rel="noopener noreferrer">${at(f)}</a><small>${esc(f.why)}</small></li>`).join('')}</ol>`;
     }
     const css = ['css/c4.css', 'css/workbench.css'];
     page.use('/workbench', (_req, res, next) => { res.set({ 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex' }); next(); });
