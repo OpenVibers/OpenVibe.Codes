@@ -195,7 +195,7 @@ async function pickStarter(p, label) {
                 // The desktop-only startup read must also complete locally; a phone never proves it.
                 await h.eventually(async () => {
                     assert.ok(network.seen.get('/api/frame/runs'), 'desktop runs read answered by the Frame fixture');
-                    assert.ok(await p.evaluate("document.querySelector('.co-session .ovse-runs .ovse-note')?.textContent.startsWith('No sessions yet.') === true"),
+                    assert.ok(await p.evaluate("document.querySelector('.co-session .ovse-runs .ovse-note')?.textContent.startsWith('No sessions here yet.') === true"),
                         'the desktop drawer rendered the local empty runs response');
                 });
                 // From the computer to a phone and back, the start stays whole and without a ghost.
