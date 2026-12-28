@@ -1,0 +1,20 @@
+/* The task bridge's queue (/bridge): the count tiles and the task rows with their evidence. Theme tokens only (c4.css sets them per theme). */
+.br-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin:0 0 16px}
+.br-stat{background:var(--c4-surface);border:1px solid var(--c4-line);border-radius:10px;padding:12px;min-width:0}
+.br-stat dt{color:var(--c4-muted);font-size:13px}
+.br-stat dd{margin:4px 0 0;color:var(--c4-ink);font-size:22px;font-weight:650;overflow-wrap:anywhere}
+.br-stat.br-bad{border-color:var(--c4-bad-line);background:var(--c4-bad-bg)}
+.br-stat.br-bad dt,.br-stat.br-bad dd{color:var(--c4-bad-ink)}
+.br-list{list-style:none;margin:0;padding:0}
+.br-task{border-top:1px solid var(--c4-line);padding:12px 0;min-width:0}
+.br-task:first-child{border-top:0;padding-top:0}
+.br-head{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}
+.br-role{font-size:14px;font-weight:650;min-width:0;overflow-wrap:anywhere}
+.br-meta{margin:4px 0 0;color:var(--c4-muted);font-size:12px;overflow-wrap:anywhere}
+.br-summary{margin:8px 0 0;color:var(--c4-ink);font-size:13px;line-height:1.5;overflow-wrap:anywhere;white-space:pre-line}
+.br-evidence{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin:10px 0 0;background:var(--c4-quiet);border-radius:10px;padding:10px 12px}
+.br-evidence div{min-width:0}
+.br-evidence dt{color:var(--c4-muted);font-size:12px}
+.br-evidence dd{margin:2px 0 0;color:var(--c4-ink);font-size:13px;overflow-wrap:anywhere}
+.br-evidence code{font-size:12px;overflow-wrap:anywhere;word-break:break-all}
+@media(max-width:760px){.br-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.br-head{flex-wrap:wrap}}

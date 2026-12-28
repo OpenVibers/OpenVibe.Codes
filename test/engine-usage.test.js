@@ -94,6 +94,37 @@ function home() {
         assert.match(by.codex.usage_note, /newest session/);
     });
 
+    await check('each window says when it was read: a cached answer keeps its time, a session file its own, an unknown time none', async () => {
+        const { h, put } = home();
+        const cacheFile = path.join(h, 'cache.json');
+        let t = NOW;
+        await probeWithUsage({ home: h, env: { PATH: '' }, fetchImpl: providers(), now: () => t, cacheFile });
+        t += 9 * 60e3;
+        const later = Object.fromEntries((await probeWithUsage({ home: h, env: { PATH: '' }, fetchImpl: providers(), now: () => t, cacheFile })).map((r) => [r.id, r]));
+        for (const id of ['claude-code', 'codex', 'command-code']) {
+            assert.deepEqual([...new Set(later[id].windows.map((w) => w.read_at))], [new Date(NOW).toISOString()], `${id}: the cached answer is as old as when it was asked`);
+        }
+        const day = path.join('.codex', 'sessions', '2026', '11', '20');
+        const line = (extra) => JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', rate_limits: { primary: { used_percent: 30, window_minutes: 300, resets_in_seconds: 14400 } } }, ...extra });
+        put(path.join(day, 'rollout-2026-11-20T10-00-00-abc.jsonl'), `${line({ timestamp: '2026-11-20T23:00:00Z' })}\n`);
+        assert.deepEqual(usage.codexFromSessions(h, () => NOW).map((w) => [w.used, w.read_at]), [[30, '2026-11-20T23:00:00.000Z']], 'as old as Codex wrote it, not as old as the file read');
+        for (const [what, extra] of [['no time', {}], ['a malformed time', { timestamp: 'yesterday' }], ['a time in the future', { timestamp: '2026-11-21T05:00:00Z' }]]) {
+            put(path.join(day, 'rollout-2026-11-20T10-00-00-abc.jsonl'), `${line(extra)}\n`);
+            assert.deepEqual(usage.codexFromSessions(h, () => NOW).map((w) => [w.used, w.resets_at, w.read_at]), [[30, null, null]], `${what}: no reading time, and no reset counted from it`);
+        }
+    });
+
+    await check('a percent the provider did not give is unknown, never 0; a real 0 stays 0', async () => {
+        const { h } = home();
+        const rows = await probeWithUsage({ home: h, env: { PATH: '' }, cacheFile: path.join(h, 'c.json'), now: () => NOW, fetchImpl: providers({
+            'api.anthropic.com': () => json({ five_hour: { utilization: null, resets_at: '2026-11-21T03:00:00Z' }, seven_day: { utilization: -4, resets_at: '2026-11-26T15:00:00Z' }, seven_day_opus: { utilization: 0, resets_at: null } }),
+            'api.commandcode.ai': (u) => json(u.pathname === '/alpha/whoami' ? { org: null } : { windowLimits: { fiveHour: { used: null, cap: 14, resetAt: NOW + 3600e3 } } }),
+        }) });
+        const by = Object.fromEntries(rows.map((r) => [r.id, r]));
+        assert.deepEqual(by['claude-code'].windows.map((w) => [w.name, w.used]), [['5h', null], ['week', null], ['week (Opus)', 0]]);
+        assert.deepEqual(by['command-code'].windows.map((w) => [w.name, w.used]), [['5h', null]]);
+    });
+
     await check('a window\'s name follows its length', () => {
         assert.equal(usage.nameOf(18000, 'x'), '5h');
         assert.equal(usage.nameOf(604800, 'x'), 'week');

@@ -289,8 +289,19 @@
                 "line": { "type": ["integer", "null"], "minimum": 1 },
                 "text": { "type": "string", "minLength": 1, "maxLength": 2000 },
                 "severity": { "type": ["string", "null"], "enum": ["low", "medium", "high", "critical", null] },
-                "axis": { "type": "string", "enum": ["standards", "spec"] },
-                "state": { "type": "string", "enum": ["ACTIVE", "RESOLVED"] }
+                "axis": { "type": "string", "enum": ["standards", "spec", "both"], "description": "The review axis that raised the finding; both when the Standards and Spec axes raised the same finding." },
+                "state": { "type": "string", "enum": ["ACTIVE", "RESOLVED"] },
+                "disposition": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["by"],
+                    "description": "The author's direct acknowledgement of this finding (engine/findings.js acknowledge): who, an optional note, and when. Set only by the author path, never from a model's answer; cleared when a resolved finding reappears.",
+                    "properties": {
+                        "by": { "type": "string", "minLength": 1, "maxLength": 80 },
+                        "note": { "type": "string", "maxLength": 500 },
+                        "at": { "type": "string", "format": "date-time" }
+                    }
+                }
             }
         },
         "reviewLifecycle": {

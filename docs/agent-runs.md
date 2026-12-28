@@ -1,6 +1,9 @@
 # Agent run streams
 
 `GET /api/v1/runs/:id` returns an `agent.run@1` snapshot; a task ID resolves its latest attempt. The returned `id` (`task-id~attempt-number`) pins that run for replay.
+With `?shape=agents.run@1` or `Accept: application/vnd.openvibe.agents.run+json` (what `openvibe-sdk/agents` sends) it returns the
+`agents.run@1` shape instead: the newest attempt's harness is `agent.harness` (the offered harness id, or `auto`) and its chosen
+model is `model.id` when known, so a coding run says how it runs beside an Actor run. The default snapshot is unchanged.
 `GET /api/v1/runs/:id/events` streams AG-UI events with numeric SSE `id`, an `event` type and JSON `data`.
 Reconnect with `Last-Event-ID`. The server sends keep-alive comments and closes after RUN_FINISHED/RUN_ERROR.
 The same codes.task.read guard, owner/service scope and sharing checks as `/tasks/:id` apply.
@@ -40,3 +43,12 @@ without `codes:` before it or `~N` after it.
   repeat with the first answer for ten minutes. Attachments are refused here (422): attach files on the task's page.
 - `POST /api/v1/runs/:id/stop` (`codes.task.cancel`) stops the running attempt, as `POST /tasks/:id/stop`, and answers
   `{ id, ref, status: "stopped" }`.
+
+## When the worker restarts
+
+A job whose worker lost it (Run's `run.job.worker_failed` after the job started, with no result) is an `interrupted`
+attempt, not the agent failing. The next attempt keeps the agent, its model and effort, the task's permission
+(`review` stays read-only, `full` stays full; migration 0066) and what is left of the task's budget. It resumes the
+conversation when its session is known, else starts again on the same agent. After the third restart in one task, or
+when OpenVibe.AI cannot say what the lost job spent, nothing more starts and the task waits for the person. A
+conductor's pending approval keeps waiting through the restart. `test/restart-keeps-choices.test.js` covers this.

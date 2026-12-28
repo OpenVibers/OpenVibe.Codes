@@ -213,8 +213,10 @@ async function final(run) {
                     : `await Promise.all([${files.map((file) => `tools.sh({ cmd: ${JSON.stringify(command(file, true, true))} })`).join(',')}]); return 1;`;
                 let calls = 0;
                 const adapter = apiAgent({ id: 'fixture', name: 'fixture', baseUrl: env.OPENVIBE_CODES_BASE_URL, model: 'fixture' });
+                // Code mode as a job at "full" hands it: the descriptor carries the job's permission, and the loop
+                // never runs scripts wider than it (one without it reads only, so tools.sh would be refused).
                 const run = adapter.start({ prompt: 'ordinary fixture', cwd: f.work, permission: 'full', signal: abort.signal,
-                    options: { codeMode: { server: {} } } }, { fetch: async () => {
+                    options: { codeMode: { server: {}, permission: 'full' } } }, { fetch: async () => {
                     calls++;
                     const answer = calls === 1 ? { tool_calls: [{ id: 'execute-1', type: 'function', function: {
                         name: 'execute', arguments: JSON.stringify({ code: forTools }),

@@ -25,7 +25,10 @@ const kit = require('openvibe-shared/kit');
 const thread = require('openvibe-shared/thread');
 const { readiness, optionAttrs } = require('../domain/readiness');
 const start = require('./start');
+const machineChoice = require('../domain/machine-choice');
+const { officialReadiness } = require('./official-readiness');
 const { formBody } = require('./upload');
+const { bridgePageOn } = require('./bridge-page');
 
 const LIVE = ['queued', 'placed', 'running'];
 const safeId = (s) => /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(s || ''));
@@ -38,7 +41,9 @@ const P = {
     agents: '<rect x="4" y="7" width="16" height="12" rx="4"/><path d="M12 3v4M9 12h.01M15 12h.01M9.5 16h5"/>',
     machines: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
     memory: '<path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 3 3h0a3 3 0 0 0 3-3V7a3 3 0 0 0-3-3Z"/><path d="M15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-3 3h0a3 3 0 0 1-3-3"/>',
+    mission: '<path d="M3.5 17a9 9 0 1 1 17 0"/><path d="m12 14 4-5"/><circle cx="12" cy="14" r="1.2"/>',
     usage: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+    bridge: '<path d="M3 17h18M5 17v-4a7 7 0 0 1 14 0v4M12 6v11M8.5 8.5 9 17M15.5 8.5 15 17"/>',
     settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>',
     send: '<path d="M12 19V5M5 12l7-7 7 7"/>',
     stop: '<rect x="7" y="7" width="10" height="10" rx="2"/>',
@@ -68,6 +73,8 @@ const P = {
     pause: '<path d="M9 6v12M15 6v12"/>',
     play: '<path d="M8 5.5v13l10-6.5Z"/>',
     close: '<path d="m6 6 12 12M18 6 6 18"/>',
+    pin: '<path d="M9 4h6l-1 6 3 3v2H7v-2l3-3Z"/><path d="M12 15v5"/>',
+    archive: '<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/>',
 };
 const ico = (name, cls = '') => `<svg class="ch-i${cls ? ` ${cls}` : ''}" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${P[name] || P.tool}</svg>`;
 
@@ -146,6 +153,8 @@ function createChatRoutes(ctx) {
     };
     const db = store.db;
     const form = formBody({ maxBytes: attachments ? attachments.MAX_MESSAGE_BYTES : 50 * 1024 * 1024 });
+    /** When the owner sent this, before any upload: a write reopens an archived conversation only if it came later. */
+    const askedAt = (req, res, next) => { req.askedAt = store.iso(); next(); };
     const viewer = (req) => req.viewer && req.viewer.kind === 'user' && req.viewer.subject;
     const sameOrigin = (req) => {
         const origin = req.get('origin');
@@ -171,11 +180,18 @@ function createChatRoutes(ctx) {
     }
 
     // ── The rail ─────────────────────────────────────────────────────────────────────────────────────────────────
+    // An archived conversation leaves the rail (it still opens by its address and is listed at /tasks?archived=1);
+    // the rail says how many there are, so none is lost from view. A pinned one comes first, so a pin older than the
+    // rail's 120 latest still shows at the top; the rest keep their order by when they last moved.
     async function conversations(subject) {
-        return db.many(
-            `SELECT id, kind, state, outcome, error, prompt, folder, agent, model, repo, created_at, updated_at, finished_at
-               FROM run_tasks WHERE subject = $1 ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 120`, [subject],
+        const rows = await db.many(
+            `SELECT id, kind, state, outcome, error, prompt, title, folder, agent, model, repo, pinned_at, created_at, updated_at, finished_at
+               FROM run_tasks WHERE subject = $1 AND archived_at IS NULL
+              ORDER BY (pinned_at IS NULL), COALESCE(updated_at, created_at) DESC LIMIT 120`, [subject],
         );
+        const gone = await db.maybe('SELECT count(*)::int AS n FROM run_tasks WHERE subject = $1 AND archived_at IS NOT NULL', [subject]);
+        rows.archived = Number(gone && gone.n) || 0;
+        return rows;
     }
     function railHtml(rows, currentId, waitingIds, here = '') {
         // The network's one sidebar (openvibe-shared kit.sidebar, plan L35): New chat and search on top, Codes' places as
@@ -193,7 +209,12 @@ function createChatRoutes(ctx) {
             const mark = row.kind === 'conductor' ? thread.face({ name: 'Orchestrator', mark: ico('conductor'), color: 'var(--accent)' }) : avatar(agentOf(row.agent, names));
             return { href: `/tasks/${encodeURIComponent(row.id)}`, label: titleOf(row), mark, meta: dot ? '' : ago(row.updated_at || row.created_at), here: row.id === currentId, dot };
         };
-        const pinned = rows.filter((x) => x.kind === 'conductor' && x.outcome !== 'stopped').slice(0, 2);
+        // Pinned: the running conductors, then what the person pinned, the latest pin first.
+        const pinTime = (x) => when(x.pinned_at);
+        const pinned = [
+            ...rows.filter((x) => x.kind === 'conductor' && x.outcome !== 'stopped' && !x.pinned_at).slice(0, 2),
+            ...rows.filter((x) => x.pinned_at).sort((a, b) => pinTime(b) - pinTime(a)),
+        ];
         const groups = [];
         for (const row of rows.filter((x) => !pinned.includes(x))) {
             const b = bucket(row);
@@ -213,13 +234,18 @@ function createChatRoutes(ctx) {
                 place('Memory', '/memory', 'memory'),
                 place('Knowledge', '/knowledge', 'proof'),
                 place('Usage', '/usage', 'usage'),
+                // The task bridge's queue (plan new 268): only while /bridge is served, by the same check as its route.
+                ...(bridgePageOn(ctx) ? [place('Task bridge', '/bridge', 'bridge')] : []),
+                // Mission Control (plan new 189): only with CODES_MISSION_CONTROL on, the same switch as the page.
+                ...(config.missionControl && config.missionControl.enabled ? [place('Mission Control', '/mission', 'mission')] : []),
                 ...(waitingIds.size ? [{ href: '/approvals', label: 'Approvals', icon: 'hand', here: here === '/approvals', count: waitingIds.size }] : []),
                 place('Settings', '/settings', 'settings'),
             ],
             sections: [
                 ...(pinned.length ? [{ title: 'Pinned', items: pinned.map(item) }] : []),
                 ...groups,
-                ...(rows.length ? [] : [{ title: '', items: [], empty: 'Your conversations appear here.' }]),
+                ...(rows.length || rows.archived ? [] : [{ title: '', items: [], empty: 'Your conversations appear here.' }]),
+                ...(rows.archived ? [{ title: 'Archived', items: [{ href: '/tasks?archived=1', label: `${rows.archived} archived`, mark: ico('archive'), here: here === '/tasks?archived=1' }] }] : []),
             ],
         });
     }
@@ -485,7 +511,7 @@ function createChatRoutes(ctx) {
 
     // ── Pages ────────────────────────────────────────────────────────────────────────────────────────────────────
     /** The frame every signed-in page shares: the rail, the conversation (or a page) and, for a task, the panel. */
-    async function frame(req, res, { currentId = null, title, heading = null, state = '', turns = [], empty = '', composerHtml = '', panel = '', streamUrl = '', start = false, page = null, here = '', css = [], scripts = [], styles = [], sharedScripts = [] }) {
+    async function frame(req, res, { currentId = null, status = 200, title, heading = null, state = '', turns = [], empty = '', composerHtml = '', panel = '', streamUrl = '', start = false, page = null, here = '', css = [], scripts = [], styles = [], sharedScripts = [] }) {
         const rows = await conversations(req.viewer.subject);
         const waiting = approvals ? await approvals.inbox(req.viewer.subject).catch(() => []) : [];
         const waitingIds = new Set(waiting.map((a) => a.task_id));
@@ -499,7 +525,7 @@ function createChatRoutes(ctx) {
         // The kit's composer (ov-composer.js) is here, not fetched by the thread's script at runtime: Codes' own
         // script joins it (the files' transport) before a person can pick anything.
         const shared = [...new Set(['kit-web.js', 'ov-thread.js', 'ov-composer.js', 'ov-upload.js', ...sharedScripts])];
-        return send(res, 200, { viewer: req.viewer, config, path: req.originalUrl, title: `${title} · Codes`, css: [...css, 'css/chat.css'], styles: ['kit.css', 'thread.css', 'ov-upload.css', ...styles], sharedScripts: shared, scripts: [...scripts, 'js/md.js', 'js/chat.js'], body: raw(body) });
+        return send(res, status, { viewer: req.viewer, config, path: req.originalUrl, title: `${title} · Codes`, css: [...css, 'css/chat.css'], styles: ['kit.css', 'thread.css', 'ov-upload.css', ...styles], sharedScripts: shared, scripts: [...scripts, 'js/md.js', 'js/chat.js'], body: raw(body) });
     }
 
     /** The panel: who worked on it, and where the work is. */
@@ -539,11 +565,44 @@ function createChatRoutes(ctx) {
             people.length ? { title: 'Agents', rows: people } : null,
             where.length ? { title: 'Where', rows: where } : null,
             view ? null : await replaySection(row),
+            keepSection(row),
         ] });
     }
 
-    ctx.chatShell = (req, res, { title, body, css = [], scripts = [], styles = [], sharedScripts = [], here = '' }) => frame(req, res, {
-        title, page: body, here, css, scripts, styles, sharedScripts,
+    /** Pin it to the top of the rail, or archive it out of the rail: the person's own choice, never automatic. */
+    const keepButton = (row, action, on, label, icon) => `<form method="post" action="/tasks/${encodeURIComponent(row.id)}/${action}"><input type="hidden" name="${action}" value="${on ? '1' : '0'}">`
+        + `<button class="ovk-btn ovk-btn--quiet" type="submit">${ico(icon)}<span>${esc(label)}</span></button></form>`;
+    function keepSection(row) {
+        const note = row.archived_at
+            ? '<p>Archived: it is not in your list. Nothing was deleted; writing to it brings it back.</p>'
+            : row.pinned_at ? '<p>Pinned to the top of your list.</p>' : '';
+        // Without JavaScript a phone opens this drawer by its address (#keep, chat.css); a link away closes it.
+        const html = `<div class="ch-keep" id="keep">${note}<div class="ch-keep-acts">`
+            + (row.archived_at ? '' : keepButton(row, 'pin', !row.pinned_at, row.pinned_at ? 'Unpin' : 'Pin', 'pin'))
+            + keepButton(row, 'archive', !row.archived_at, row.archived_at ? 'Unarchive' : 'Archive', 'archive')
+            + '</div><noscript><a class="ch-keep-close" href="#">Close</a></noscript></div>';
+        return { title: 'Your list', html };
+    }
+    /** Without JavaScript the panel's button does nothing: this link opens the drawer at Pin and Archive (chat.css). */
+    const keepLink = () => `<noscript><a class="ovt-btn ch-keep-go" href="#keep" aria-label="Pin or archive" title="Pin or archive">${ico('pin')}</a></noscript>`;
+    /** What a Pin or Archive press did, in the conversation where any screen sees it, with the way back. */
+    const KEPT = {
+        pinned: ['Pinned to the top of your list.', 'pin', '0', 'Unpin'],
+        unpinned: ['Unpinned: it is back in your list by when it last moved.', 'pin', '1', 'Pin again'],
+        archived: ['Archived: it is out of your list, nothing was deleted. Writing to it brings it back.', 'archive', '0', 'Unarchive'],
+        unarchived: ['Back in your list.', 'archive', '1', 'Archive again'],
+    };
+    function keptTurn(req, row) {
+        // Only the four answers: ?kept=toString (any name an object inherits) is not one, and must not break the page.
+        const key = String(req.query.kept || '');
+        const said = Object.hasOwn(KEPT, key) ? KEPT[key] : null;
+        if (!said) return [];
+        const [text, action, value, label] = said;
+        return [thread.turn({ avatar: false, attrs: { id: 'kept', role: 'status' }, reply: thread.card({ tone: 'ok', text, form: { action: `/tasks/${encodeURIComponent(row.id)}/${action}`, buttons: [{ name: action, value, label, quiet: true }] } }) })];
+    }
+
+    ctx.chatShell = (req, res, { title, body, status = 200, css = [], scripts = [], styles = [], sharedScripts = [], here = '' }) => frame(req, res, {
+        title, status, page: body, here, css, scripts, styles, sharedScripts,
     });
 
     /** The person's machines, for the line that says where the work runs: never more than 1.5 s, never fatal. */
@@ -582,10 +641,12 @@ function createChatRoutes(ctx) {
     r.get('/', async (req, res, next) => {
         if (!viewer(req)) return next();
         const settings = await userSettings.get(req.viewer.subject).catch(() => ({}));
-        const [repos, mine, compute] = await Promise.all([
+        const [repos, mine, compute, reported, officialNodes] = await Promise.all([
             github ? github.recent(req.viewer.subject, 6).catch(() => []) : [],
             machinesFor(req),
             computeFor(req),
+            fleet ? fleet.latest(req.viewer.subject).catch(() => null) : null,
+            fleet?.publicNodes ? fleet.publicNodes() : null,
         ]);
         const asked = String(req.query.repo || '');
         // A repository shows by its name (owner/name), not a cut-off URL; the server reads either.
@@ -622,14 +683,23 @@ function createChatRoutes(ctx) {
         const repoPick = `<label class="ch-pick ch-pick-repo ch-for-code" title="Repository"><span class="ch-sr">Repository: owner/name or any Git URL</span>${ico('repo')}<input name="repo" type="text" inputmode="url" spellcheck="false" autocapitalize="off" value="${esc(repo)}" placeholder="owner/name or any Git URL" autocomplete="off" data-ch-repo data-ov-combo="/api/v1/me/repos" data-ov-combo-create="/api/v1/repos"></label>`;
         const ready = await readyFor(req);
         const catalog = await aiModels();
-        const choices = (compute?.candidates || []).map((m) => `<option value="${esc(m.id)}"${m.status !== 'ready' ? ' disabled' : ''}${optionAttrs({ state: m.status === 'ready' ? 'ok' : 'off', badge: m.status === 'ready' ? 'Ready' : 'Unavailable', desc: m.reason || (m.price ? `$${m.price.amount_usd}/${m.price.unit}` : 'No rental fee') })}>${esc(m.name)} · ${m.status === 'ready' ? 'Ready' : esc(m.reason || 'Unavailable')}</option>`).join('');
-        const otherSources = (compute?.sources || []).filter((s) => s.kind !== 'personal').map((s) => `<option value="" disabled>${esc(s.name)} · ${s.status === 'coming_soon' ? 'Coming soon' : esc(s.reason || 'Unavailable')}${s.price ? ` · $${esc(s.price.amount_usd)}/${esc(s.price.unit)}` : ''}</option>`).join('');
-        const runsOnPicker = `<label class="ch-pick ch-for-agents" title="Runs on"><span class="ch-sr">Runs on</span>${ico('machines')}<select name="machine" data-ov-select="bare" data-ov-title="Runs on"><option value="">Auto · your ready Link machine</option>${choices}${otherSources}</select>${ico('chevron', 'ch-caret')}</label>`;
+        // Runs on (plan new 49): with Auto or an agent that does not sign in on a machine, Link's word on each machine;
+        // for an agent that does, each machine says whether it is installed AND signed in there, or why not. OpenVibe's
+        // and shared machines are listed with Link's status and price, never picked. public/js/chat.js shows the
+        // chosen agent's rows; without it every row shows, and POST /chat checks the pair again.
+        const machineOpt = (m, attrs) => `<option value="${esc(m.id)}"${m.ready ? '' : ' disabled'}${attrs}${optionAttrs({ state: m.ready ? 'ok' : 'off', badge: m.ready ? 'Ready' : 'Not ready', desc: m.price || 'No rental fee' })}>${esc(m.name)} · ${m.ready ? 'Ready' : esc(m.reason)}</option>`;
+        const anyAgent = (compute?.candidates || []).map((m) => machineOpt({ id: m.id, name: m.name || m.id, ready: m.status === 'ready', reason: m.reason || 'Unavailable', price: machineChoice.priceWord(m.price) }, ' data-ch-for=""')).join('');
+        const agentList = models.list(harnesses, { cap: 24 }).map((a) => ({ id: a.agent, name: a.name }));
+        const own = machineChoice.ownChoices({ agents: agentList, compute, machines: (reported && reported.machines) || [] });
+        const perAgent = agentList.filter((a) => own.some((m) => m.agent === a.id)).map((a) => `<optgroup label="${esc(`${a.name} · your machines`)}">${own.filter((m) => m.agent === a.id).map((m) => machineOpt(m, ` data-ch-for="${esc(a.id)}"`)).join('')}</optgroup>`).join('');
+        const placeGroup = (place, label) => { const rows = machineChoice.places(compute).filter((x) => x.place === place); return rows.length ? `<optgroup label="${esc(label)}">${rows.map((x) => `<option value="" disabled${optionAttrs({ state: 'off', badge: 'Not ready' })}>${esc(x.name)} · ${esc(x.reason)}${x.price ? ` · ${esc(x.price)}` : ''}</option>`).join('')}</optgroup>` : ''; };
+        const runsOnPicker = `<label class="ch-pick ch-for-agents" title="Runs on"><span class="ch-sr">Runs on</span>${ico('machines')}<select name="machine" data-ch-machine data-ch-agents="${esc(own.map((m) => m.agent).filter((v, k, all) => all.indexOf(v) === k).join(' '))}" data-ov-select="bare" data-ov-title="Runs on"><option value="">Auto · a ready machine of yours</option>${anyAgent ? `<optgroup label="Your Link machines">${anyAgent}</optgroup>` : ''}${perAgent}${placeGroup('openvibe', 'OpenVibe\u2019s machines')}${placeGroup('shared', 'Shared machines')}</select>${ico('chevron', 'ch-caret')}</label>`;
 
         // In the bar: the clip and, for your own code, the repository (the one choice that cannot be guessed). Everything
         // else is behind Options (11-09, the owner: "too many options… hidden under a cog"), and a changed one shows as a chip.
         const pickers = repoPick;
-        const options = kindPick + projectPick + whoPicker(settings.default_agent ? `${settings.default_agent}|` : '', { cls: 'ch-for-agents', ready, catalog }) + effortPicker('', 'ch-for-agents') + runsOnPicker;        // The repositories a person used last are a tap away (the box also searches every one they can reach).
+        const options = kindPick + projectPick + whoPicker(settings.default_agent ? `${settings.default_agent}|` : '', { cls: 'ch-for-agents', ready, catalog }) + effortPicker('', 'ch-for-agents') + runsOnPicker + officialReadiness(agentList, officialNodes);
+        // The repositories a person used last are a tap away (the box also searches every one they can reach).
         const newRepo = `<a class="ch-chip ch-chip-new" href="/git">${ico('new')}New on OpenVibe Git</a>`;
         const recent = `<div class="ch-recent ch-for-code" role="group" aria-label="Your repositories">${newRepo}${repos.length > 1 ? repos.map((x) => `<button class="ch-chip" type="button" data-ch-saved-repo="${esc(x.url)}">${ico('repo')}${esc(x.full_name)}</button>`).join('') : ''}</div>`;
         const picked = `<p class="ch-picked ch-for-openvibe" data-ch-picked data-ch-match-url="/chat/match" aria-live="polite">${ico('ov')}<span data-ch-picked-text>Say what you want changed and which site, in your own words: Codes works out which projects to change.</span></p>`;
@@ -737,6 +807,11 @@ function createChatRoutes(ctx) {
             const chosen = await machines.pick(token, String(b.machine)).catch(() => null);
             if (!chosen?.ok || !chosen.choice?.id) return back((chosen?.problem && chosen.problem.detail) || 'Link could not check that machine.');
             pin = chosen.choice.id;
+            // The agent must be signed in there now, not only installed (plan new 49): read again right before the start.
+            // The agent the task runs, that is: a model plan runs openvibe-ai whatever the form named (run-tasks.js agentOf).
+            const runs = typeof tasks.agentOf === 'function' ? tasks.agentOf(args) : agent;
+            const ok = await machineChoice.check({ fleet, subject: req.viewer.subject, token, pin, agent: runs, name: agentNames().get(runs) || runs });
+            if (!ok.ok) return back(ok.detail);
         }
         if (targets && targets.length > 1) {
             // One request across several projects: a task for each, each told what the others are, so the parts agree.
@@ -745,7 +820,16 @@ function createChatRoutes(ctx) {
             for (const [i, x] of targets.entries()) {
                 const note = `\n\n(This request spans ${names.join(', ')}. This task is the ${names[i]} part; the others are separate tasks. Change only what this repository needs, and keep the names and behaviour consistent with the other parts.)`;
                 const each = parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000)));
-                const row = await tasks.start({ subject: req.viewer.subject, project: project.id || project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                let row;
+                try {
+                    row = await tasks.start({ subject: req.viewer.subject, project: project.id || project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                } catch (e) {
+                    // The day's free minutes on shared nodes ran out part way (plan new 269): the person lands on the part
+                    // that runs and is told which did not start, and why.
+                    if (!first || !e || e.code !== 'codes.free_minutes_used') throw e;
+                    const why = `${names.slice(i).join(', ')} did not start: ${e.message}`.slice(0, 200);
+                    return res.redirect(303, `/tasks/${encodeURIComponent(first.id)}?error=${encodeURIComponent(why)}`);
+                }
                 if (!first) first = row;
             }
             return res.redirect(303, `/tasks/${encodeURIComponent(first.id)}`);
@@ -763,8 +847,9 @@ function createChatRoutes(ctx) {
         const [word, tone] = stateOf(row);
         const live = LIVE.includes(row.state);
         const error = String(req.query.error || '').slice(0, 200);
-        const state = `<span class="ch-state is-${tone}" data-ch-state>${tone === 'busy' ? '<span class="ch-dot is-busy"></span>' : ''}${esc(word)}</span>`;
+        const state = `<span class="ch-state is-${tone}" data-ch-state>${tone === 'busy' ? '<span class="ch-dot is-busy"></span>' : ''}${esc(word)}</span>${keepLink()}`;
         const errorTurns = error ? [errorRow(error)] : [];
+        const kept = keptTurn(req, row);
         if (row.kind === 'conductor') {
             const view = await conductor.view(row);
             const last = await db.maybe('SELECT max(seq) AS seq FROM codes_session_lines WHERE task_id = $1', [row.id]);
@@ -776,7 +861,7 @@ function createChatRoutes(ctx) {
             const options = whoPicker(`${next.agent}|${next.model || ''}`, { label: 'Who leads this task', ready: await readyFor(req), catalog: await aiModels() });
             return frame(req, res, {
                 currentId: row.id, title: 'Orchestrator', heading: titleOf(row), state, panel: await sideHtml(row, view),
-                turns: [...errorTurns, ...await conductorThread(row, view)],
+                turns: [...errorTurns, ...await conductorThread(row, view), ...kept],
                 streamUrl: `/api/v1/tasks/${encodeURIComponent(row.id)}/events?last_event_id=${last && last.seq != null ? Number(last.seq) : 0}`,
                 composerHtml: row.outcome === 'stopped' ? '' : composer({ action: `/tasks/${encodeURIComponent(row.id)}/messages`, api: `/api/v1/conductor/${encodeURIComponent(row.id)}/messages`, placeholder: live ? 'Say something: it is the next turn' : 'What next?', pickers, options, files: true, note: live ? 'A message waits until the current turn ends; it is not lost.' : '' }),
             });
@@ -789,7 +874,7 @@ function createChatRoutes(ctx) {
         const options = effortPicker('');
         return frame(req, res, {
             currentId: row.id, title: titleOf(row), heading: titleOf(row), state, panel: await sideHtml(row),
-            turns: [...errorTurns, ...await taskThread(row)],
+            turns: [...errorTurns, ...await taskThread(row), ...kept],
             streamUrl: live ? `/api/v1/tasks/${encodeURIComponent(row.id)}/events?last_event_id=${lastSeq}` : '',
             composerHtml: row.outcome === 'stopped' ? '' : composer({
                 action: `/tasks/${encodeURIComponent(row.id)}/continue`, api: `/api/v1/tasks/${encodeURIComponent(row.id)}/continue`, live,
@@ -800,7 +885,7 @@ function createChatRoutes(ctx) {
     });
 
     /** The next turn of a coding task: the same agent carries on with the note, or another one takes over. */
-    r.post('/tasks/:id/continue', form, async (req, res) => {
+    r.post('/tasks/:id/continue', askedAt, form, async (req, res) => {
         if (!viewer(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
         if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.\n');
         if (!safeId(req.params.id)) return res.status(404).send('Not found');
@@ -819,9 +904,35 @@ function createChatRoutes(ctx) {
         } catch (e) {
             return res.redirect(303, `/tasks/${encodeURIComponent(row.id)}?error=${encodeURIComponent(String((e && e.message) || 'the files could not be attached').slice(0, 300))}`);
         }
-        const out = await tasks.continueTask(row, { note: String(b.text || '').slice(0, 4000), agent, model: who.model, effort, attachmentIds: ids });
+        // Writing to an archived conversation brings it back to the list: only when the next attempt is taken, and not
+        // when the owner archived it again while this press was on its way (run-tasks.js reopenFor).
+        const out = await tasks.continueTask(row, { note: String(b.text || '').slice(0, 4000), agent, model: who.model, effort, attachmentIds: ids, askedAt: req.askedAt });
         return res.redirect(303, `/tasks/${encodeURIComponent(row.id)}${out.error ? `?error=${encodeURIComponent(out.error)}` : ''}`);
     });
+
+    /**
+     * Pin or unpin, archive or unarchive one of the person's own conversations (a coding task or a conductor). The
+     * latest press wins, whatever an older tab still shows: Pin puts it at the top of the list (out of the archive, and
+     * as the latest pin), Archive takes it out of the list (and off the pins). Each keeps the time it was pressed, so a
+     * write sent before an Archive does not bring the conversation back (run-tasks.js reopenFor).
+     */
+    async function keep(req, res, field) {
+        if (!viewer(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
+        if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.\n');
+        if (!safeId(req.params.id)) return res.status(404).send('Not found');
+        const on = String((req.body || {})[field === 'pinned_at' ? 'pin' : 'archive'] || '') !== '0';
+        const sql = field === 'pinned_at'
+            ? 'UPDATE run_tasks SET pinned_at = CASE WHEN $3::boolean THEN $4::timestamptz ELSE NULL END, archived_at = CASE WHEN $3::boolean THEN NULL ELSE archived_at END WHERE id = $1 AND subject = $2 RETURNING id'
+            : 'UPDATE run_tasks SET archived_at = CASE WHEN $3::boolean THEN $4::timestamptz ELSE NULL END, pinned_at = CASE WHEN $3::boolean THEN NULL ELSE pinned_at END WHERE id = $1 AND subject = $2 RETURNING id';
+        const row = await db.maybe(sql, [req.params.id, req.viewer.subject, on, req.askedAt || store.iso()]);
+        if (!row) return res.status(404).send('Not found');
+        // The answer is said in the conversation itself (keptTurn), where a phone without JavaScript sees it: the panel
+        // with the buttons is a closed drawer there.
+        const kept = field === 'pinned_at' ? (on ? 'pinned' : 'unpinned') : (on ? 'archived' : 'unarchived');
+        return res.redirect(303, `/tasks/${encodeURIComponent(row.id)}?kept=${kept}#kept`);
+    }
+    r.post('/tasks/:id/pin', askedAt, form, (req, res) => keep(req, res, 'pinned_at'));
+    r.post('/tasks/:id/archive', askedAt, form, (req, res) => keep(req, res, 'archived_at'));
 
     /** Stop the running turn. */
     r.post('/tasks/:id/stop', form, async (req, res) => {

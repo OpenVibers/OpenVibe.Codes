@@ -5,10 +5,22 @@
 const MAX_EVIDENCE_BYTES = 256 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
 
+/**
+ * Evidence cut to the window as a head and a tail on whole characters: the start says what ran, the end how it ended
+ * (a test run's summary, the check output that follows the evidence in the verifier's prompt).
+ */
 function boundedEvidence(value, maxBytes = MAX_EVIDENCE_BYTES) {
     const text = typeof value === 'string' ? value : JSON.stringify(value == null ? '' : value);
     const bytes = Buffer.from(text, 'utf8');
-    return bytes.length <= maxBytes ? text : bytes.subarray(0, maxBytes).toString('utf8');
+    if (bytes.length <= maxBytes) return text;
+    const room = Math.max(0, maxBytes - 64);
+    let end = Math.floor(room / 2);
+    while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;   // the head stops before a character it would cut
+    let from = bytes.length - (room - Math.floor(room / 2));
+    while (from < bytes.length && (bytes[from] & 0xc0) === 0x80) from++;   // the tail starts on a whole character
+    const marker = `\n… ${from - end} bytes of evidence left out …\n`;
+    if (end + Buffer.byteLength(marker) + bytes.length - from > maxBytes) return bytes.subarray(0, maxBytes).toString('utf8');
+    return `${bytes.subarray(0, end).toString('utf8')}${marker}${bytes.subarray(from).toString('utf8')}`;
 }
 
 function proposalPrompt({ goal, check, proposal, evidence }) {
