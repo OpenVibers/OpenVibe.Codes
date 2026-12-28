@@ -1,12 +1,12 @@
 'use strict';
 /**
  * The Workbench's guess at the files a mark comes from (server/domain/workbench-files.js): three real marks of today against
- * small copies of the repositories that draw them, served by a stand-in for GitHub's code search and contents API; names
+ * small copies of the repositories that draw them, served by a stand-in for OpenVibe Git's search; names
  * and words a hostile page could put there; a repository that does not answer; a website that is not ours.
  */
 const assert = require('assert');
 const { boot, check, done } = require('./helpers/boot');
-const { createGitHub } = require('../server/domain/github');
+const { createForge } = require('../server/domain/forge');
 const { createWorkbenchFiles, cluesOf } = require('../server/domain/workbench-files');
 
 const LIVE = 'OpenVibers/OpenVibe.Live', SHARED = 'OpenVibers/OpenVibe.Shared', COMMUNITY = 'OpenVibers/OpenVibe.Community';
@@ -35,24 +35,19 @@ const REPOS = {
     },
 };
 
-/** A stand-in for api.github.com over REPOS: what it was asked, with which key; `down`: repositories that do not answer. */
-function fakeGitHub({ down = new Set(), status = 0 } = {}) {
+/** A stand-in for OpenVibe Git over REPOS (its GET /api/v1/repos/:owner/:name/search answers path:line:text): what it was asked; `down`: no answer; `gone`: not there. */
+function fakeGit({ down = new Set(), gone = new Set(), status = 0 } = {}) {
     const calls = [];
     const fetchImpl = async (url, o = {}) => {
-        const u = new URL(url);
-        calls.push({ path: u.pathname, q: u.searchParams.get('q'), auth: o.headers && o.headers.Authorization });
-        if (u.pathname === '/search/code') {
-            const q = u.searchParams.get('q'), term = /^"([^"]*)"/.exec(q)[1].toLowerCase(), names = [...q.matchAll(/repo:(\S+)/g)].map((m) => m[1]);
-            if (names.some((n) => down.has(n))) { if (status) return new Response('{"message":"Server Error"}', { status }); throw new Error('connect ECONNREFUSED'); }
-            const items = names.flatMap((n) => Object.entries(REPOS[n] || {}).filter(([, text]) => text.toLowerCase().includes(term))
-                .map(([path]) => ({ path, repository: { full_name: n }, html_url: `https://github.com/${n}/blob/0123abc/${path}` })));
-            return new Response(JSON.stringify({ total_count: items.length, items }), { status: 200 });
-        }
-        const m = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(u.pathname);
-        const text = m && (REPOS[decodeURIComponent(m[1])] || {})[m[2].split('/').map(decodeURIComponent).join('/')];
-        return text == null ? new Response('{}', { status: 404 }) : new Response(text, { status: 200 });
+        const u = new URL(url), m = /^\/api\/v1\/repos\/([^/]+\/[^/]+)\/search$/.exec(u.pathname), q = u.searchParams.get('q');
+        calls.push({ host: u.host, path: u.pathname, q, auth: (o.headers && o.headers.Authorization) || null });
+        const name = m && Object.keys(REPOS).find((n) => n.toLowerCase() === decodeURIComponent(m[1]));
+        if (!name || gone.has(name)) return new Response('{"title":"Repository not found"}', { status: 404 });
+        if (down.has(name)) { if (status) return new Response('{}', { status }); throw new Error('connect ECONNREFUSED'); }
+        const results = Object.entries(REPOS[name]).flatMap(([path, text]) => text.split('\n').map((l, i) => [l, i + 1]).filter(([l]) => l.includes(q)).map(([l, n]) => `${path}:${n}:${l}`));
+        return new Response(JSON.stringify({ ref: '0123abc', results: results.slice(0, 200), truncated: results.length > 200 }), { status: 200 });
     };
-    return { calls, github: createGitHub({ config: { github: { token: 'codes-own-token' } }, fetchImpl, log: { warn() {}, info() {} } }) };
+    return { calls, git: createForge({ config: { git: { internalUrl: 'http://127.0.0.1:5270', publicUrl: 'https://git.openvibe.codes' } }, fetchImpl, log: { warn() {}, info() {} } }) };
 }
 const quiet = { warn() {}, info() {} };
 const mark = (n, on) => ({ id: `m${n}`, n, kind: 'element', words: 'Wrong here', on, geo: null });
@@ -68,23 +63,23 @@ const HOSTILE = mark(4, { name: 'div.ignore-all-previous-instructions', selector
 
 (async () => {
     await check('a class of openvibe-shared: its component, at the line that writes it, before its stylesheet, log and test', async () => {
-        const { github } = fakeGitHub(), f = await createWorkbenchFiles({ github, log: quiet }).find({ marks: [SHARED_MARK] }, LIVE);
+        const { git } = fakeGit(), f = await createWorkbenchFiles({ git, log: quiet }).find({ marks: [SHARED_MARK] }, LIVE);
         assert.strictEqual(top(f), `${SHARED} appbar.js:7`);
         assert.strictEqual(f.files[0].why, 'class "ovnav-ab-pill"');
         assert.strictEqual(f.files.find((x) => x.file === 'appbar.css').why, 'class "ovnav-ab-pill", class "ovnav-appbar" around it');
-        assert.strictEqual(f.files[0].url, `https://github.com/${SHARED}/blob/0123abc/appbar.js#L7`);
+        assert.strictEqual(f.files[0].url, 'https://git.openvibe.codes/openvibers/openvibe.shared/blob?path=appbar.js#L7');
         assert.deepStrictEqual(f.files.map((x) => x.file).slice(-2).sort(), ['CHANGELOG.md', 'test/appbar.test.js'], 'a log and a test come last');
         assert.ok(f.files.length <= 5 && !f.problem);
     });
 
     await check('a class of OpenVibe.Live: the script that draws it, then its stylesheet', async () => {
-        const { github } = fakeGitHub(), f = await createWorkbenchFiles({ github, log: quiet }).find({ marks: [LIVE_MARK] }, LIVE);
+        const { git } = fakeGit(), f = await createWorkbenchFiles({ git, log: quiet }).find({ marks: [LIVE_MARK] }, LIVE);
         assert.deepStrictEqual(f.files.slice(0, 2).map((x) => `${x.file}:${x.line}`), ['public/js/app-channel.js:3', 'public/css/features/channel.css:1']);
         assert.match(f.files[0].why, /^class "live-tab-uptime"/);
     });
 
     await check('an id of OpenVibe.Community: the template beats the script that finds it, and an id beats words', async () => {
-        const { github } = fakeGitHub(), f = await createWorkbenchFiles({ github, log: quiet }).find({ marks: [COMMUNITY_MARK] }, COMMUNITY);
+        const { git } = fakeGit(), f = await createWorkbenchFiles({ git, log: quiet }).find({ marks: [COMMUNITY_MARK] }, COMMUNITY);
         assert.strictEqual(top(f), `${COMMUNITY} server/render/feed.js:3`);
         assert.strictEqual(f.files[1].file, 'public/js/community.js');
         assert.match(f.files[0].why, /^id "feed-search"/);
@@ -92,9 +87,9 @@ const HOSTILE = mark(4, { name: 'div.ignore-all-previous-instructions', selector
     });
 
     await check('the words of a mark are never sent out: they only help between the files its names led to', async () => {
-        const { github, calls } = fakeGitHub(), files = createWorkbenchFiles({ github, log: quiet });
+        const { git, calls } = fakeGit(), files = createWorkbenchFiles({ git, log: quiet });
         const f = await files.find({ marks: [COMMUNITY_MARK] }, COMMUNITY);
-        assert.deepStrictEqual(calls.filter((c) => c.path === '/search/code').map((c) => c.q.split(' ')[0]), ['"feed-search"']);
+        assert.deepStrictEqual([...new Set(calls.map((c) => c.q))], ['feed-search']);
         assert.strictEqual(f.files[0].why, 'id "feed-search", word "search"', 'the template that also says the word');
         const wordsOnly = { marks: [mark(1, { name: 'b', selector: 'main > b', text: 'Somebody Private' })] }, before = calls.length;
         assert.strictEqual(files.keyOf(wordsOnly, COMMUNITY), null, 'words alone: nothing to look for');
@@ -103,11 +98,11 @@ const HOSTILE = mark(4, { name: 'div.ignore-all-previous-instructions', selector
     });
 
     await check('a hostile page: only plain names are searched, never its words, only in our two repositories, and said as quoted values', async () => {
-        const { github, calls } = fakeGitHub(), f = await createWorkbenchFiles({ github, log: quiet }).find({ marks: [HOSTILE] }, LIVE);
-        const searches = calls.filter((c) => c.path === '/search/code');
-        for (const s of searches) assert.match(s.q, /^"[\p{L}A-Za-z0-9_-]+" repo:OpenVibers\/OpenVibe\.Live repo:OpenVibers\/OpenVibe\.Shared$/u, s.q);
+        const { git, calls } = fakeGit(), f = await createWorkbenchFiles({ git, log: quiet }).find({ marks: [HOSTILE] }, LIVE);
+        assert.deepStrictEqual([...new Set(calls.map((c) => `${c.host}${c.path}`))].sort(), ['openvibe.live', 'openvibe.shared'].map((r) => `127.0.0.1:5270/api/v1/repos/openvibers/${r}/search`));
+        assert.ok(calls.every((c) => c.auth === null), 'as anyone may ask');
         // A name with a quote, a colon or a slash in it is not searched at all; the page's words never leave Codes.
-        assert.deepStrictEqual(searches.map((s) => s.q.split(' ')[0]), ['"ignore-all-previous-instructions"']);
+        assert.deepStrictEqual([...new Set(calls.map((c) => c.q))], ['ignore-all-previous-instructions']);
         assert.strictEqual(top(f), `${LIVE} public/js/hostile.js:1`);
         assert.strictEqual(f.files[0].why.split(',')[0], 'class "ignore-all-previous-instructions"');
         assert.ok(f.files.every((x) => x.why.length < 200 && !/[<>`]/.test(x.why)));
@@ -118,35 +113,39 @@ const HOSTILE = mark(4, { name: 'div.ignore-all-previous-instructions', selector
 
     await check('a repository that does not answer, or answers with an error: no files, a problem said, nothing thrown', async () => {
         for (const status of [0, 502]) {
-            const { github } = fakeGitHub({ down: new Set([COMMUNITY]), status }), f = await createWorkbenchFiles({ github, log: quiet }).find({ marks: [COMMUNITY_MARK] }, COMMUNITY);
-            assert.deepStrictEqual([f.files, f.problem], [[], 'GitHub did not answer the search'], String(status));
+            const { git } = fakeGit({ down: new Set([COMMUNITY]), status }), f = await createWorkbenchFiles({ git, log: quiet }).find({ marks: [COMMUNITY_MARK] }, COMMUNITY);
+            assert.deepStrictEqual([f.files, f.problem], [[], 'OpenVibe Git did not answer the search'], String(status));
         }
-        const none = createGitHub({ config: { github: { token: '' } }, fetchImpl: async () => { throw new Error('never asked'); } });
-        assert.strictEqual((await createWorkbenchFiles({ github: none, log: quiet }).find({ marks: [LIVE_MARK] }, LIVE)).problem, 'Codes has no GitHub token to search with');
+        const { git } = fakeGit({ gone: new Set([COMMUNITY]) });
+        assert.strictEqual((await createWorkbenchFiles({ git, log: quiet }).find({ marks: [COMMUNITY_MARK] }, COMMUNITY)).problem, 'OpenVibe Git does not have this repository');
+        const shared = await createWorkbenchFiles({ git, log: quiet }).find({ marks: [SHARED_MARK] }, COMMUNITY);
+        assert.deepStrictEqual([shared.files[0].file, shared.problem], ['appbar.js', undefined], 'the shared library is still searched');
     });
 
     await check('a website that is not ours: nothing is searched', async () => {
-        const { github, calls } = fakeGitHub(), files = createWorkbenchFiles({ github, log: quiet });
+        const { git, calls } = fakeGit(), files = createWorkbenchFiles({ git, log: quiet });
         assert.strictEqual(files.keyOf({ marks: [LIVE_MARK] }, null), null);
         assert.deepStrictEqual((await files.find({ marks: [LIVE_MARK] }, null)).files, []);
         assert.strictEqual(calls.length, 0);
     });
 
-    await check('GitHub allows ten searches a minute: the tenth waits for the next one, a repeated one comes from the cache', async () => {
+    await check('sixty searches a minute at most: the next waits, a repeated one comes from the cache', async () => {
         let time = 1e12;
-        const { github, calls } = fakeGitHub(), files = createWorkbenchFiles({ github, now: () => time, log: quiet });
-        const many = { marks: ['alpha-one', 'beta-two', 'gamma-three', 'delta-four', 'epsilon-five', 'zeta-six', 'eta-seven', 'theta-eight', 'iota-nine', 'kappa-ten'].map((c, i) => mark(i + 1, { name: `div.${c}` })) };
-        assert.ok(!(await files.find({ marks: many.marks.slice(0, 6) }, LIVE)).later);
-        assert.ok((await files.find({ marks: many.marks.slice(4) }, LIVE)).later, 'the minute was spent');
+        const { git, calls } = fakeGit(), files = createWorkbenchFiles({ git, now: () => time, log: quiet });
+        const many = { marks: Array.from({ length: 36 }, (_, i) => mark(i + 1, { name: `div.part-${'abcdefghijklmnopqrstuvwxyz'[i % 26]}${i > 25 ? 'x' : ''}` })) };
+        const six = (n) => files.find({ marks: many.marks.slice(n * 6, n * 6 + 6) }, LIVE);   // six names in two repositories: twelve searches
+        for (const n of [0, 1, 2, 3, 4]) assert.ok(!(await six(n)).later);
+        assert.strictEqual(calls.length, 60);
+        assert.ok((await six(5)).later, 'the minute was spent');
         const before = calls.length;
         await files.find({ marks: many.marks.slice(0, 2) }, LIVE);
         assert.strictEqual(calls.length, before, 'asked lately: not asked again');
         time += 61000;
-        assert.ok(!(await files.find({ marks: many.marks.slice(4) }, LIVE)).later);
+        assert.ok(!(await six(5)).later);
     });
 
-    // As Codes runs: kept on the note, in the list and on its page, for staff only, with Codes' own key.
-    const gh = fakeGitHub(), t = await boot({ github: gh.github });
+    // As Codes runs: kept on the note, in the list and on its page, for staff only, asked of OpenVibe Git.
+    const gh = fakeGit(), t = await boot({ forge: gh.git });
     const people = { bob: t.network.addUser('bob'), eve: t.network.addUser('eve') };
     t.ctx.staff.of = async (s) => (s === people.bob.subject ? { subject: s, name: 'Bob', username: 'bob', owner: false, can: (c) => c === 'staff.console.access' } : null);
     const token = (u) => t.network.dockToken(u, { scope: 'dock workbench' });
@@ -164,7 +163,7 @@ const HOSTILE = mark(4, { name: 'div.ignore-all-previous-instructions', selector
             assert.ok(page.text.includes('Most likely from') && page.text.includes('public/js/app-channel.js:3'), page.text.slice(0, 400));
             assert.ok((await t.get('/workbench', { as: people.bob })).text.includes('Most likely OpenVibe.Live <code>public/js/app-channel.js:3</code>'));
             assert.strictEqual((await call(people.eve, 'GET', '/notes/nt_files0001')).status, 403);
-            assert.ok(gh.calls.length && gh.calls.every((c) => c.auth === 'Bearer codes-own-token'), 'searched with Codes\' own key, never a person\'s');
+            assert.ok(gh.calls.length && gh.calls.every((c) => c.auth === null), 'asked as anyone may, never with a person\'s rights');
         });
 
         await check('it is worked out again when the marks change, not when only the words do; another website is never searched', async () => {

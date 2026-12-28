@@ -69,6 +69,19 @@ function createForge({ config, fetchImpl = globalThis.fetch, log = console }) {
         return r && r.status === 200 ? r.doc : null;
     }
 
+    /**
+     * The lines of a public repository's default branch that hold `term`, letter for letter, asked over loopback as
+     * anyone may: → { lines: [{ path, line, text }], cut }; cut = there are more than Git sends. A repository Git does
+     * not have, or no answer, throws ({ status }).
+     */
+    async function searchCode(fullName, term, { timeoutMs = 5000 } = {}) {
+        const [owner, name] = String(fullName).toLowerCase().split('/');
+        const r = await call('GET', `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/search?q=${encodeURIComponent(term)}`, { auth: false, timeoutMs });
+        if (r.status !== 200 || !r.doc || !Array.isArray(r.doc.results)) throw fail(r.status, 'git.search', `OpenVibe Git answered ${r.status} to a search`);
+        const lines = r.doc.results.map((x) => /^(.+?):(\d+):(.*)$/s.exec(String(x))).filter(Boolean).map((m) => ({ path: m[1], line: Number(m[2]), text: m[3] }));
+        return { lines, cut: r.doc.truncated === true };
+    }
+
     // A repository namespace may predate a rename or be a stable Git-assigned slug.
     // Use Git's own URLs and check the immutable owner, not the path's mutable-looking prefix.
     function ownedBy(row, subject) {
@@ -150,7 +163,7 @@ function createForge({ config, fetchImpl = globalThis.fetch, log = console }) {
         };
     }
 
-    return { get enabled() { return isEnabled(); }, publicUrl, host, repo, createRepo, repos, mintToken, jobEnv };
+    return { get enabled() { return isEnabled(); }, publicUrl, host, repo, searchCode, createRepo, repos, mintToken, jobEnv };
 }
 
 module.exports = { createForge, REPO_NAME };
