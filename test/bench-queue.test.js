@@ -263,6 +263,36 @@ const { createBenchPublisher } = require('../server/domain/bench-publisher');
             assert.strictEqual((await activeRows(f.subject)).length, 3);
         });
 
+        await check('daily-cap-one-snapshot: a cell another process starts while the cap is counted is counted once, never missed', async () => {
+            // Three cells wait (their machine was away); a second matrix of three asks under a cap of five.
+            const u = t.network.addUser('bench-queue-daily-handoff');
+            const away = createBenchQueue({ store, log: quiet, tasks: { async start() { throw new Error('machine unavailable'); }, stopTask: t.ctx.tasks.stopTask } });
+            await away.admit({ subject: u.subject, project, session: 'e1', cells: [1, 2, 3].map((n) => cell('e1', 'deepseek/a', n)) });
+            assert.strictEqual(await queue.waiting(u.subject), 3);
+            // Right after the cap's count reads the started tasks, another process's hand-off (outside the person's lock)
+            // starts one of the waiting cells, as fill does: on PostgreSQL on its own connection, on PGlite in line.
+            let handedOff = false;
+            const handOff = async () => {
+                const w = await db.one('SELECT * FROM codes_bench_waiting WHERE subject = $1 AND task_id IS NULL ORDER BY created_at, n LIMIT 1', [u.subject]);
+                const object = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
+                await t.ctx.tasks.start({ subject: u.subject, project: w.project_id, args: object(w.args), via: w.via, key: `bench:${w.id}`, actorRef: object(w.actor_ref) });
+                handedOff = true;
+            };
+            const counting = (sql) => !handedOff && /FROM run_tasks WHERE subject = \$1 AND actor_ref \? 'bench' AND created_at >= \$2/.test(sql);
+            const value = async (sql, params) => {
+                const out = await db.value(sql, params);
+                if (counting(sql)) await (process.env.CODES_TEST_STORE === 'pg' ? db.detached(handOff) : handOff());
+                return out;
+            };
+            const watched = { ...store, db: new Proxy(db, { get: (d, k) => (k === 'value' ? value : (typeof d[k] === 'function' ? d[k].bind(d) : d[k])) }) };
+            const asking = createBenchQueue({ store: watched, tasks: t.ctx.tasks, log: quiet });
+            await assert.rejects(asking.admit({ subject: u.subject, project, session: 'e2', cells: [1, 2, 3].map((n) => cell('e2', 'deepseek/a', n)), dailyCap: 5 }),
+                (e) => e.code === 'codes.bench_daily_limit', 'three used and three asked for is over five');
+            assert.ok(handedOff, 'the hand-off ran while the cap was counted');
+            assert.deepStrictEqual((await benchRows(u.subject)).filter((r) => sessionOf(r) === 'e2'), [], 'no task of the refused matrix');
+            assert.strictEqual(Number(await db.value('SELECT COUNT(*)::int FROM codes_bench_waiting WHERE subject = $1', [u.subject])), 3, 'nothing of the second matrix was admitted');
+        });
+
         await check('stop-withdraws: a benchmark task stopped or cancelled lets go of its matrix\'s waiting cells, never hands its slot to them', async () => {
             const sessionRows = (subject, session) => db.many("SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref->'bench'->>'session' = $2 ORDER BY created_at, id", [subject, session]);
             const waitingOf = (subject, session) => db.value("SELECT COUNT(*)::int AS n FROM codes_bench_waiting WHERE subject = $1 AND session = $2 AND task_id IS NULL AND cancelled_at IS NULL", [subject, session]).then(Number);
