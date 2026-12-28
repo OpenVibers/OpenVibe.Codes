@@ -99,6 +99,13 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             const was = roles.get(people.bob.subject); roles.delete(people.bob.subject);
             assert.strictEqual(await claim(), null, 'a role that is gone lets nothing go'); assert.strictEqual(await status(2), 'waiting');
             roles.set(people.bob.subject, was);
+            await call(people.bob, 'POST', `/notes/${ID(2)}/back`, { json: {} });
+            assert.strictEqual((await send(people.bob, 2)).json().status, 'waiting', 'the switch ended with the role: somebody who comes back asks first');
+            // The same while no helper asks for anything: the service looks by itself.
+            await put(people.ada, people.bob, true); roles.delete(people.bob.subject);
+            await t.ctx.workbench.send.prune(); roles.set(people.bob.subject, was);
+            assert.deepStrictEqual((await call(people.ada, 'GET', '/people')).json().people.map((p) => p.direct), [true, false]);
+            await put(people.ada, people.bob, true);
             await call(people.bob, 'POST', `/notes/${ID(2)}/back`, { json: {} }); await send(people.bob, 2); down = true;
             assert.strictEqual((await help('POST', '/claim', { json: {} })).status, 503, 'when Network cannot say, nothing goes'); down = false;
             assert.strictEqual((await claim()).id, ID(2));
@@ -212,6 +219,30 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             const again = await claim(); assert.deepStrictEqual([again.id, again.note.want], [ID(28), 'In the corner'], 'the owner\'s own change goes');
             assert.strictEqual((await help('POST', `/notes/${ID(28)}`, { json: { claim: 'é'.repeat(36), state: 'done' } })).status, 409);
             await help('POST', `/notes/${ID(28)}`, { json: { claim: again.claim, state: 'done' } });
+        });
+
+        await check('a picture nobody let go never leaves: not with the owner\'s own words, not when it is swapped while the helper reads', async () => {
+            const db = t.ctx.store.db, img = { body: WEBP, headers: { 'content-type': 'image/webp' } };
+            const letGo = async (n) => { const p = (await call(people.ada, 'GET', `/notes/${ID(n)}`)).json(); return (await call(people.ada, 'POST', `/notes/${ID(n)}/approve`, { json: { revision: p.revision, comments: p.comments.length, pictures: p.pictures_version } })).json().status; };
+            await write(people.bob, 31); await send(people.bob, 31); assert.strictEqual(await letGo(31), 'sent');
+            assert.strictEqual((await claim()).id, ID(31));
+            await call(people.bob, 'PUT', `/notes/${ID(31)}/pictures/pic_31234567`, img);
+            await write(people.ada, 31, { want: 'In the corner' });
+            await db.exec('UPDATE workbench_notes SET claim_until = 1 WHERE id = $1', [ID(31)]);
+            assert.strictEqual(await claim(), null); assert.strictEqual(await status(31), 'waiting', 'the owner wrote words and never saw Bob\'s picture');
+            // Seen and let go, it goes; and the owner's words then take nothing away.
+            assert.strictEqual(await letGo(31), 'sent');
+            const held = await claim(); assert.deepStrictEqual([held.id, held.pictures.map((p) => p.id)], [ID(31), ['pic_31234567']]);
+            await write(people.ada, 31, { want: 'In the other corner' });
+            await db.exec('UPDATE workbench_notes SET claim_until = 1 WHERE id = $1', [ID(31)]);
+            const again = await claim(); assert.deepStrictEqual([again.id, again.note.want], [ID(31), 'In the other corner']);
+            // Another file under the same picture's id, between the check and the read.
+            const { claimed } = t.ctx.workbench.send, file = await claimed(ID(31), again.claim, 'pic_31234567');
+            await call(people.bob, 'DELETE', `/notes/${ID(31)}/pictures/pic_31234567`);
+            await call(people.bob, 'PUT', `/notes/${ID(31)}/pictures/pic_31234567`, { ...img, body: WEBP2 });
+            await assert.rejects(t.ctx.workbench.picture(ID(31), 'pic_31234567', file), { status: 404 });
+            assert.ok((await t.ctx.workbench.picture(ID(31), 'pic_31234567')).bytes.equals(WEBP2), 'staff see the new one');
+            await help('POST', `/notes/${ID(31)}`, { json: { claim: again.claim, state: 'done' } });
         });
 
         await check('a website that is not ours is a reference and is never sent', async () => {

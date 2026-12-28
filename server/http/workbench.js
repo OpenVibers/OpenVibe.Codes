@@ -131,8 +131,8 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
     helper.post('/claim', run(async (_req, res) => res.json({ note: await workbench.send.claim() })));
     helper.post('/notes/:id', small, run(async (req, res) => res.json(await workbench.send.report(req.params.id, req.body || {}))));
     helper.get('/notes/:id/pictures/:pic', run(async (req, res) => {
-        await workbench.send.claimed(req.params.id, req.get('x-workbench-claim'), req.params.pic);
-        const p = await workbench.picture(req.params.id, req.params.pic);
+        const file = await workbench.send.claimed(req.params.id, req.get('x-workbench-claim'), req.params.pic);
+        const p = await workbench.picture(req.params.id, req.params.pic, file);
         res.set({ 'Content-Type': p.mime, 'X-Content-Type-Options': 'nosniff' }).send(p.bytes);
     }));
 

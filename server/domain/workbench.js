@@ -130,10 +130,10 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
 
     async function read(who, id) {
         const row = await found(id);
-        const [pictures, comments, history] = [await db.many('SELECT id, name, mime, bytes FROM workbench_pictures WHERE note_id = $1 ORDER BY created_at, id', [id]),
+        const [pictures, comments, history] = [await db.many('SELECT id, name, mime, bytes, media_id FROM workbench_pictures WHERE note_id = $1 ORDER BY created_at, id', [id]),
             await db.many('SELECT id, author, author_name, text, created_at FROM workbench_comments WHERE note_id = $1 ORDER BY created_at, id LIMIT 500', [id]),
             await db.many('SELECT at, actor_name, what, detail FROM workbench_log WHERE note_id = $1 ORDER BY id DESC LIMIT 50', [id])];
-        return { ...summary({ ...row, marks: row.note.marks.length, comments: comments.length }), may_change: mayChange(who, row), may_send: mayChange(who, row) && !!row.repository, sends_at_once: await send.direct(who), started: !!row.job, note: row.note, pictures_version: await send.picturesOf(id),
+        return { ...summary({ ...row, marks: row.note.marks.length, comments: comments.length }), may_change: mayChange(who, row), may_send: mayChange(who, row) && !!row.repository, sends_at_once: await send.direct(who), started: !!row.job, note: row.note, pictures_version: send.version(pictures),
             pictures: pictures.map((p) => ({ id: p.id, name: p.name, mime: p.mime, bytes: p.bytes })),
             comments: comments.map((c) => ({ id: c.id, author: { subject: c.author, name: c.author_name }, text: c.text, at: new Date(Number(c.created_at)).toISOString() })),
             history: history.reverse().map((h) => ({ at: new Date(Number(h.at)).toISOString(), who: h.actor_name, what: h.what, detail: h.detail })) };
@@ -249,10 +249,13 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         if (p) await dropPicture(p, 'it was not taken away');
         return { id: pictureId, deleted: true };
     }
-    /** The bytes, through Codes: a staff member's page never gets an address that works for somebody else. */
-    async function picture(id, pictureId) {
+    /**
+     * The bytes, through Codes: a staff member's page never gets an address that works for somebody else. `file`: the one
+     * file in Media that may be answered; another one kept meanwhile under the same id is not it.
+     */
+    async function picture(id, pictureId, file = null) {
         const p = ID.test(String(id)) && PICTURE.test(String(pictureId)) ? await db.maybe('SELECT * FROM workbench_pictures WHERE id = $1 AND note_id = $2', [pictureId, id]) : null;
-        if (!p) throw fail(404, 'workbench.not_found', 'there is no such picture');
+        if (!p || (file && p.media_id !== file)) throw fail(404, 'workbench.not_found', 'there is no such picture');
         try { return { mime: p.mime, bytes: await media.bytes(p.media_id, p.owner) }; } catch (e) {
             if (e && (e.status === 404 || e.status === 410)) throw fail(404, 'workbench.not_found', 'that picture is gone');
             log.warn(`[workbench] a picture could not be read from Media: ${String(e && e.message).slice(0, 120)}`);

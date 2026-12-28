@@ -58,8 +58,8 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
      * The pictures a note holds, as one value the owner's page carries back: another picture, one fewer, or another file kept
      * under the same picture's id is another value. A count would not tell a picture swapped for another.
      */
-    const version = (rows) => crypto.createHash('sha256').update(rows.map((r) => `${r.id} ${r.media_id}`).join('\n')).digest('hex').slice(0, 32);
-    const picturesOf = async (id) => version(await db.many('SELECT id, media_id FROM workbench_pictures WHERE note_id = $1 ORDER BY id', [id]));
+    const version = (rows) => crypto.createHash('sha256').update(rows.map((r) => `${r.id} ${r.media_id}`).sort().join('\n')).digest('hex').slice(0, 32);
+    const filesOf = (id) => db.many('SELECT id, media_id FROM workbench_pictures WHERE note_id = $1', [id]);
 
     /** `pictures` is the `pictures_version` of the note the owner read; left out, the owner saw no picture. */
     async function approve(who, id, revision, comments, pictures) {
@@ -72,7 +72,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             // The words and the pictures the owner read are the ones that go.
             const c = await db.one('SELECT count(*) AS n, max(created_at) AS last FROM workbench_comments WHERE note_id = $1', [id]);
             const seen = pictures === undefined || pictures === null || pictures === '' ? version([]) : String(pictures);
-            if (Number(revision) !== n.revision || Number(comments) !== Number(c.n) || seen !== await picturesOf(id)) throw Object.assign(fail(409, 'workbench.changed', 'the note was changed since you opened it: read it again'), { revision: n.revision });
+            if (Number(revision) !== n.revision || Number(comments) !== Number(c.n) || seen !== version(await filesOf(id))) throw Object.assign(fail(409, 'workbench.changed', 'the note was changed since you opened it: read it again'), { revision: n.revision });
             // Every comment read was written by then, and one written later is stamped after it (comment(), under this lock).
             const at = Math.max(now(), Number(c.last) || 0);
             await db.exec(`UPDATE workbench_notes SET status = 'sent', approved_by = $2, approved_rev = $3, approved_at = $4, updated_at = $4 WHERE id = $1`, [id, who.subject, n.revision, at]);
@@ -104,8 +104,12 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
         // While an agent works on it the job keeps the words it was given; the note only loses its leave, so a claim that
         // runs out never hands out the new ones.
         if (old.status === 'working') {
-            const may = await direct(who);
+            let may = await direct(who);
             if (may && !whole) return;
+            // Whoever saved the note had its words before them, not a picture somebody put there meanwhile: leave that was lost
+            // over a picture the claim did not have comes back only when the owner lets the note go again.
+            const n = await db.one('SELECT approved_rev, claim_pictures FROM workbench_notes WHERE id = $1', [old.id]);
+            if (may && n.approved_rev !== old.revision && (await filesOf(old.id)).some((p) => (n.claim_pictures || {})[p.id] !== p.media_id)) may = false;
             await db.exec('UPDATE workbench_notes SET approved_by = COALESCE($2, approved_by), approved_rev = $3 WHERE id = $1', [old.id, may ? who.subject : null, may ? revision : null]);
             return;
         }
@@ -137,9 +141,8 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
 
     // ── The helper on the owner's computer ──────────────────────────────────────────────────────────
     let pruned = 0;
-    /** Who is not on staff any more loses the switch too: somebody who comes back asks first. */
+    /** Who is not on staff any more loses the switch too: somebody who comes back asks first. Also every 5 minutes by itself (index.js), helper or not. */
     async function prune() {
-        if (now() - pruned < 60000) return;
         const list = await staffNow();
         if (!list.length) return;
         await db.exec('DELETE FROM workbench_direct WHERE subject <> ALL($1::text[])', [list]);
@@ -147,12 +150,13 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
     }
     /** The next note to work on, or null. A claim nobody made a job of within CLAIM_MS is free again. */
     async function claim() {
-        await prune();
+        if (now() - pruned >= 60000) await prune();
         for (let i = 0; i < 20; i++) {
             const n = await db.maybe(`SELECT id, approved_by FROM workbench_notes WHERE (status = 'sent' AND approved_rev = revision)
                 OR (status = 'working' AND claim_until < $1) ORDER BY asked_at LIMIT 1`, [now()]);
             if (!n) return null;
             const by = await allowedNow(n.approved_by);   // throws when Network cannot say: then nothing goes
+            if (!by && n.approved_by) await db.exec('DELETE FROM workbench_direct WHERE subject = $1', [n.approved_by]);   // the switch ends with the role
             const ok = !!by && await direct(by), token = crypto.randomBytes(18).toString('hex');
             const took = await store.tx(async () => {
                 const x = await locked(n.id);
@@ -168,14 +172,14 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
                     await logged(AGENTS, x.id, 'waits again', ok ? 'it was changed while an agent had it' : 'who let it go may not any more');
                     return null;
                 }
-                const files = await db.many('SELECT id, media_id FROM workbench_pictures WHERE note_id = $1', [x.id]);
+                const files = await filesOf(x.id);
                 await db.exec(`UPDATE workbench_notes SET status = 'working', claim = $2, claim_until = $3, runs = runs + 1, updated_at = $4, claim_pictures = $5::jsonb WHERE id = $1`,
                     [x.id, token, now() + CLAIM_MS, now(), JSON.stringify(Object.fromEntries(files.map((p) => [p.id, p.media_id])))]);
                 await logged(AGENTS, x.id, 'took it');
-                return { ...x, claim: token, runs: x.runs + 1 };
+                return { ...x, claim: token, runs: x.runs + 1, files: files.map((p) => p.id) };
             });
             if (!took) continue;
-            const [pictures, said] = [await db.many('SELECT id, name, mime FROM workbench_pictures WHERE note_id = $1 ORDER BY created_at, id', [took.id]),
+            const [pictures, said] = [await db.many('SELECT id, name, mime FROM workbench_pictures WHERE note_id = $1 AND id = ANY($2::text[]) ORDER BY created_at, id', [took.id, took.files]),
                 await db.many('SELECT author_name, text FROM workbench_comments WHERE note_id = $1 AND author IN ($2, $3) AND created_at > $4 AND created_at <= $5 ORDER BY created_at, id LIMIT 50',
                     [took.id, took.author, took.approved_by, Number(took.answered_at) || 0, Number(took.approved_at) || 0])];
             return { id: took.id, claim: token, run: took.runs, title: took.title, site: took.site, repository: took.repository, url: took.url, note: took.note, author: took.author_name,
@@ -207,15 +211,16 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             return { id, status };
         });
     }
-    /** `pictureId`: only the file that went with this claim, never another one kept meanwhile under the same id. */
+    /** The file in Media that went with this claim under `pictureId`; never another one kept meanwhile under the same id. */
     async function claimed(id, token, pictureId) {
         const n = await found(id);
         if (n.status !== 'working' || !holds(n, token)) throw fail(409, 'workbench.claim', 'this note is not yours to read any more');
         const p = await db.maybe('SELECT media_id FROM workbench_pictures WHERE id = $1 AND note_id = $2', [String(pictureId), id]);
         if (!p || (n.claim_pictures || {})[String(pictureId)] !== p.media_id) throw fail(404, 'workbench.not_found', 'that picture did not go with this note');
+        return p.media_id;
     }
 
-    return { ask, approve, takeBack, changed, people, setDirect, claim, report, claimed, direct, picturesOf };
+    return { ask, approve, takeBack, changed, people, setDirect, claim, report, claimed, direct, version, prune };
 }
 
 module.exports = { createWorkbenchSend, AGENTS, CLAIM_MS, WORK_MS };
