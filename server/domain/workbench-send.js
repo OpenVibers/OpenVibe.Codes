@@ -25,7 +25,7 @@ const CLAIM_MS = 15 * 60000, WORK_MS = 24 * 3600000;
 const JOB = /^[a-z]{2,5}:[A-Za-z0-9._-]{1,120}$/, PR = /^https:\/\/github\.com\/OpenVibers\/[A-Za-z0-9._-]{1,80}\/pull\/\d{1,7}$/;
 const fail = (status, code, message) => Object.assign(new Error(message), { status, code });
 
-function createWorkbenchSend({ store, found, logged, mayChange, words, now = Date.now, comment, allowedNow }) {
+function createWorkbenchSend({ store, found, logged, mayChange, words, now = Date.now, comment, allowedNow, staffNow = async () => [] }) {
     const { db } = store;
     const direct = async (who) => who.owner || !!await db.maybe('SELECT 1 AS x FROM workbench_direct WHERE subject = $1', [who.subject]);
     const locked = (id) => db.one('SELECT * FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
@@ -97,6 +97,13 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
 
     /** Inside save()'s or addPicture()'s transaction, after a change: words nobody let go do not go, nor a note about another website. */
     async function changed(who, old, revision, repository = old.repository) {
+        // While an agent works on it the job keeps the words it was given; the note only loses its leave, so a claim that
+        // runs out never hands out the new ones.
+        if (old.status === 'working') {
+            const may = await direct(who);
+            await db.exec('UPDATE workbench_notes SET approved_by = COALESCE($2, approved_by), approved_rev = $3 WHERE id = $1', [old.id, may ? who.subject : null, may ? revision : null]);
+            return;
+        }
         if (old.status !== 'sent' && old.status !== 'waiting') return;
         if (!repository) {
             await db.exec(`UPDATE workbench_notes SET status = 'open', approved_by = NULL, approved_rev = NULL, approved_at = NULL WHERE id = $1`, [old.id]);
@@ -124,8 +131,18 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
     }
 
     // ── The helper on the owner's computer ──────────────────────────────────────────────────────────
+    let pruned = 0;
+    /** Who is not on staff any more loses the switch too: somebody who comes back asks first. */
+    async function prune() {
+        if (now() - pruned < 10 * 60000) return;
+        const list = await staffNow();
+        if (!list.length) return;
+        await db.exec('DELETE FROM workbench_direct WHERE subject <> ALL($1::text[])', [list]);
+        pruned = now();
+    }
     /** The next note to work on, or null. A claim nobody made a job of within CLAIM_MS is free again. */
     async function claim() {
+        await prune();
         for (let i = 0; i < 20; i++) {
             const n = await db.maybe(`SELECT id, approved_by FROM workbench_notes WHERE (status = 'sent' AND approved_rev = revision)
                 OR (status = 'working' AND claim_until < $1) ORDER BY asked_at LIMIT 1`, [now()]);
@@ -134,16 +151,16 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             const ok = !!by && await direct(by), token = crypto.randomBytes(18).toString('hex');
             const took = await store.tx(async () => {
                 const x = await locked(n.id);
-                const free = (x.status === 'sent' && x.approved_rev === x.revision) || (x.status === 'working' && Number(x.claim_until) < now());
+                const lapsed = x.status === 'working' && Number(x.claim_until) < now(), free = (x.status === 'sent' && x.approved_rev === x.revision) || lapsed;
                 if (!free || x.approved_by !== n.approved_by) return null;
                 if (!x.repository) {
                     await db.exec(`UPDATE workbench_notes SET status = 'open', approved_by = NULL, approved_rev = NULL, approved_at = NULL, claim = NULL, claim_until = NULL, updated_at = $2 WHERE id = $1`, [x.id, now()]);
                     await logged(AGENTS, x.id, 'not sent', 'this website is not ours');
                     return null;
                 }
-                if (!ok) {
+                if (!ok || (lapsed && x.approved_rev !== x.revision)) {
                     await db.exec(`UPDATE workbench_notes SET status = 'waiting', approved_by = NULL, approved_rev = NULL, approved_at = NULL, claim = NULL, claim_until = NULL, updated_at = $2 WHERE id = $1`, [x.id, now()]);
-                    await logged(AGENTS, x.id, 'waits again', 'who let it go may not any more');
+                    await logged(AGENTS, x.id, 'waits again', ok ? 'it was changed while an agent had it' : 'who let it go may not any more');
                     return null;
                 }
                 await db.exec(`UPDATE workbench_notes SET status = 'working', claim = $2, claim_until = $3, runs = runs + 1, updated_at = $4 WHERE id = $1`, [x.id, token, now() + CLAIM_MS, now()]);
@@ -160,7 +177,8 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
         return null;
     }
 
-    const holds = (n, token) => typeof token === 'string' && token.length === 36 && !!n.claim && crypto.timingSafeEqual(Buffer.from(n.claim), Buffer.from(token.slice(0, 36).padEnd(36, ' ')));
+    const digest = (v) => crypto.createHash('sha256').update(v).digest();
+    const holds = (n, token) => typeof token === 'string' && token.length === 36 && !!n.claim && crypto.timingSafeEqual(digest(n.claim), digest(token));
     /** { claim, state: 'working' | 'question' | 'done' | 'failed', job?, pull_request?, text? } */
     async function report(id, b = {}) {
         await found(id);

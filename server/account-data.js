@@ -194,6 +194,11 @@ function create({ db, log = console }) {
             return files;
         },
         extraErase: async (t, subjects, { erased, retained, add }) => {
+            // Who asked to send somebody else's note, or let it go: a note on its way without them waits for the owner again.
+            if (await exists(t, 'workbench_notes')) {
+                await t.exec('UPDATE workbench_notes SET asked_by = NULL WHERE asked_by = ANY($1::text[])', [subjects]);
+                await t.exec("UPDATE workbench_notes SET approved_by = NULL, approved_rev = NULL, approved_at = NULL, status = CASE WHEN status = 'sent' THEN 'waiting' ELSE status END WHERE approved_by = ANY($1::text[])", [subjects]);
+            }
             const rows = await t.many('SELECT id FROM run_tasks WHERE subject = ANY($1::text[])', [subjects]);
             if (rows.length) {
                 const ids = rows.map((r) => r.id);

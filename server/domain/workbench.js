@@ -65,7 +65,7 @@ function clean(input) {
     return { note, title: line(first, 140) || `${marks.length} ${marks.length === 1 ? 'mark' : 'marks'}`, site: new URL(page.url).hostname, places: placesOf(page.url, marks) };
 }
 
-function createWorkbench({ store, media, repositoryOf = () => null, staffOf = async () => null, now = Date.now, log = console }) {
+function createWorkbench({ store, media, repositoryOf = () => null, staffOf = async () => null, staffAll = async () => [], now = Date.now, log = console }) {
     const { db } = store;
     const logged = (who, noteId, what, detail) => db.exec('INSERT INTO workbench_log (at, actor, actor_name, note_id, what, detail) VALUES ($1, $2, $3, $4, $5, $6)', [now(), who.subject, who.name, noteId, what, detail ? line(detail, 300) : null]);
     const mayChange = (who, row) => who.owner || row.author === who.subject;
@@ -222,7 +222,8 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
                 const have2 = await db.one('SELECT count(*) AS n FROM workbench_pictures WHERE note_id = $1', [id]);
                 if (Number(have2.n) >= MAX.pictures) throw fail(422, 'workbench.pictures', `a note holds up to ${MAX.pictures} pictures`);
                 // A picture is part of what goes: like a changed word, it goes only when somebody who may send put it there.
-                await send.changed(who, await db.one('SELECT id, status, repository FROM workbench_notes WHERE id = $1', [id]), row.revision);
+                const held = await db.one('SELECT id, status, revision, repository FROM workbench_notes WHERE id = $1', [id]);
+                await send.changed(who, held, held.revision);
                 const r = await db.maybe('INSERT INTO workbench_pictures (id, note_id, media_id, owner, name, mime, bytes, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING RETURNING id', [pictureId, id, put.id, row.author, line(name, 80) || 'Picture', mime, bytes.length, now()]);
                 if (!r) throw fail(409, 'workbench.picture', 'that picture is being kept by another request; send it again');
                 return true;
@@ -259,7 +260,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         }
     }
 
-    const send = createWorkbenchSend({ store, found, logged, mayChange, words, now, comment, allowedNow: async (subject) => (subject ? await staffOf(subject) : null) });
+    const send = createWorkbenchSend({ store, found, logged, mayChange, words, now, comment, allowedNow: async (subject) => (subject ? await staffOf(subject) : null), staffNow: async () => (await staffAll()).map((s) => s.subject) });
     return { save, list, filters, read, same, comment, setStatus, remove, addPicture, removePicture, picture, send };
 }
 
