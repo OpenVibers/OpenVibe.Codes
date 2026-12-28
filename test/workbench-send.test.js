@@ -188,20 +188,20 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
         await check('words and pictures changed while an agent has the note never go out with a claim that ran out', async () => {
             const db = t.ctx.store.db;
             await call(people.ada, 'PUT', `/people/${people.bob.subject}`, { json: { direct: false } });
-            await write(people.bob, 7); assert.strictEqual((await send(people.bob, 7)).json().status, 'waiting');
-            const page = (await call(people.ada, 'GET', `/notes/${ID(7)}`)).json();
-            assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(7)}/approve`, { json: { revision: page.revision, comments: 0, pictures: page.pictures_version } })).json().status, 'sent');
-            assert.strictEqual((await claim()).id, ID(7));
-            await call(people.bob, 'PUT', `/notes/${ID(7)}/pictures/pic_72345678`, { body: WEBP, headers: { 'content-type': 'image/webp' } });
-            assert.strictEqual(await status(7), 'working', 'the job goes on with what it was given');
-            await db.exec('UPDATE workbench_notes SET claim_until = 1 WHERE id = $1', [ID(7)]);
-            assert.strictEqual(await claim(), null); assert.strictEqual(await status(7), 'waiting', 'the owner has not seen that picture');
-            await write(people.ada, 8); await send(people.ada, 8); assert.strictEqual((await claim()).id, ID(8));
-            await write(people.ada, 8, { want: 'In the corner' });
-            await db.exec('UPDATE workbench_notes SET claim_until = 1 WHERE id = $1', [ID(8)]);
-            const again = await claim(); assert.deepStrictEqual([again.id, again.note.want], [ID(8), 'In the corner'], 'the owner\'s own change goes');
-            assert.strictEqual((await help('POST', `/notes/${ID(8)}`, { json: { claim: 'é'.repeat(36), state: 'done' } })).status, 409);
-            await help('POST', `/notes/${ID(8)}`, { json: { claim: again.claim, state: 'done' } });
+            await write(people.bob, 27); assert.strictEqual((await send(people.bob, 27)).json().status, 'waiting');
+            const page = (await call(people.ada, 'GET', `/notes/${ID(27)}`)).json();
+            assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(27)}/approve`, { json: { revision: page.revision, comments: 0, pictures: page.pictures_version } })).json().status, 'sent');
+            assert.strictEqual((await claim()).id, ID(27));
+            await call(people.bob, 'PUT', `/notes/${ID(27)}/pictures/pic_27234567`, { body: WEBP, headers: { 'content-type': 'image/webp' } });
+            assert.strictEqual(await status(27), 'working', 'the job goes on with what it was given');
+            await db.exec('UPDATE workbench_notes SET claim_until = 1 WHERE id = $1', [ID(27)]);
+            assert.strictEqual(await claim(), null); assert.strictEqual(await status(27), 'waiting', 'the owner has not seen that picture');
+            await write(people.ada, 28); await send(people.ada, 28); assert.strictEqual((await claim()).id, ID(28));
+            await write(people.ada, 28, { want: 'In the corner' });
+            await db.exec('UPDATE workbench_notes SET claim_until = 1 WHERE id = $1', [ID(28)]);
+            const again = await claim(); assert.deepStrictEqual([again.id, again.note.want], [ID(28), 'In the corner'], 'the owner\'s own change goes');
+            assert.strictEqual((await help('POST', `/notes/${ID(28)}`, { json: { claim: 'é'.repeat(36), state: 'done' } })).status, 409);
+            await help('POST', `/notes/${ID(28)}`, { json: { claim: again.claim, state: 'done' } });
         });
 
         await check('a website that is not ours is a reference and is never sent', async () => {
