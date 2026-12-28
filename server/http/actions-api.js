@@ -44,7 +44,7 @@ function createActionsApi({ config, store, keys, run, actorLimits, tasks = null,
         const cutoff = store.now() - 30 * 86_400_000;
         const rows = await store.db.many(`SELECT * FROM run_tasks
             WHERE subject = $1 AND (state = ANY($2) OR updated_at >= $3)
-            ORDER BY updated_at DESC
+            ORDER BY (state = ANY($2)) DESC, updated_at DESC
             LIMIT 50`, [req.principal.subject, RUNNING, cutoff]);
         res.json({ items: rows.map((row) => items.toItem(row, taskStore.present(row))) });
     });

@@ -53,7 +53,7 @@ const DAY = 86_400_000;
         const oldId = ids.newId('task');
         const theirsId = ids.newId('task');
 
-        await check('only that person\'s tasks, newest first, with the buckets, actions, text and links common.action-item@1 allows', async () => {
+        await check('only that person\'s tasks, active then terminal, newest first in each group, with the buckets, actions, text and links common.action-item@1 allows', async () => {
             await addTask({ id: queuedOld, state: 'queued', created: now - 40 * DAY, prompt: 'Still waiting' });
             await addTask({ id: running, state: 'running', created: now - 2 * 3600_000, prompt: '# Running **now**' });
             await addTask({ id: doneId, state: 'succeeded', created: now - 2 * DAY, updated: now - DAY, prompt: '<b>Fix</b> **the** [bug](https://example.com)', result: { ok: true, agents: ['deepseek'], summary: '<p>All **done** &amp; shipped.</p>', cost_usd: 0.0011, files: [{ path: 'a.js', added: 1, removed: 0 }], log: [{ t: 'tool' }, { t: 'text' }, { t: 'tool' }] } });
@@ -89,8 +89,8 @@ const DAY = 86_400_000;
                 assert.ok(it.title.length <= 160 && (!it.summary || it.summary.length <= 400) && (!it.error || it.error.length <= 400));
                 assert.ok(!/[<>*_`]/.test(it.title) && !/[<>*_`]/.test(it.summary || '') && !/[<>*_`]/.test(it.error || ''));
             }
-            const times = body.items.map((i) => i.updated_at);
-            assert.deepStrictEqual(times, [...times].sort().reverse(), 'newest updated_at first');
+            assert.deepStrictEqual(body.items.map((i) => i.id), [running, queuedOld, doneId, failedId, cancelledId, expiredId],
+                'active tasks first, then terminal tasks, newest updated_at first in each group');
         });
 
         await check('only a task stopped by a merge conflict has conflict state in the Action Center', async () => {
