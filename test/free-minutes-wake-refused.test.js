@@ -4,7 +4,8 @@
  * no to the retry, the fix is settled as one that could not start, but the first send may still have made a job that
  * runs on a shared node. So the fix's hold is not given back on that no: the late job's events name it (by its Run
  * key), record when it started and settle it at what it ran. A plain refusal, with no lost answer before it, gives the
- * hold back as before. Real signed event ingress and migrated Codes stores; Run is a fixture that keeps its jobs by key.
+ * hold back as before. A fix on a day whose free minutes are used is refused the same way: nothing is sent and its claim
+ * is released, never left unknown and retried. Real signed event ingress and migrated Codes stores; Run is a fixture that keeps its jobs by key.
  */
 const assert = require('node:assert/strict');
 const { ids } = require('openvibe-contracts');
@@ -161,6 +162,39 @@ const runEvent = (j, state, timings) => ev(`run.job.${state === 'running' ? 'sta
             await outcome(red(n), 'ignored:fix_refused');
             const h = await holdOf(sent[i].key);
             assert.deepEqual([h.state, Number(h.used_ms)], ['settled', 0], 'Run never had the job: nothing was used');
+        });
+
+        await check('a fix on a day whose free minutes are used is refused and its claim released, not left unknown and retried', async () => {
+            const n = 4204;
+            const bo = t.network.addUser('bo');
+            const args = parseArgs(JSON.stringify({ repo: REPO, prompt: 'Fix a fixture typo', agent: 'claude-code', permission: 'edit', push: { pull_request: true } }));
+            const initial = await t.ctx.tasks.start({ subject: bo.subject, project: PROJECT, args });
+            const job = { state: 'succeeded', result: { ok: true, summary: 'done', push: { pushed: true, branch: `fixture-${n}`, pull_request: `${REPO}/pull/${n}` } },
+                timings: { started_at: at(), finished_at: at() } };
+            await t.ctx.tasks.applyEvent(initial, { state: 'succeeded', job, timings: job.timings });
+            // Other jobs of hers hold the rest of today's minutes on the shared node.
+            for (let k = 0; (await t.ctx.freeMinutes.policy(bo.subject)).left_minutes > 0; k++) {
+                await t.ctx.freeMinutes.hold({ subject: bo.subject, key: `fmk-bo-${k}`, node: SHARED, wallMs: 90 * MIN });
+            }
+            const holds = () => db.many('SELECT id, state FROM codes_free_minute_holds WHERE subject = $1 ORDER BY id', [bo.subject]);
+            const before = await holds();
+            const i = sent.length;
+            const failing = red(n);
+            const r = await deliver(failing);
+            assert.equal(r.status, 200, `a used-up day is a refusal, not a "Run did not confirm" retry: ${r.status} ${r.text}`);
+            assert.equal(r.json().outcome, 'ignored:fix_refused', r.text);
+            assert.equal(sent.length, i, 'nothing was sent to Run');
+            const b = await binding(n);
+            assert.equal(b.wake_claim, null, 'the claim is released, so her own next comment is not blocked behind it');
+            assert.equal(Number(b.fix_count), 0, 'no automatic fix is spent');
+            const fix = await db.maybe('SELECT * FROM run_tasks WHERE subject = $1 AND id <> $2', [bo.subject, initial.id]);
+            assert.ok(fix && fix.state === 'failed' && /free minutes/.test(fix.outcome_note || fix.error || ''), `the fix says why it did not start: ${fix && (fix.outcome_note || fix.error)}`);
+            assert.deepEqual(await holds(), before, 'the refused fix takes no hold and changes none');
+            // Events delivers the same check again: still nothing is sent, held or spent.
+            assert.equal((await deliver(failing)).status, 200);
+            assert.equal(sent.length, i, 'the repeat sends nothing');
+            assert.deepEqual(await holds(), before);
+            assert.equal(Number((await binding(n)).fix_count), 0);
         });
     } finally {
         await t.close();

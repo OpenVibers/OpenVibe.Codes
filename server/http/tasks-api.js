@@ -47,6 +47,7 @@ const start = require('./start');
 const models = require('../data/models');
 const roads = require('openvibe-sdk/agents/roads');
 const { roadFacts } = require('../domain/fleet');
+const machineChoice = require('../domain/machine-choice');
 const { readiness, SETUP } = require('../domain/readiness');
 
 const USER = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -472,6 +473,40 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         if (mode === 'create' && scratch && !asksToMake(text)) {
             return problem(req, res, 422, 'codes.repo_needed', 'Which repository? Name one of yours, or say what to build ("Build a landing page for my stream") and Codes starts a new one.');
         }
+        // The composer's choice, through the Frame's run start (openvibe-shared 4.259.0; the owner, 11-15: "choose your
+        // harness … configure your model … choose a node"): a harness from GET /api/v1/harnesses, a model it offers
+        // (one it does not offer leaves the harness's own choice), and the person's computer, checked by Link.
+        const harnessIn = String(first(b.harness) || '').trim().slice(0, 64);
+        const modelIn = String(first(b.model) || '').trim().slice(0, 120);
+        let who = null;
+        if (harnessIn) {
+            const aiCatalog = !!(config.aiCatalog && config.aiCatalog.enabled);
+            who = models.parse(`${harnessIn}|${modelIn}`, harnesses, { aiCatalog }) || models.parse(`${harnessIn}|`, harnesses, { aiCatalog });
+        }
+        // A request that starts a task (not the handover below) is refused here, before a scratch repository is made.
+        const startsTask = mode !== 'create' || scratch;
+        if (harnessIn && (!who || !who.agent) && startsTask) return problem(req, res, 422, 'codes.agent_unknown', 'harness is one of GET /api/v1/harnesses, or absent for the router to pick');
+        const header = String(req.headers.authorization || '');
+        const token = req.token || (req.viewer && req.viewer.token) || (header.startsWith('Bearer ') ? header.slice(7).trim() : null);
+        // The person's computer: Link checks it is theirs and can run coding tasks, then the task is pinned to it. It is
+        // checked before anything is made for the task (a scratch repository below), so a refused machine leaves nothing.
+        let pin = null;
+        const machineIn = String(first(b.machine) || '').trim();
+        if (machineIn && startsTask) {
+            if (!machines || typeof machines.pick !== 'function') return problem(req, res, 503, 'codes.machines_unavailable', 'Codes cannot reach Link to check that computer right now');
+            const chosen = await machines.pick(token, machineIn).catch(() => null);
+            if (!chosen || !chosen.ok || !chosen.choice || !chosen.choice.id) return problem(req, res, 409, 'codes.machine_unavailable', (chosen && chosen.problem && chosen.problem.detail) || 'Link could not check that computer.');
+            pin = chosen.choice.id;
+            // The site's twin (POST /chat): the agent the task runs must be signed in on that computer now (plan new 49).
+            // That is the agent start() will run: a model plan (named here, or the person's own) runs openvibe-ai.
+            const wantsPlan = b.plan != null || b.preset != null;
+            const agentId = typeof taskStore.agentOf === 'function'
+                ? taskStore.agentOf({ agent: who && who.agent ? who.agent : null, ...(wantsPlan ? { plan: true } : {}) })
+                : (wantsPlan ? 'openvibe-ai' : (who && who.agent) || null);
+            const offer = agentId ? harnesses.list().find((h) => h.id === agentId) : null;
+            const ready = await machineChoice.check({ fleet, subject: p.subject, token, pin, agent: agentId, name: (offer && offer.name) || agentId });
+            if (!ready.ok) return problem(req, res, 409, 'codes.machine_not_ready', ready.detail);
+        }
         if (mode === 'create' && scratch) {
             const out = await makeScratchRepo(p, text);
             if (out.repo) { madeRepo = out.repo; repoIn = out.repo.clone_url; mode = 'repo'; }
@@ -527,17 +562,6 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
                     : 'Pick a repository (owner/name or any Git URL), choose an OpenVibe site, or start something new.');
             }
         }
-        // The composer's choice, through the Frame's run start (openvibe-shared 4.259.0; the owner, 11-15: "choose your
-        // harness … configure your model … choose a node"): a harness from GET /api/v1/harnesses, a model it offers
-        // (one it does not offer leaves the harness's own choice), and the person's computer, checked by Link.
-        const harnessIn = String(first(b.harness) || '').trim().slice(0, 64);
-        const modelIn = String(first(b.model) || '').trim().slice(0, 120);
-        let who = null;
-        if (harnessIn) {
-            const aiCatalog = !!(config.aiCatalog && config.aiCatalog.enabled);
-            who = models.parse(`${harnessIn}|${modelIn}`, harnesses, { aiCatalog }) || models.parse(`${harnessIn}|`, harnesses, { aiCatalog });
-            if (!who || !who.agent) return problem(req, res, 422, 'codes.agent_unknown', 'harness is one of GET /api/v1/harnesses, or absent for the router to pick');
-        }
         let args;
         try {
             args = parseArgs(JSON.stringify({ repo: repoUrl, prompt: text, permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}),
@@ -545,8 +569,6 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         } catch (e) {
             return problem(req, res, 422, 'codes.task_invalid', e.message);
         }
-        const header = String(req.headers.authorization || '');
-        const token = req.token || (req.viewer && req.viewer.token) || (header.startsWith('Bearer ') ? header.slice(7).trim() : null);
         let project = null;
         try {
             project = await taskStore.latestProject(p.subject)
@@ -564,16 +586,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         // Run test on ov-node-01 made its change and left it uncommitted twice); a caller that says push: false keeps it.
         const jobInput = (repo, prompt, briefText = null) => JSON.stringify({ repo, prompt, ...(briefText ? { brief_text: briefText } : {}), permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}),
             ...(b.push === false ? {} : { push: { pull_request: b.pull_request !== false } }) });
-        // The person's computer: Link checks it is theirs and can run coding tasks, then the task is pinned to it.
-        let pin = null;
-        const machineIn = String(first(b.machine) || '').trim();
-        if (machineIn) {
-            if (!machines || typeof machines.pick !== 'function') return problem(req, res, 503, 'codes.machines_unavailable', 'Codes cannot reach Link to check that computer right now');
-            const chosen = await machines.pick(token, machineIn).catch(() => null);
-            if (!chosen || !chosen.ok || !chosen.choice || !chosen.choice.id) return problem(req, res, 409, 'codes.machine_unavailable', (chosen && chosen.problem && chosen.problem.detail) || 'Link could not check that computer.');
-            pin = chosen.choice.id;
-        }
         let firstRow = null;
+        const notStarted = [];
         try {
             if (targets && targets.length > 1) {
                 // One request across several projects: a task for each, each told what the others are, like the site.
@@ -583,7 +597,16 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
                     // The span note is Codes' own text: the person's words travel beside it for the skills brief.
                     const each = { ...parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000), text)),
                         ...(args.plan ? { plan: args.plan, plan_source: args.plan_source, preset: args.preset, model_fallbacks: args.model_fallbacks } : {}) };
-                    const row = await taskStore.start({ subject: p.subject, project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                    let row;
+                    try {
+                        row = await taskStore.start({ subject: p.subject, project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                    } catch (e) {
+                        // The day's free minutes on shared nodes ran out part way (plan new 269): the parts that started
+                        // run, so the answer names them and lists the rest with why, never a refusal over a running task.
+                        if (!firstRow || !e || e.code !== 'codes.free_minutes_used') throw e;
+                        notStarted.push(...targets.slice(i).map((y) => ({ repository: y.repository, code: e.code, detail: String(e.message).slice(0, 300) })));
+                        break;
+                    }
                     if (!firstRow) firstRow = row;
                 }
             } else {
@@ -598,7 +621,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
             await db.query('UPDATE run_tasks SET made_repo = $2::jsonb WHERE id = $1', [firstRow.id, JSON.stringify({ full_name: String(madeRepo.full_name).slice(0, 164), url: String(madeRepo.html_url).slice(0, 500) })])
                 .catch((e) => log.warn(`[Codes] task ${firstRow.id}: the made repository was not kept: ${String((e && e.message) || e).slice(0, 160)}`));
         }
-        return res.status(201).json({ id: firstRow.id, url: `${config.baseUrl}/tasks/${firstRow.id}`, ...(madeRepo ? { repository: { full_name: madeRepo.full_name, html_url: madeRepo.html_url, private: madeRepo.private } } : {}) });
+        return res.status(201).json({ id: firstRow.id, url: `${config.baseUrl}/tasks/${firstRow.id}`, ...(madeRepo ? { repository: { full_name: madeRepo.full_name, html_url: madeRepo.html_url, private: madeRepo.private } } : {}),
+            ...(notStarted.length ? { not_started: notStarted } : {}) });
     }
 
     r.post('/tasks', guardAny('codes.task.start'), actorLimits.budget('codes.task.start'), json, async (req, res) => {
