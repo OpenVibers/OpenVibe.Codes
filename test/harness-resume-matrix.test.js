@@ -333,9 +333,14 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
         assert.strictEqual(countOf(argvSince(before).at(-1).argv.join(' '), 'SKILLBODY-MARKER'), 1, 'the person\'s briefText selects the skill');
     });
 
-    await check('agentPrompt: a conductor job is never briefed, even when it opted in', () => {
-        const p = agentPrompt({ prompt: 'use ship-it to merge', skills: true, kind: 'conductor' }, work);
-        assert.strictEqual(countOf(p, 'SKILLBODY-MARKER'), 0, 'conductor prompts carry no skills block');
+    await check("agentPrompt: a conductor is briefed once from the owner's current message, never from its generated prompt", () => {
+        // main's rule (item 68): a conductor turn selects skills only from message_prompt, the verified owner text.
+        const legacy = agentPrompt({ prompt: 'use ship-it to merge', skills: true, kind: 'conductor' }, work);
+        assert.strictEqual(countOf(legacy, 'SKILLBODY-MARKER'), 0, 'no owner text: the generated prompt selects nothing');
+        const owned = agentPrompt({ prompt: 'catch-up\nuse ship-it to merge', message_prompt: 'use ship-it to merge', skills: true, kind: 'conductor' }, work);
+        assert.strictEqual(countOf(owned, 'SKILLBODY-MARKER'), 1, "the owner's message selects the skill, once");
+        const off = agentPrompt({ prompt: 'use ship-it to merge', message_prompt: 'use ship-it to merge', kind: 'conductor' }, work);
+        assert.strictEqual(countOf(off, 'SKILLBODY-MARKER'), 0, 'not opted in: no brief');
     });
 
     await check('fallback handoff preserves the brief exactly once', async () => {

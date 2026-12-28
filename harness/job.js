@@ -248,6 +248,11 @@ function parseArgs(raw, env = process.env) {
             taskId: typeof a.task_id === 'string' && /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/.test(a.task_id) ? a.task_id : null,
             model: typeof a.model === 'string' && a.model.length <= 100 ? a.model : null,
             ...(effort ? { effort } : {}),
+            // The same skills tri-state as a code job (the server's applyPrefs puts the person's per-agent
+            // preference here): explicit true/false stands; only unset inherits CODES_SKILLS_LOADER. Without
+            // carrying it, a conductor turn dropped the preference the dispatch had applied.
+            ...(a.skills === false ? { skills: false } : a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {}),
+            ...(typeof a.message_prompt === 'string' && a.message_prompt.trim() ? { message_prompt: a.message_prompt.trim().slice(0, 16000) } : {}),
             agent,
             ...(files.length ? { attachments: files } : {}),
             ...(resume ? { resume } : {}),
@@ -327,8 +332,9 @@ function parseArgs(raw, env = process.env) {
         // It is prepended to the prompt in runJob, so every harness (CLI or API) gets it the same way.
         ...(typeof a.knowledge === 'string' && a.knowledge.trim() ? { knowledge: a.knowledge.trim().slice(0, 4000) } : {}),
         // The repository's own skills (Release 2, feat 9): metadata in the prompt, a body only when the task matches.
-        // Off unless the job asks (or CODES_SKILLS_LOADER=1): an existing prompt must not grow silently.
-        ...(a.skills === false ? { skills: false } : (a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {})),
+        // Tri-state: an explicit true/false (the job's own ask, or the person's saved switch carried by
+        // applyPrefs) stands over the runner default; only unset inherits CODES_SKILLS_LOADER=1.
+        ...(a.skills === false ? { skills: false } : a.skills === true || /^(1|true|on|yes)$/i.test(String(env.CODES_SKILLS_LOADER || '')) ? { skills: true } : {}),
         // The conversation's work so far (Codes L31 CH4): applied to the clone before the agent starts.
         ...(typeof a.base_patch === 'string' && a.base_patch.trim() && a.base_patch.length <= MAX_PATCH ? { base_patch: a.base_patch } : {}),
         // W1-R01: the receipt an earlier, unfinished attempt of the same task left (restored only if it verifies).
@@ -985,6 +991,15 @@ function personText(job) {
 }
 
 /**
+ * What a job's skills are selected from. A conductor's prompt is generated (the catch-up, the setup), so only this
+ * turn's verified owner text counts, and a conductor turn without it selects nothing; any other job uses personText.
+ */
+function skillsText(job) {
+    if (job.kind === 'conductor') return typeof job.message_prompt === 'string' ? job.message_prompt : '';
+    return personText(job);
+}
+
+/**
  * The prompt the agent gets: the knowledge block the server recalled (when there is one), the person's brief, and — for
  * a code task — the one line that lets the next run learn from this one. Every adapter takes the prompt as its brief,
  * so this is the same for a CLI harness and an API model.
@@ -995,12 +1010,14 @@ function agentPrompt(job, cwd = null, { skipSkills = false } = {}) {
     parts.push(job.prompt);
     // Skills live in the checkout; discovery runs after the clone. A skill body is loaded only when the task names
     // the skill or matches its when-to-use words, and references stay files the agent opens itself. This is the one
-    // place a server job's prompt gets the brief, matched against the person's own words (personText: the server's
-    // brief_text, or the prompt as the job received it, before runJob appended the map and the attached files);
-    // plan jobs defer it to their build/repair steps (skipSkills + runModelPlan's briefBlock).
-    if (job.skills && cwd && !skipSkills && job.kind !== 'conductor') {
+    // place a server job's prompt gets the brief, matched against the person's own words (skillsText: a conductor's
+    // verified owner text of this turn, otherwise the server's brief_text or the prompt as the job received it, before
+    // runJob appended the map and the attached files); plan jobs defer it to their build/repair steps (skipSkills +
+    // runModelPlan's briefBlock).
+    const matchPrompt = skillsText(job);
+    if (job.skills && cwd && !skipSkills && matchPrompt.trim()) {
         try {
-            const loaded = skills.brief(skills.index(cwd).skills, { prompt: personText(job), root: cwd });
+            const loaded = skills.brief(skills.index(cwd).skills, { prompt: matchPrompt, root: cwd });
             if (loaded.block) parts.push(loaded.block);
         } catch { /* an unreadable skills folder never fails the task */ }
     }
@@ -1315,8 +1332,8 @@ async function runJob({ input, harness, emit, writeResult, env = process.env, tm
                 // runner, which adds it to build/repair steps only — verifier and review steps never receive it,
                 // and no step re-matches it against text that already contains the block.
                 let briefBlock = '';
-                if (job.skills && job.kind !== 'conductor') {
-                    try { briefBlock = skills.brief(skills.index(work).skills, { prompt: personText(job), root: work }).block || ''; } catch { briefBlock = ''; }
+                if (job.skills && skillsText(job).trim()) {
+                    try { briefBlock = skills.brief(skills.index(work).skills, { prompt: skillsText(job), root: work }).block || ''; } catch { briefBlock = ''; }
                 }
                 yield await runModelPlan({
                     plan: job.plan, task: agentPrompt(job, work, { skipSkills: true }), briefBlock, harness, cwd: work,

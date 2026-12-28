@@ -98,6 +98,20 @@ function inside(dir, rel) {
     return p.startsWith(root) ? p : null;
 }
 
+/**
+ * The checkout boundary, on resolved paths: a file counts as inside `root` only when its real path (every
+ * symlink followed) sits under the root's real path. A symlinked skills root, a symlinked skill folder or a
+ * reference that links out of the checkout therefore never reaches a prompt (item 68). A path that cannot be
+ * resolved is outside.
+ */
+function realInside(root, file) {
+    try {
+        const rootReal = fs.realpathSync(root);
+        const fileReal = fs.realpathSync(file);
+        return fileReal === rootReal || fileReal.startsWith(rootReal + path.sep);
+    } catch { return false; }
+}
+
 /** The references and scripts a skill names, each with whether it is really there. */
 function filesOf(dir, meta, body) {
     const declared = {
@@ -259,6 +273,7 @@ function index(root, { roots = [] } = {}) {
             // Size, regular-file and in-checkout limits are enforced BEFORE read() opens anything:
             // an oversized, symlinked-out or non-file SKILL.md is reported and never read.
             examined += 1;
+            if (!realInside(base, path.join(dir, name))) { errors.push({ file: path.join(dir, name), name, errors: ['the skill folder leaves the checkout'] }); continue; }
             const skillMd = path.join(dir, name, 'SKILL.md');
             let refused = null;
             try {
@@ -289,14 +304,15 @@ function load(skill) {
     return String(skill.body || '');
 }
 
-/** One reference or script, on demand; null when the skill did not declare it or the file is gone.
- *  Bounded like SKILL.md reads: only a regular file within the size cap whose real path stays inside the
+/** One reference or script, on demand; null when the skill did not declare it, the file is gone, or it resolves
+ *  outside the skill folder. Bounded like SKILL.md reads: only a regular file within the size cap whose real path stays inside the
  *  skill's own folder (and the checkout it was read from) is opened — a symlinked-out or oversized reference is
  *  never read. */
 function readReference(skill, name) {
     if (!skill || !skill.valid) return null;
     const f = (skill.files || []).find((x) => x.name === name && x.exists && x.path);
     if (!f) return null;
+    if (!realInside(skill.dir, f.path)) return null;
     try {
         const st = fs.statSync(f.path);
         if (!st.isFile() || st.size > MAX_REFERENCE_BYTES) return null;
@@ -357,8 +373,12 @@ function shown(file, root) {
  * @returns {{ block: string, loaded: string[], skipped: string[] }} the prompt block and what was loaded
  */
 function brief(skills = [], { prompt = '', root = '' } = {}) {
-    const list = Array.isArray(skills) ? skills.filter((s) => s && s.valid !== false) : [];
-    if (!list.length) return { block: '', loaded: [], skipped: [] };
+    const all = Array.isArray(skills) ? skills.filter((s) => s && s.valid !== false) : [];
+    // The checkout boundary at the door to the prompt: when the caller names the checkout, a skill whose file
+    // resolves outside it is neither meta-listed nor loaded, however valid it looked when read.
+    const list = root ? all.filter((s) => s.file && realInside(root, s.file)) : all;
+    const outside = root ? all.filter((s) => !(s.file && realInside(root, s.file))).map((s) => s.name).filter(Boolean) : [];
+    if (!list.length && !outside.length) return { block: '', loaded: [], skipped: [] };
     const meta = [];
     const bodies = [];
     const loaded = [];
