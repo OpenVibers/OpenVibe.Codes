@@ -71,7 +71,7 @@ function fakeProc(root, { exe, cwd, cmdline, environ }) {
         fs.writeFileSync(path.join(root, 'latest'), '2.0.0');
         const before = views(dumps).length;
         const local = provision.versions('claude-code', env);
-        assert.deepEqual(local, { current: '1.9.0', in_place: false, newest: null, older: ['1.10.0', '1.0.0'], upgrade: null });
+        assert.deepEqual(local, { current: '1.9.0', in_place: false, newest: null, older: ['1.10.0', '1.0.0'], left_in_place: null, upgrade: null });
         assert.equal(views(dumps).length, before, 'without latest, npm is not asked');
         const cache = new Map();
         const full = provision.versions('claude-code', env, { latest: true, cache });
@@ -230,6 +230,57 @@ function fakeProc(root, { exe, cwd, cmdline, environ }) {
         const npmTitle = provision.prune(env, { procRoot: at({ exe: '/usr/bin/node', cwd: '/srv', cmdline: ['npm'], environ: { PATH: '/opt/android/sdk/tools/bin:/usr/bin' } }) });
         assert.deepEqual(npmTitle.agents[0].removed, ['1.10.0', '1.0.0'], 'a renamed process without this runner\'s tools/bin on its PATH is no job');
         fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    await check('a process with no memory left (a zombie not yet reaped, or one exiting) runs nothing: prune goes on', async () => {
+        const { root, env, store } = setup();
+        const row = (r) => r.agents.find((a) => a.id === 'claude-code');
+        // A real zombie: sh starts `true` in the background and becomes sleep, which never reaps it. The pipe ends once
+        // both have let go of it: sleep's output goes elsewhere, so the end means `true` has exited.
+        const parent = spawn('sh', ['-c', '(exec true) & echo $!; exec sleep 30 >/dev/null'], { stdio: ['ignore', 'pipe', 'ignore'] });
+        let said = '';
+        parent.stdout.on('data', (d) => { said += d; });
+        await new Promise((resolve) => parent.stdout.once('end', resolve));
+        const zombie = said.trim();
+        try {
+            const stat = fs.readFileSync(`/proc/${zombie}/stat`, 'utf8');
+            assert.equal(stat.slice(stat.lastIndexOf(')') + 2)[0], 'Z', `the test needs a zombie: ${stat}`);
+            assert.throws(() => fs.readFileSync(`/proc/${zombie}/environ`), { code: 'EACCES' }, '/proc gives a zombie\'s environ to root');
+            // The real /proc entry of the zombie only, so nothing else running on the machine decides.
+            const at = path.join(root, 'proc-zombie');
+            fs.mkdirSync(at);
+            fs.symlinkSync('/proc/self', path.join(at, 'self'));
+            fs.symlinkSync(`/proc/${zombie}`, path.join(at, zombie));
+            const r = row(provision.prune(env, { procRoot: at }));
+            assert.deepEqual([r.removed, r.kept], [['1.10.0', '1.0.0'], []], JSON.stringify(r));
+        } finally {
+            parent.kill('SIGKILL');
+            await new Promise((resolve) => (parent.exitCode !== null || parent.signalCode ? resolve() : parent.once('exit', resolve)));
+        }
+        assert.deepEqual(fs.readdirSync(store), ['1.9.0']);
+        fs.rmSync(root, { recursive: true, force: true });
+
+        // One exiting, before it is a zombie: its program and mapped files are gone and its environ is root's.
+        const exiting = (maps) => {
+            const s = setup();
+            const dir = path.join(s.root, 'proc', '4242');
+            fs.mkdirSync(dir, { recursive: true });
+            fs.symlinkSync('/srv', path.join(dir, 'cwd'));
+            fs.writeFileSync(path.join(dir, 'cmdline'), '');
+            fs.writeFileSync(path.join(dir, 'maps'), maps);
+            fs.writeFileSync(path.join(dir, 'stat'), '4242 (claude) R 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100');
+            fs.writeFileSync(path.join(dir, 'environ'), '', { mode: 0o000 });
+            assert.throws(() => fs.readFileSync(path.join(dir, 'environ')), { code: 'EACCES' }, 'environ must be closed to this test');
+            const r = row(provision.prune(s.env, { procRoot: path.join(s.root, 'proc') }));
+            fs.rmSync(s.root, { recursive: true, force: true });
+            return r;
+        };
+        const gone = exiting('');
+        assert.deepEqual([gone.removed, gone.kept], [['1.10.0', '1.0.0'], []], JSON.stringify(gone));
+        // The same process with its memory still there (mapped files, a hidden environment) is one prune cannot look into.
+        const hidden = exiting('7f00-7f01 r-xp 00000000 fd:01 1 /usr/lib/libc.so.6\n');
+        assert.deepEqual([hidden.removed, hidden.kept.map((k) => k.version)], [[], ['1.10.0', '1.0.0']], JSON.stringify(hidden));
+        assert.match(hidden.kept[0].why, /cannot be looked into \(pid 4242: EACCES\)/);
     });
 
     await check('the CLI: doctor shows the versions and the next step, and doctor --prune removes and says so', () => {
