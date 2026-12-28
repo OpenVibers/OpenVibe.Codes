@@ -21,11 +21,13 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
     const spent = new Map();
     const gone = new Set();
     const tokenOfTask = new Map();   // codes:<hosted job id> → the jti AI was last asked to register for it
-    const ai = { refuse: false, spent: 0.42, unreadable: false, confirm: true, echoUsd: null };
+    const ai = { refuse: false, spent: 0.42, unreadable: false, confirm: true, echoUsd: null, hold: null };
     const aiServer = http.createServer((req, res) => {
         const chunks = [];
         req.on('data', (c) => chunks.push(c));
-        req.on('end', () => {
+        req.on('end', async () => {
+            // A slow AI: a budget registration is answered only once the test lets it go.
+            if (req.method === 'PUT' && ai.hold) { const h = ai.hold; ai.hold = null; h.arrived(); await h.released; }
             const send = (status, doc) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(doc)); };
             if (req.url.startsWith('/api/v1/credentials')) return send(200, { keys: [] });
             const jti = decodeURIComponent(req.url.split('/').pop());
@@ -61,6 +63,8 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
     const run = {
         enabled: true,
         async submit(req) {
+            // As Run's own client does: the check runs before anything leaves Codes, and a no is unsent.
+            if (req.beforeSend && !await req.beforeSend()) throw Object.assign(new Error('not admitted'), { status: 409, code: 'run.submit_not_admitted', unsent: true });
             submitted.push(req);
             if (runMode.refuseAfterLost && runMode.lostOnce) { const e = runMode.refuseAfterLost; runMode.refuseAfterLost = null; throw e; }
             let first = byKey.get(req.key);
@@ -266,6 +270,112 @@ const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && 
                 assert.strictEqual(r.json().job_id, byKey.get(id).job.id);
                 assert.strictEqual(r.json().state, 'cancelled');
             }
+        });
+
+        // A start held while AI registers its budget; `during` runs then, with the row as it is.
+        const holdStart = async (b, during) => {
+            let release;
+            const released = new Promise((res) => { release = res; });
+            const arrived = new Promise((res) => { ai.hold = { arrived: res, released }; });
+            const pending = start(b);
+            await arrived;
+            const row = await db.one('SELECT * FROM codes_hosted_jobs WHERE subject = $1 AND intent_key = $2', [owner.subject, b.idempotency_key]);
+            await during(row);
+            release();
+            return { row, r: await pending };
+        };
+
+        await check('stop-before-send: a stop asked for while the budget is registered keeps the job from Run', async () => {
+            // Every kind of Run client: Run's own (its check runs after its sign-in, the last step before the request), a
+            // stand-in with the same hook, and one without it.
+            const runPosts = [];
+            const real = createRunClient({ config: { oauth: { clientId: 'codes', clientSecret: 'codes-secret' }, networkInternalUrl: t.network.url, run: { url: 'http://run.test' } },
+                fetchImpl: async (url, init) => {
+                    if (String(url).startsWith(t.network.url)) return fetch(url, init);
+                    runPosts.push(url);
+                    return new Response(JSON.stringify({ job: { id: 'job_01J8Z3Q4R5S6T7V8W9X0Y1ZR01', state: 'queued' } }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+                } });
+            const submit = run.submit;
+            for (const hook of ['client', true, false]) {
+                if (hook) run.admitsBeforeSubmit = true;
+                if (hook === 'client') run.submit = real.submit;
+                try {
+                    const sends = submitted.length;
+                    const { row, r } = await holdStart(body(), async (held) => {
+                        assert.strictEqual(held.state, 'starting');
+                        const s = await t.get(`/api/v1/admin/hosted-jobs/${held.id}/stop`, { as: owner, method: 'POST' });
+                        assert.strictEqual(s.status, 200, s.text);
+                    });
+                    assert.strictEqual(submitted.length, sends, `hook ${hook}: a stopped job is never sent to Run`);
+                    assert.ok(!byKey.has(row.id));
+                    assert.strictEqual(r.status, 201, r.text);
+                    assert.deepStrictEqual([r.json().state, r.json().job_id], ['cancelled', null]);
+                    // The same key again is the same stopped job, never a new send; settling it bills nothing.
+                    const again = await start({ ...body(), idempotency_key: row.intent_key });
+                    assert.deepStrictEqual([again.status, again.json().state], [200, 'cancelled']);
+                    const out = await settle(row.id);
+                    assert.deepStrictEqual([out.state, out.verdict, out.final], ['cancelled', null, false]);
+                    assert.strictEqual(submitted.length, sends);
+                    assert.strictEqual((await t.get(`/api/v1/admin/hosted-jobs/${row.id}/stop`, { as: owner, method: 'POST' })).json().state, 'cancelled');
+                    assert.deepStrictEqual(runPosts, [], 'nothing reached Run');
+                } finally { delete run.admitsBeforeSubmit; run.submit = submit; }
+            }
+            // Not stopped: the check lets the job go, as before.
+            run.admitsBeforeSubmit = true;
+            try {
+                const r = await start(body());
+                assert.strictEqual(r.status, 201, r.text);
+                assert.ok(r.json().job_id);
+            } finally { delete run.admitsBeforeSubmit; }
+        });
+
+        await check('stop-before-send: a row erased, or one that cannot be read, is never sent', async () => {
+            const sends = submitted.length;
+            let { r } = await holdStart(body(), (held) => db.exec('DELETE FROM codes_hosted_jobs WHERE id = $1', [held.id]));
+            assert.strictEqual(r.status, 404, r.text);
+            let row;
+            ({ row, r } = await holdStart(body(), async (held) => {
+                const maybe = db.maybe;
+                db.maybe = async (sql, params, ...rest) => {
+                    if (/^SELECT \* FROM codes_hosted_jobs WHERE id = \$1$/.test(sql) && params[0] === held.id) { db.maybe = maybe; throw new Error('connection terminated'); }
+                    return maybe.call(db, sql, params, ...rest);
+                };
+            }));
+            assert.strictEqual(r.status, 503, r.text);
+            assert.strictEqual(r.json().code, 'codes.hosted_unchecked');
+            assert.strictEqual((await rowOf(row.id)).state, 'failed', 'nothing sent, nothing created');
+            assert.strictEqual(submitted.length, sends, 'nothing was sent');
+        });
+
+        await check('recover-start-and-results: two retries at once: a lost answer never undoes the job the other found', async () => {
+            runMode.lose = 2;
+            const b = body();
+            const id = (await start(b)).json().id;
+            assert.strictEqual((await rowOf(id)).state, 'submit_unknown');
+            // Retry C's sends: the first waits, then both are lost. Retry B, meanwhile, finds the job.
+            const submit = run.submit;
+            let calls = 0;
+            let release;
+            const gate = new Promise((res) => { release = res; });
+            let arrived;
+            const atRun = new Promise((res) => { arrived = res; });
+            run.submit = async (req) => {
+                calls += 1;
+                if (calls === 1) { arrived(); await gate; throw lost(); }
+                if (calls === 3) throw lost();
+                return submit.call(run, req);
+            };
+            try {
+                const c = start(b);
+                await atRun;
+                const rb = await start(b);
+                assert.strictEqual(rb.json().job_id, byKey.get(id).job.id, rb.text);
+                release();
+                const rc = await c;
+                assert.strictEqual(calls, 3);
+                assert.deepStrictEqual([rc.json().job_id, rc.json().state], [byKey.get(id).job.id, 'queued'], rc.text);
+                assert.strictEqual((await rowOf(id)).state, 'queued');
+            } finally { run.submit = submit; }
         });
 
         await check('recover-start-and-results: a start that died after Run took the job is found again, and its token is billed', async () => {
