@@ -11,7 +11,7 @@
 const crypto = require('crypto');
 const { createWorkbenchSend } = require('./workbench-send');
 
-const ID = /^nt_[0-9a-z]{8,40}$/, PICTURE = /^pic_[0-9a-zA-Z-]{8,60}$/;
+const ID = /^nt_[0-9a-z]{8,40}$/, PICTURE = /^pic_[0-9a-zA-Z-]{8,60}$/, LEAVING_MS = 5 * 60000;
 const KINDS = new Set(['element', 'box', 'arrow', 'draw', 'pin', 'words']);
 const STATUSES = ['open', 'waiting', 'sent', 'working', 'question', 'done'];
 const MAX = Object.freeze({ marks: 60, text: 4000, words: 1000, json: 300_000, pictures: 20, comment: 4000, page: 50 });
@@ -130,10 +130,13 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
 
     async function read(who, id) {
         const row = await found(id);
-        const [pictures, comments, history] = [await db.many('SELECT id, name, mime, bytes, media_id FROM workbench_pictures WHERE note_id = $1 ORDER BY created_at, id', [id]),
-            await db.many('SELECT id, author, author_name, text, created_at FROM workbench_comments WHERE note_id = $1 ORDER BY created_at, id LIMIT 500', [id]),
+        // The newest 500 comments, and how many there are: what goes to our agents is always among the newest (send.claim),
+        // and a note past 500 can still be let go by somebody who read it (`comment_count` is what that page carries back).
+        const [pictures, comments, count, history] = [await db.many('SELECT id, name, mime, bytes, media_id FROM workbench_pictures WHERE note_id = $1 ORDER BY created_at, id', [id]),
+            (await db.many('SELECT id, author, author_name, text, created_at FROM workbench_comments WHERE note_id = $1 ORDER BY created_at DESC, id DESC LIMIT 500', [id])).reverse(),
+            Number((await db.one('SELECT count(*) AS n FROM workbench_comments WHERE note_id = $1', [id])).n),
             await db.many('SELECT at, actor_name, what, detail FROM workbench_log WHERE note_id = $1 ORDER BY id DESC LIMIT 50', [id])];
-        return { ...summary({ ...row, marks: row.note.marks.length, comments: comments.length }), may_change: mayChange(who, row), may_send: mayChange(who, row) && !!row.repository, sends_at_once: await send.direct(who), started: !!row.job, note: row.note, pictures_version: send.version(pictures),
+        return { ...summary({ ...row, marks: row.note.marks.length, comments: count }), comment_count: count, may_change: mayChange(who, row), may_send: mayChange(who, row) && !!row.repository, sends_at_once: await send.direct(who), started: !!row.job, note: row.note, pictures_version: send.version(pictures),
             pictures: pictures.map((p) => ({ id: p.id, name: p.name, mime: p.mime, bytes: p.bytes })),
             comments: comments.map((c) => ({ id: c.id, author: { subject: c.author, name: c.author_name }, text: c.text, at: new Date(Number(c.created_at)).toISOString() })),
             history: history.reverse().map((h) => ({ at: new Date(Number(h.at)).toISOString(), who: h.actor_name, what: h.what, detail: h.detail })) };
@@ -149,7 +152,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         return { notes: rows.map(summary) };
     }
 
-    /** `most`: how many comments a note may have before this one. An answer to our agents may go past what a plain comment may (send.ask), or a full note could never go on. */
+    /** `most`: how many comments a note may have before this one. An answer a job waits for has no such bound (send.ask), or a full note could never go on. */
     async function comment(who, id, text, { most = 400 } = {}) {
         await found(id);
         const t = words(text, MAX.comment).trim();
@@ -188,7 +191,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         if (!mayChange(who, row)) throw fail(403, 'workbench.not_yours', 'only its writer and the owner delete a note');
         // Its pictures leave Media first; a picture Media did not take away keeps the note, so asking again finishes it. The
         // note goes in the same transaction that sees it has no picture left, and a picture kept meanwhile waits for that
-        // lock (addPicture), so none is left behind in Media.
+        // lock (addPicture), so none is left behind in Media. While Media is asked no agent is handed the note (outOfNote).
         for (let round = 0; ; round++) {
             const gone = await store.tx(async () => {
                 if (!await db.maybe('SELECT id FROM workbench_notes WHERE id = $1 FOR UPDATE', [id])) return true;
@@ -199,18 +202,19 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
             });
             if (gone) return { id, deleted: true };
             if (round >= 3) throw fail(503, 'workbench.media', 'the note\'s pictures could not be taken away now; try again in a moment');
-            for (const p of await db.many('SELECT id, media_id, owner FROM workbench_pictures WHERE note_id = $1', [id])) await dropPicture(p, 'the note was not deleted');
+            if (await outOfNote(who, id, { why: 'the note was not deleted', deleting: row.title })) return { id, deleted: true };
         }
     }
 
+    const leaving = () => fail(409, 'workbench.picture', 'that picture is being taken away; send it again in a moment');
     const TYPES = { 'image/webp': (b) => b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP', 'image/png': (b) => b.subarray(0, 8).toString('hex') === '89504e470d0a1a0a', 'image/jpeg': (b) => b.subarray(0, 3).toString('hex') === 'ffd8ff' };
     async function addPicture(who, id, pictureId, { bytes, mime, name } = {}) {
         const row = await found(id);
         if (!mayChange(who, row)) throw fail(403, 'workbench.not_yours', 'only its writer and the owner add a picture');
         if (!PICTURE.test(String(pictureId))) throw fail(422, 'workbench.picture', 'that is not a picture\'s id');
         if (!TYPES[mime] || !Buffer.isBuffer(bytes) || !TYPES[mime](bytes)) throw fail(415, 'workbench.picture', 'a picture is a WebP, PNG or JPEG file');
-        const old = await db.maybe('SELECT id, note_id FROM workbench_pictures WHERE id = $1', [pictureId]);
-        if (old) { if (old.note_id !== id) throw fail(409, 'workbench.picture', 'that picture belongs to another note'); return { id: pictureId, created: false }; }
+        const old = await db.maybe('SELECT id, note_id, leaving FROM workbench_pictures WHERE id = $1', [pictureId]);
+        if (old) { if (old.note_id !== id) throw fail(409, 'workbench.picture', 'that picture belongs to another note'); if (old.leaving != null) throw leaving(); return { id: pictureId, created: false }; }
         const have = await db.one('SELECT count(*) AS n FROM workbench_pictures WHERE note_id = $1', [id]);
         if (Number(have.n) >= MAX.pictures) throw fail(422, 'workbench.pictures', `a note holds up to ${MAX.pictures} pictures`);
         let put;
@@ -221,8 +225,8 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         try {
             created = await store.tx(async () => {
                 if (!await db.maybe('SELECT id FROM workbench_notes WHERE id = $1 FOR UPDATE', [id])) throw fail(404, 'workbench.not_found', 'there is no such note');
-                const twin = await db.maybe('SELECT note_id FROM workbench_pictures WHERE id = $1', [pictureId]);
-                if (twin) { if (twin.note_id !== id) throw fail(409, 'workbench.picture', 'that picture belongs to another note'); return false; }
+                const twin = await db.maybe('SELECT note_id, leaving FROM workbench_pictures WHERE id = $1', [pictureId]);
+                if (twin) { if (twin.note_id !== id) throw fail(409, 'workbench.picture', 'that picture belongs to another note'); if (twin.leaving != null) throw leaving(); return false; }
                 const have2 = await db.one('SELECT count(*) AS n FROM workbench_pictures WHERE note_id = $1', [id]);
                 if (Number(have2.n) >= MAX.pictures) throw fail(422, 'workbench.pictures', `a note holds up to ${MAX.pictures} pictures`);
                 // A picture is part of what goes: like a changed word, it goes only when somebody who may send put it there.
@@ -232,37 +236,72 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
                 if (!r) throw fail(409, 'workbench.picture', 'that picture is being kept by another request; send it again');
                 return true;
             });
-        } catch (e) { await dropPicture({ media_id: put.id, owner: row.author }, 'a copy nobody keeps').catch(() => {}); throw e; }
-        if (!created) await dropPicture({ media_id: put.id, owner: row.author }, 'a copy nobody keeps').catch(() => {});
+        } catch (e) { await outOfMedia({ media_id: put.id, owner: row.author }, 'a copy nobody keeps').catch(() => {}); throw e; }
+        if (!created) await outOfMedia({ media_id: put.id, owner: row.author }, 'a copy nobody keeps').catch(() => {});
         return { id: pictureId, created };
     }
-    /** The object leaves Media, then its row; a row is only given up once Media no longer holds the bytes. */
-    async function dropPicture(p, why) {
+    /** The object leaves Media; a 404 or 410 is gone already, anything else a 503 and the bytes are still there. */
+    async function outOfMedia(p, why) {
         try { await media.remove(p.media_id, p.owner); } catch (e) {
             if (!(e && (e.status === 404 || e.status === 410))) {
                 log.warn(`[workbench] a picture is still in Media (${why}): ${String(e && e.message).slice(0, 120)}`);
                 throw fail(503, 'workbench.media', 'the picture could not be taken away now; try again in a moment');
             }
         }
-        // Its own row only: another file kept meanwhile under the same id stays.
-        if (p.id) await db.exec('DELETE FROM workbench_pictures WHERE id = $1 AND media_id = $2', [p.id, p.media_id]);
+    }
+    /**
+     * One picture fewer is another note than the one that was let go, like one more (addPicture). A picture stays part of its
+     * note until Media no longer has it, and while Media is asked it is marked leaving: no agent is handed the note then
+     * (send.claim), so nobody gets it with a picture on its way out, or without one the owner let go with it. The rows whose
+     * files are gone go in one step with what that does to the note's leave (or with the note itself: `deleting`), so a leave
+     * given after that is one of the note without them and stays. A picture Media cannot take away now changes nothing: it
+     * and the leave stay, and asking again finishes it. `picture`: that one; left out, all of the note's.
+     * → true when the note is gone.
+     */
+    async function outOfNote(who, id, { picture = null, why, deleting = null }) {
+        const mark = crypto.randomBytes(12).toString('hex');
+        const rows = await store.tx(async () => {
+            if (!await db.maybe('SELECT id FROM workbench_notes WHERE id = $1 FOR UPDATE', [id])) return [];
+            return await db.many(`UPDATE workbench_pictures SET leaving = $2, leaving_at = $3 WHERE note_id = $1${picture ? ' AND id = $4' : ''} RETURNING id, media_id, owner`, picture ? [id, mark, now(), picture] : [id, mark, now()]);
+        });
+        const out = [];
+        let failed = null;
+        for (const p of rows) { try { await outOfMedia(p, why); out.push(p); } catch (e) { failed = e; } }
+        const gone = await store.tx(async () => {
+            const held = await db.maybe('SELECT id, status, revision, repository FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
+            let fewer = 0;
+            // A row is only given up once Media no longer holds the bytes; its own row only, not another file kept under its id.
+            for (const p of out) if (await db.maybe('DELETE FROM workbench_pictures WHERE id = $1 AND media_id = $2 RETURNING id', [p.id, p.media_id])) fewer++;
+            // Its own mark only: a later attempt that marked a picture again decides for itself.
+            await db.exec('UPDATE workbench_pictures SET leaving = NULL, leaving_at = NULL WHERE note_id = $1 AND leaving = $2', [id, mark]);
+            if (!held) return true;
+            if (deleting !== null && !failed && !await db.maybe('SELECT id FROM workbench_pictures WHERE note_id = $1 LIMIT 1', [id])) {
+                await db.exec('DELETE FROM workbench_notes WHERE id = $1', [id]);
+                await logged(who, id, 'deleted', deleting);
+                return true;
+            }
+            if (fewer) await send.changed(who, held, held.revision);
+            return false;
+        });
+        if (failed) throw failed;
+        return gone;
     }
     async function removePicture(who, id, pictureId) {
         const row = await found(id);
         if (!mayChange(who, row)) throw fail(403, 'workbench.not_yours', 'only its writer and the owner take a picture away');
-        const p = PICTURE.test(String(pictureId)) ? await db.maybe('SELECT id, media_id, owner FROM workbench_pictures WHERE id = $1 AND note_id = $2', [pictureId, id]) : null;
-        if (p) {
-            // One picture fewer is another note than the one that was let go, like one more (addPicture): first that, then the file.
-            const fewer = async () => await store.tx(async () => {
-                const held = await db.maybe('SELECT id, status, revision, repository FROM workbench_notes WHERE id = $1 FOR UPDATE', [id]);
-                if (held) await send.changed(who, held, held.revision);
-            });
-            await fewer();
-            await dropPicture(p, 'it was not taken away');
-            // Let go once more while Media was asked, with this picture still on the page: that was the note with it, so it waits again.
-            await fewer();
-        }
+        if (PICTURE.test(String(pictureId))) await outOfNote(who, id, { picture: String(pictureId), why: 'it was not taken away' });
         return { id: pictureId, deleted: true };
+    }
+    /**
+     * A picture still marked leaving long after it was (the process stopped while Media was asked) would keep its note from
+     * every agent: taken away now, for nobody who may send, so a note let go with it waits again. Every minute (index.js).
+     */
+    async function sweep() {
+        let left = 0;
+        for (const p of await db.many('SELECT id, note_id FROM workbench_pictures WHERE leaving IS NOT NULL AND leaving_at < $1 ORDER BY leaving_at LIMIT 50', [now() - LEAVING_MS])) {
+            try { await outOfNote(send.AGENTS, p.note_id, { picture: p.id, why: 'it was left on its way out' }); } catch { left++; }
+        }
+        return { left };
     }
     /**
      * The bytes, through Codes: a staff member's page never gets an address that works for somebody else. `file`: the one
@@ -278,8 +317,8 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         }
     }
 
-    const send = createWorkbenchSend({ store, found, logged, mayChange, words, now, comment, allowedNow: async (subject) => (subject ? await staffOf(subject) : null), staffNow: async () => (await staffAll()).map((s) => s.subject) });
-    return { save, list, filters, read, same, comment, setStatus, remove, addPicture, removePicture, picture, send };
+    const send = createWorkbenchSend({ store, found, logged, mayChange, words, now, comment, allowedNow: async (subject) => (subject ? await staffOf(subject) : null), staffNow: async () => (await staffAll()).map((s) => ({ subject: s.subject, since: s.since || null })) });
+    return { save, list, filters, read, same, comment, setStatus, remove, addPicture, removePicture, picture, sweep, send };
 }
 
 /** A tree with its keys in order: jsonb gives them back in its own. */

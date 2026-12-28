@@ -76,6 +76,8 @@ async function start() {
     if (ctx.issueTickets) ctx.issueTickets.start();
     // The Workbench: "sends without asking" ends with the staff role, also while no helper asks for notes.
     if (!config.drill) every('codes-workbench-direct', 60_000, () => ctx.workbench.send.prune());
+    // and a picture left half taken away (the service stopped while Media was asked), which would keep its note from every agent.
+    if (!config.drill) every('codes-workbench-pictures', 60_000, () => ctx.workbench.sweep());
 
     createLifecycle({ server, ctx });
     return { server, ctx };

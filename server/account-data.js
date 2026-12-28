@@ -44,7 +44,7 @@ const TABLES = [
     { table: 'workbench_pictures', subject: 'owner', file: 'workbench-pictures.json', order: 'created_at', columns: ['id', 'note_id', 'name', 'mime', 'bytes', 'created_at'] },
     { table: 'workbench_comments', subject: 'author', file: 'workbench-comments.json', order: 'created_at', columns: ['id', 'note_id', 'text', 'created_at'] },
     { table: 'workbench_notes', subject: 'author', file: 'workbench-notes.json', order: 'created_at', columns: ['id', 'site', 'url', 'title', 'note', 'status', 'created_at', 'updated_at', 'done_at'] },
-    { table: 'workbench_direct', subject: 'subject', file: 'workbench-direct.json', order: 'set_at', columns: ['set_at'] },
+    { table: 'workbench_direct', subject: 'subject', file: 'workbench-direct.json', order: 'set_at', columns: ['set_at', 'role_since'] },
     { table: 'workbench_log', subject: 'actor', file: 'workbench-log.json', order: 'at', columns: ['at', 'note_id', 'what'], erase: { anonymize: { actor_name: 'a deleted account', detail: null } } },
     {
         table: 'run_tasks', subject: 'subject', file: 'run-tasks.json', order: 'created_at',

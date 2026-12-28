@@ -7,6 +7,7 @@ const assert = require('assert');
 const crypto = require('crypto');
 const { boot, check, done } = require('./helpers/boot');
 const { createWorkbench } = require('../server/domain/workbench');
+const { createStaff } = require('../server/domain/staff');
 
 const ID = (n) => `nt_send${String(n).padStart(8, '0')}`, KEY = 'helper-key-for-this-test';
 const WEBP = Buffer.concat([Buffer.from('RIFF'), Buffer.from([4, 0, 0, 0]), Buffer.from('WEBPVP8 ')]);
@@ -17,9 +18,10 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
 (async () => {
     const t = await boot({ env: { CODES_WORKBENCH_HELPER_SHA256: crypto.createHash('sha256').update(KEY).digest('hex') } });
     const people = { ada: t.network.addUser('ada'), bob: t.network.addUser('bob'), eve: t.network.addUser('eve') };
-    const roles = new Map([[people.ada.subject, { name: 'Ada', owner: true }], [people.bob.subject, { name: 'Bob', owner: false }]]);
+    // since: when Network says the role was given (role_since).
+    const roles = new Map([[people.ada.subject, { name: 'Ada', owner: true, since: 1_700_000_000_000 }], [people.bob.subject, { name: 'Bob', owner: false, since: 1_700_000_000_000 }]]);
     let down = false;
-    const person = (s) => { const r = roles.get(s); return r ? { subject: s, name: r.name, owner: r.owner, can: (c) => c === 'staff.console.access' } : null; };
+    const person = (s) => { const r = roles.get(s); return r ? { subject: s, name: r.name, owner: r.owner, since: r.since, can: (c) => c === 'staff.console.access' } : null; };
     const answer = (v) => { if (down) throw Object.assign(new Error('Network is away'), { status: 503, code: 'staff.unavailable' }); return v; };
     Object.assign(t.ctx.staff, { of: async (s) => answer(person(s)), all: async () => answer([...roles.keys()].map(person)) });
     const kept = new Map();
@@ -111,6 +113,43 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             assert.strictEqual((await claim()).id, ID(2));
             assert.deepStrictEqual((await call(people.bob, 'GET', '/people')).json().people.map((p) => [p.name, p.direct]), [['Ada', true], ['Bob', true]]);
             assert.ok(!(await t.get('/workbench/people', { as: people.bob })).text.includes('Let them send'), 'the page gives the switch to the owner only');
+        });
+
+        await check('a role taken away and given back between two looks is another role: who comes back asks first', async () => {
+            const put = (direct) => call(people.ada, 'PUT', `/people/${people.bob.subject}`, { json: { direct } });
+            assert.strictEqual((await put(true)).json().direct, true);
+            await write(people.bob, 50); assert.strictEqual((await send(people.bob, 50)).json().status, 'sent');
+            // Bob loses the role and is given it again, and neither the sweep nor a claim looked in between.
+            const was = roles.get(people.bob.subject);
+            roles.set(people.bob.subject, { ...was, since: was.since + 60000 });
+            assert.strictEqual(await claim(), null, 'what he let go before does not go'); assert.strictEqual(await status(50), 'waiting');
+            await call(people.bob, 'POST', `/notes/${ID(50)}/back`, { json: {} });
+            assert.strictEqual((await send(people.bob, 50)).json().status, 'waiting', 'and what he sends now waits for the owner');
+            assert.strictEqual((await call(people.bob, 'GET', `/notes/${ID(50)}`)).json().sends_at_once, false);
+            assert.deepStrictEqual((await call(people.ada, 'GET', '/people')).json().people.map((p) => [p.name, p.direct]), [['Ada', true], ['Bob', false]]);
+            // Network that does not say since when: nobody but the owner is switched on.
+            roles.set(people.bob.subject, { ...was, since: null });
+            const no = await put(true);
+            assert.deepStrictEqual([no.status, no.json().code], [503, 'workbench.role_since']);
+            const form = await t.get('/workbench/people', { as: people.ada, form: { subject: people.bob.subject, direct: '1' }, headers: { origin: 'https://openvibe.codes' } });
+            assert.ok(form.status === 303 && /error=/.test(form.headers.get('location')), 'the page says why too');
+            assert.ok((await t.get(form.headers.get('location'), { as: people.ada })).text.includes('since when this person has their role'));
+            await t.ctx.workbench.send.prune();
+            assert.strictEqual(Number((await t.ctx.store.db.one('SELECT count(*) AS n FROM workbench_direct WHERE subject = $1', [people.bob.subject])).n), 0, 'the sweep ends it too');
+            // Switched on again by the owner: the role he has now.
+            roles.set(people.bob.subject, { ...was, since: was.since + 60000 });
+            assert.strictEqual((await put(true)).json().direct, true);
+            await call(people.bob, 'POST', `/notes/${ID(50)}/back`, { json: {} });
+            assert.strictEqual((await send(people.bob, 50)).json().status, 'sent');
+            const n = await claim(); assert.strictEqual(n.id, ID(50));
+            await help('POST', `/notes/${ID(50)}`, { json: { claim: n.claim, state: 'done' } });
+            await put(false);
+            // What Network says, as staff.js reads it.
+            const list = { staff: [{ subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', username: 'a', role: 'global_mod', is_owner: false, capabilities: [], role_since: '2026-12-01T10:00:00.000Z' },
+                { subject: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR', username: 'b', role: 'global_mod', is_owner: false, capabilities: [] }] };
+            const staff = createStaff({ config: { networkInternalUrl: 'http://network.test' }, tokens: { authHeaders: async () => ({}) }, fetchImpl: async () => ({ ok: true, status: 200, json: async () => list }) });
+            assert.deepStrictEqual([(await staff.of(list.staff[0].subject)).since, (await staff.of(list.staff[1].subject)).since, (await staff.all()).map((p) => p.since)],
+                [Date.parse('2026-12-01T10:00:00.000Z'), null, [Date.parse('2026-12-01T10:00:00.000Z'), null]]);
         });
 
         await check('what somebody says under a note is no task: only the words the one who let it go has read go along', async () => {
@@ -292,6 +331,73 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             await help('POST', `/notes/${ID(32)}`, { json: { claim: last.claim, state: 'done' } });
         });
 
+        await check('a picture taken away: Media failing changes nothing, no agent gets the note meanwhile, and a leave given without it stays', async () => {
+            const img = { body: WEBP, headers: { 'content-type': 'image/webp' } };
+            const read = async (n) => (await call(people.ada, 'GET', `/notes/${ID(n)}`)).json();
+            const letGo = async (n) => { const p = await read(n); return (await call(people.ada, 'POST', `/notes/${ID(n)}/approve`, { json: { revision: p.revision, comments: p.comments.length, pictures: p.pictures_version } })).json().status; };
+            const ready = async (n) => { await write(people.bob, n); await call(people.bob, 'PUT', `/notes/${ID(n)}/pictures/pic_${n}234567`, img); await send(people.bob, n); assert.strictEqual(await letGo(n), 'sent'); };
+            const drop = (n) => call(people.bob, 'DELETE', `/notes/${ID(n)}/pictures/pic_${n}234567`);
+            const gone = t.ctx.workbenchMedia.remove, tx = t.ctx.store.tx;
+            // Right before the next step of the request, once `when` holds: what runs then.
+            let next = null;
+            t.ctx.store.tx = async (fn) => { if (next && await next.when()) { const f = next.run; next = null; await f(); } return tx.call(t.ctx.store, fn); };
+            const always = async () => true;
+            try {
+                await call(people.ada, 'PUT', `/people/${people.bob.subject}`, { json: { direct: false } });
+                // Media cannot now: the picture stays, and so does the owner's leave.
+                await ready(60);
+                t.ctx.workbenchMedia.remove = async () => { throw Object.assign(new Error('Media answered HTTP 503'), { status: 503 }); };
+                const no = await drop(60); t.ctx.workbenchMedia.remove = gone;
+                assert.deepStrictEqual([no.status, no.json().code, await status(60), (await read(60)).pictures.length], [503, 'workbench.media', 'sent', 1]);
+                const n60 = await claim(); assert.deepStrictEqual([n60.id, n60.pictures.map((p) => p.id)], [ID(60), ['pic_60234567']]);
+                await help('POST', `/notes/${ID(60)}`, { json: { claim: n60.claim, state: 'done' } });
+                // Let go again while Media is asked, and a helper asking then and right before the row goes: nobody gets it.
+                await ready(61);
+                let during = 'not asked', before = 'not asked';
+                t.ctx.workbenchMedia.remove = async (id) => {
+                    await letGo(61); during = await claim(); await gone(id);
+                    next = { when: always, run: async () => { before = await claim(); } };
+                };
+                assert.strictEqual((await drop(61)).status, 200); t.ctx.workbenchMedia.remove = gone;
+                assert.deepStrictEqual([during, before], [null, null], 'no agent is handed it while its picture is on its way out');
+                assert.strictEqual(await status(61), 'waiting', 'what was let go had the picture'); assert.strictEqual(await claim(), null);
+                await call(people.bob, 'POST', `/notes/${ID(61)}/back`, { json: {} });
+                // A leave given right after the picture's row went, while the request still runs, is one of the note without it, and stays.
+                await ready(62);
+                let seen = null;
+                const rowGone = async () => !await t.ctx.store.db.maybe("SELECT 1 AS x FROM workbench_pictures WHERE id = 'pic_62234567'", []);
+                const after = async () => { seen = await read(62); assert.strictEqual(await letGo(62), 'sent'); };
+                t.ctx.workbenchMedia.remove = async (id) => { await gone(id); next = { when: rowGone, run: after }; };
+                assert.strictEqual((await drop(62)).status, 200); t.ctx.workbenchMedia.remove = gone;
+                if (next) { next = null; await after(); }   // nothing of the request ran after the row went
+                assert.deepStrictEqual([seen.pictures, await status(62)], [[], 'sent'], 'let go after it went: it stays let go');
+                const n62 = await claim(); assert.deepStrictEqual([n62.id, n62.pictures], [ID(62), []]);
+                await help('POST', `/notes/${ID(62)}`, { json: { claim: n62.claim, state: 'done' } });
+                // Taken away twice at once: once, and the note waits once.
+                await ready(64);
+                const twice = await Promise.all([drop(64), drop(64)]);
+                assert.deepStrictEqual([twice.map((r) => r.status), (await read(64)).pictures, await status(64)], [[200, 200], [], 'waiting']);
+                assert.strictEqual(await claim(), null);
+                // The whole note deleted: no agent is handed it while its pictures leave Media one by one.
+                await ready(65); await call(people.bob, 'PUT', `/notes/${ID(65)}/pictures/pic_65234568`, img); assert.strictEqual(await letGo(65), 'sent');
+                const asked = [];
+                t.ctx.workbenchMedia.remove = async (id) => { asked.push(await claim()); await gone(id); };
+                assert.strictEqual((await call(people.bob, 'DELETE', `/notes/${ID(65)}`)).status, 200); t.ctx.workbenchMedia.remove = gone;
+                assert.deepStrictEqual([asked, (await call(people.ada, 'GET', `/notes/${ID(65)}`)).status], [[null, null], 404]);
+                // Left on its way out (the service stopped while Media was asked): the sweep finishes it, and the note waits again.
+                await ready(63);
+                await t.ctx.store.db.exec("UPDATE workbench_pictures SET leaving = 'stopped', leaving_at = 1 WHERE id = 'pic_63234567'", []);
+                assert.strictEqual(await claim(), null, 'not while its picture is on its way out');
+                assert.strictEqual((await call(people.bob, 'PUT', `/notes/${ID(63)}/pictures/pic_63234567`, img)).status, 409, 'nor is it kept again meanwhile');
+                const media = (await t.ctx.store.db.one("SELECT media_id FROM workbench_pictures WHERE id = 'pic_63234567'", [])).media_id;
+                assert.deepStrictEqual(await t.ctx.workbench.sweep(), { left: 0 });
+                assert.deepStrictEqual([(await read(63)).pictures, kept.has(media), await status(63)], [[], false, 'waiting']);
+                assert.strictEqual(await letGo(63), 'sent');
+                const n63 = await claim(); assert.deepStrictEqual([n63.id, n63.pictures], [ID(63), []]);
+                await help('POST', `/notes/${ID(63)}`, { json: { claim: n63.claim, state: 'done' } });
+            } finally { t.ctx.workbenchMedia.remove = gone; t.ctx.store.tx = tx; next = null; }
+        });
+
         await check('an agent that could not even start asks too, and the page has a place to answer', async () => {
             await write(people.ada, 33); await send(people.ada, 33);
             const n = await claim(); assert.strictEqual(n.id, ID(33));
@@ -306,6 +412,33 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             await t.ctx.store.db.exec("DELETE FROM workbench_comments WHERE id LIKE 'cm_full%'", []);
             const again = await claim(); assert.deepStrictEqual([again.id, again.job, again.comments.map((c) => c.text)], [ID(33), null, ['Try again now.']]);
             await help('POST', `/notes/${ID(33)}`, { json: { claim: again.claim, state: 'done' } });
+        });
+
+        await check('however many questions and answers, the answer a job waits for is taken, and a note past 500 comments can be let go', async () => {
+            const db = t.ctx.store.db, fill = (n, from, count, who) => db.exec("INSERT INTO workbench_comments (id, note_id, author, author_name, text, created_at) SELECT 'cm_many' || $1 || '_' || g, $2, $3, 'Eve', 'x', g FROM generate_series($4::int, $5::int) g", [String(n), ID(n), who, from, from + count - 1]);
+            await call(people.ada, 'PUT', `/people/${people.bob.subject}`, { json: { direct: false } });
+            await write(people.bob, 70); await send(people.bob, 70);
+            let p = (await call(people.ada, 'GET', `/notes/${ID(70)}`)).json();
+            await call(people.ada, 'POST', `/notes/${ID(70)}/approve`, { json: { revision: p.revision, comments: p.comments.length, pictures: p.pictures_version } });
+            let n = await claim(); assert.strictEqual(n.id, ID(70));
+            await help('POST', `/notes/${ID(70)}`, { json: { claim: n.claim, state: 'question', text: 'Which box?' } });
+            // As many as rounds of questions and answers leave behind, and more.
+            await fill(70, 1, 520, people.eve.subject);
+            assert.strictEqual((await call(people.bob, 'POST', `/notes/${ID(70)}/comments`, { json: { text: 'a plain comment' } })).json().code, 'workbench.comments', 'a plain comment still is not');
+            assert.strictEqual((await send(people.bob, 70, { text: 'The small one.' })).json().status, 'waiting', 'the answer is taken');
+            p = (await call(people.ada, 'GET', `/notes/${ID(70)}`)).json();
+            assert.deepStrictEqual([p.comment_count, p.comments.length, p.comments[p.comments.length - 1].text], [522, 500, 'The small one.'], 'the page shows the newest, and counts them all');
+            const html = (await t.get(`/workbench/${ID(70)}`, { as: people.ada })).text;
+            assert.ok(html.includes('name="comments" value="522"') && html.includes('The small one.'), 'the owner\'s page carries the count and shows the answer');
+            assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(70)}/approve`, { json: { revision: p.revision, comments: 500, pictures: p.pictures_version } })).json().code, 'workbench.changed', 'not by somebody who counted only what was shown');
+            assert.strictEqual((await call(people.ada, 'POST', `/notes/${ID(70)}/approve`, { json: { revision: p.revision, comments: p.comment_count, pictures: p.pictures_version } })).json().status, 'sent');
+            n = await claim(); assert.deepStrictEqual([n.id, n.comments.map((c) => c.text)], [ID(70), ['The small one.']]);
+            await help('POST', `/notes/${ID(70)}`, { json: { claim: n.claim, state: 'done', job: 'cc:wb-70' } });
+            assert.strictEqual((await send(people.bob, 70, { text: 'Not right yet.' })).json().status, 'waiting', '"not right" on a full note is taken too');
+            await call(people.bob, 'POST', `/notes/${ID(70)}/back`, { json: {} });
+            // Words with a note nobody asked about yet are a comment like any other.
+            await write(people.bob, 71); await fill(71, 1, 400, people.eve.subject);
+            assert.deepStrictEqual([(await send(people.bob, 71, { text: 'Please.' })).json().code, await status(71)], ['workbench.comments', 'open']);
         });
 
         await check('a website that is not ours is a reference and is never sent', async () => {
