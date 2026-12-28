@@ -243,6 +243,12 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             await assert.rejects(t.ctx.workbench.picture(ID(31), 'pic_31234567', file), { status: 404 });
             assert.ok((await t.ctx.workbench.picture(ID(31), 'pic_31234567')).bytes.equals(WEBP2), 'staff see the new one');
             await help('POST', `/notes/${ID(31)}`, { json: { claim: again.claim, state: 'done' } });
+            // One picture fewer is another note than the one the owner let go.
+            await write(people.bob, 34); await call(people.bob, 'PUT', `/notes/${ID(34)}/pictures/pic_34234567`, img); await send(people.bob, 34);
+            assert.strictEqual(await letGo(34), 'sent');
+            await call(people.bob, 'DELETE', `/notes/${ID(34)}/pictures/pic_34234567`);
+            assert.strictEqual(await status(34), 'waiting'); assert.strictEqual(await claim(), null, 'it waits for the owner again');
+            await call(people.bob, 'POST', `/notes/${ID(34)}/back`, { json: {} });
             // The owner's own "Send" on somebody else's note: what they had before them goes, not what came since.
             await write(people.bob, 32);
             const seen = (await call(people.ada, 'GET', `/notes/${ID(32)}`)).json(), as = (p) => ({ revision: p.revision, comments: p.comments.length, pictures: p.pictures_version });
