@@ -26,7 +26,7 @@ const CLAIM_MS = 15 * 60000, WORK_MS = 24 * 3600000;
 const JOB = /^[a-z]{2,5}:[A-Za-z0-9._-]{1,120}$/, PR = /^https:\/\/github\.com\/OpenVibers\/[A-Za-z0-9._-]{1,80}\/pull\/\d{1,7}$/;
 const fail = (status, code, message) => Object.assign(new Error(message), { status, code });
 
-function createWorkbenchSend({ store, found, logged, mayChange, words, now = Date.now, comment, allowedNow, staffNow = async () => [] }) {
+function createWorkbenchSend({ store, found, logged, mayChange, words, now = Date.now, comment, allowedNow, staffNow = async () => [], noteOf = (row) => row.note }) {
     const { db } = store;
     // The switch holds while Network says the person has the role they had when the owner switched it on. When Network does
     // not say since when (no role_since), nobody but the owner sends at once.
@@ -214,7 +214,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
             // The newest fifty: a later correction is never the one left out.
             const said = (await db.many('SELECT author_name, text FROM workbench_comments WHERE note_id = $1 AND author IN ($2, $3) AND created_at > $4 AND created_at <= $5 ORDER BY created_at DESC, id DESC LIMIT 50',
                 [took.id, took.author, took.approved_by, Number(took.answered_at) || 0, Number(took.approved_at) || 0])).reverse();
-            return { id: took.id, claim: token, run: took.runs, title: took.title, site: took.site, repository: took.repository, url: took.url, note: took.note, author: took.author_name,
+            return { id: took.id, claim: token, run: took.runs, title: took.title, site: took.site, repository: took.repository, url: took.url, note: noteOf(took), author: took.author_name,
                 job: took.job, pull_request: took.pull_request, comments: said.map((c) => ({ name: c.author_name, text: c.text })), pictures: took.files.map((p) => ({ id: p.id, name: p.name, mime: p.mime })) };
         }
         return null;

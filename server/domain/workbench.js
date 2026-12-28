@@ -65,11 +65,11 @@ function clean(input) {
     return { note, title: line(first, 140) || `${marks.length} ${marks.length === 1 ? 'mark' : 'marks'}`, site: new URL(page.url).hostname, places: placesOf(page.url, marks) };
 }
 
-function createWorkbench({ store, media, repositoryOf = () => null, staffOf = async () => null, staffAll = async () => [], now = Date.now, log = console }) {
+function createWorkbench({ store, media, repositoryOf = () => null, files = null, staffOf = async () => null, staffAll = async () => [], now = Date.now, log = console }) {
     const { db } = store;
     const logged = (who, noteId, what, detail) => db.exec('INSERT INTO workbench_log (at, actor, actor_name, note_id, what, detail) VALUES ($1, $2, $3, $4, $5, $6)', [now(), who.subject, who.name, noteId, what, detail ? line(detail, 300) : null]);
     const mayChange = (who, row) => who.owner || row.author === who.subject;
-    const summary = (r) => ({ id: r.id, title: r.title, site: r.site, repository: r.repository, url: r.url, status: r.status, pull_request: r.pull_request || null, revision: r.revision, author: { subject: r.author, name: r.author_name }, marks: Number(r.marks) || 0, comments: Number(r.comments) || 0, created_at: new Date(Number(r.created_at)).toISOString(), updated_at: new Date(Number(r.updated_at)).toISOString() });
+    const summary = (r) => ({ id: r.id, title: r.title, site: r.site, repository: r.repository, likely: likely(r.likely), url: r.url, status: r.status, pull_request: r.pull_request || null, revision: r.revision, author: { subject: r.author, name: r.author_name }, marks: Number(r.marks) || 0, comments: Number(r.comments) || 0, created_at: new Date(Number(r.created_at)).toISOString(), updated_at: new Date(Number(r.updated_at)).toISOString() });
     const COUNTS = 'jsonb_array_length(n.note->\'marks\') AS marks, (SELECT count(*) FROM workbench_comments c WHERE c.note_id = n.id) AS comments';
 
     async function found(id) {
@@ -79,7 +79,12 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
     }
 
     /** Written on somebody's device, kept there first, sent when it could be: the same note twice is one note. */
-    async function save(who, id, { note: input, revision } = {}) {
+    async function save(who, id, body) {
+        const r = await saved(who, id, body);
+        locate(id).catch((e) => log.warn(`[workbench] the files of a note were not looked for: ${String(e && e.message).slice(0, 160)}`));   // after the answer: GitHub never holds a save up
+        return r;
+    }
+    async function saved(who, id, { note: input, revision } = {}) {
         if (!ID.test(String(id))) throw fail(422, 'workbench.id', 'that is not a note\'s id');
         const c = clean(input), at = now();
         return await store.tx(async () => {
@@ -87,8 +92,9 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
             if (!old) {
                 // Its id was a note somebody deleted: a device that sends it late (a queued change, a retry) does not bring it back.
                 if (await db.maybe("SELECT 1 AS x FROM workbench_log WHERE note_id = $1 AND what = 'deleted' LIMIT 1", [id])) throw fail(410, 'workbench.deleted', 'this note was deleted');
-                await db.exec(`INSERT INTO workbench_notes (id, author, author_name, site, repository, url, title, note, places, created_at, updated_at)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $10)`, [id, who.subject, who.name, c.site, repositoryOf(c.note.page.url), c.note.page.url, c.title, JSON.stringify(c.note), c.places, at]);
+                const repository = repositoryOf(c.note.page.url);
+                await db.exec(`INSERT INTO workbench_notes (id, author, author_name, site, repository, url, title, note, places, created_at, updated_at, found_key)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $10, $11)`, [id, who.subject, who.name, c.site, repository, c.note.page.url, c.title, JSON.stringify(c.note), c.places, at, keyOf(c.note, repository)]);
                 await logged(who, id, 'wrote', c.title);
                 return { id, revision: 1, created: true };
             }
@@ -97,8 +103,10 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
             const same = old.title === c.title && JSON.stringify(sorted(old.note)) === JSON.stringify(sorted(c.note));
             if (same) return { id, revision: old.revision, created: false };
             const repository = repositoryOf(c.note.page.url);
-            await db.exec(`UPDATE workbench_notes SET note = $2::jsonb, title = $3, places = $4, url = $5, site = $6, repository = $7, revision = revision + 1, updated_at = $8 WHERE id = $1`,
-                [id, JSON.stringify(c.note), c.title, c.places, c.note.page.url, c.site, repository, at]);
+            // Its guess at the files is made again only when what it was made from changed (the marks, the site).
+            await db.exec(`UPDATE workbench_notes SET note = $2::jsonb, title = $3, places = $4, url = $5, site = $6, repository = $7, revision = revision + 1, updated_at = $8,
+                found = CASE WHEN found_key IS NOT DISTINCT FROM $9 THEN found END, found_key = $9 WHERE id = $1`,
+                [id, JSON.stringify(c.note), c.title, c.places, c.note.page.url, c.site, repository, at, keyOf(c.note, repository)]);
             await logged(who, id, 'changed');
             await send.changed(who, old, old.revision + 1, { repository, whole: true });
             return { id, revision: old.revision + 1, created: false };
@@ -115,7 +123,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         const m = /^(\d{10,16})\.(nt_[0-9a-z]{8,40})$/.exec(String(before || ''));
         if (m) { args.push(Number(m[1]), m[2]); where.push(`(n.updated_at, n.id) < ($${args.length - 1}, $${args.length})`); }
         args.push(n + 1);
-        const rows = await db.many(`SELECT n.id, n.author, n.author_name, n.site, n.repository, n.url, n.title, n.status, n.pull_request, n.revision, n.created_at, n.updated_at, ${COUNTS}
+        const rows = await db.many(`SELECT n.id, n.author, n.author_name, n.site, n.repository, n.url, n.title, n.status, n.pull_request, n.revision, n.created_at, n.updated_at, n.found->'files'->0 AS likely, ${COUNTS}
             FROM workbench_notes n ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY n.updated_at DESC, n.id DESC LIMIT $${args.length}`, args);
         const page = rows.slice(0, n), end = page[page.length - 1];
         return { notes: page.map(summary), next: rows.length > n ? `${end.updated_at}.${end.id}` : null };
@@ -136,7 +144,7 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
             (await db.many('SELECT id, author, author_name, text, created_at, count(*) OVER () AS n FROM workbench_comments WHERE note_id = $1 ORDER BY created_at DESC, id DESC LIMIT 500', [id])).reverse(),
             await db.many('SELECT at, actor_name, what, detail FROM workbench_log WHERE note_id = $1 ORDER BY id DESC LIMIT 50', [id])];
         const count = comments.length ? Number(comments[0].n) : 0;   // counted by the same read that shows them: one written a moment later is not among the read ones
-        return { ...summary({ ...row, marks: row.note.marks.length, comments: count }), comment_count: count, may_change: mayChange(who, row), may_send: mayChange(who, row) && !!row.repository, sends_at_once: await send.direct(who), started: !!row.job, note: row.note, pictures_version: send.version(pictures),
+        return { ...summary({ ...row, likely: foundOf(row.found) ? row.found.files[0] : null, marks: row.note.marks.length, comments: count }), comment_count: count, may_change: mayChange(who, row), may_send: mayChange(who, row) && !!row.repository, sends_at_once: await send.direct(who), started: !!row.job, note: withFound(row), found: foundOf(row.found), pictures_version: send.version(pictures),
             pictures: pictures.map((p) => ({ id: p.id, name: p.name, mime: p.mime, bytes: p.bytes })),
             comments: comments.map((c) => ({ id: c.id, author: { subject: c.author, name: c.author_name }, text: c.text, at: new Date(Number(c.created_at)).toISOString() })),
             history: history.reverse().map((h) => ({ at: new Date(Number(h.at)).toISOString(), who: h.actor_name, what: h.what, detail: h.detail })) };
@@ -150,6 +158,31 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         const rows = await db.many(`SELECT n.id, n.author, n.author_name, n.site, n.repository, n.url, n.title, n.status, n.pull_request, n.revision, n.created_at, n.updated_at, ${COUNTS}
             FROM workbench_notes n WHERE n.status <> 'done' AND n.places && $1::text[] AND n.id <> $2 ORDER BY n.updated_at DESC LIMIT 10`, [places, String(except || '')]);
         return { notes: rows.map(summary) };
+    }
+
+    /**
+     * The files a note's marks most likely come from, worked out once per marks (files.keyOf) and kept on the note. Only
+     * for a page of ours; a guess GitHub could not finish is tried again by locateDue, at most three times.
+     */
+    const finding = new Map();
+    const keyOf = (note, repository) => (files && repository ? files.keyOf(note, repository) : null);
+    function locate(id) {
+        if (!files) return Promise.resolve(null);
+        if (!finding.has(id)) finding.set(id, (async () => {
+            const row = await db.maybe('SELECT note, repository, found_key, found FROM workbench_notes WHERE id = $1', [id]);
+            if (!row || !row.found_key || !row.repository || (row.found && !(row.found.retry_at <= now()))) return row ? row.found : null;
+            const out = await files.find(row.note, row.repository), tries = (row.found && row.found.tries) || 0;
+            if (out.later) out.retry_at = now() + 60000;   // GitHub's minute was spent: not a failure
+            else if (out.problem) { out.tries = tries + 1; if (out.tries < 3) out.retry_at = now() + 10 * 60000; }
+            delete out.later;
+            await db.exec('UPDATE workbench_notes SET found = $2::jsonb WHERE id = $1 AND found_key = $3', [id, JSON.stringify(out), row.found_key]);
+            return out;
+        })().finally(() => finding.delete(id)));
+        return finding.get(id);
+    }
+    /** Every minute (index.js): guesses not made yet (the service stopped meanwhile) or to be tried again. */
+    async function locateDue() {
+        for (const r of await db.many(`SELECT id FROM workbench_notes WHERE found_key IS NOT NULL AND status <> 'done' AND (found IS NULL OR (found->>'retry_at')::bigint < $1) ORDER BY updated_at DESC LIMIT 3`, [now()])) await locate(r.id);
     }
 
     /** `most`: how many comments a note may have before this one. An answer a job waits for has no such bound (send.ask), or a full note could never go on. */
@@ -321,8 +354,22 @@ function createWorkbench({ store, media, repositoryOf = () => null, staffOf = as
         }
     }
 
-    const send = createWorkbenchSend({ store, found, logged, mayChange, words, now, comment, allowedNow: async (subject) => (subject ? await staffOf(subject) : null), staffNow: async () => (await staffAll()).map((s) => ({ subject: s.subject, since: s.since || null })) });
-    return { save, list, filters, read, same, comment, setStatus, remove, addPicture, removePicture, picture, sweep, send };
+    const send = createWorkbenchSend({ store, found, logged, noteOf: withFound, mayChange, words, now, comment, allowedNow: async (subject) => (subject ? await staffOf(subject) : null), staffNow: async () => (await staffAll()).map((s) => ({ subject: s.subject, since: s.since || null })) });
+    return { save, list, filters, read, same, comment, setStatus, remove, addPicture, removePicture, picture, sweep, locate, locateDue, send };
+}
+
+/** The guess at the files as it is shown: what was found, or why nothing was. */
+function foundOf(f) {
+    return f && Array.isArray(f.files) ? { at: f.at, repository: f.repository, files: f.files, ...(f.problem ? { problem: f.problem } : {}) } : null;
+}
+/** The note with the files it most likely comes from beside it, when any were found, for the prompt (OpenVibe.Extensions' workbench/lib/prompt.js). */
+function withFound(row) {
+    const f = foundOf(row.found);
+    return f && f.files.length ? { ...row.note, found: { at: f.at, repository: f.repository, files: f.files } } : row.note;
+}
+/** The best guess, for a line of the list. */
+function likely(f) {
+    return f && typeof f === 'object' && f.file ? { repository: f.repository, file: f.file, line: f.line || null } : null;
 }
 
 /** A tree with its keys in order: jsonb gives them back in its own. */
@@ -331,4 +378,4 @@ function sorted(v) {
     return v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v;
 }
 
-module.exports = { createWorkbench, clean, placesOf, STATUSES, MAX };
+module.exports = { createWorkbench, clean, placesOf, withFound, STATUSES, MAX };
