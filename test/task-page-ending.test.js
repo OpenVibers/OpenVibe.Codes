@@ -2,7 +2,8 @@
 // When a live task ends, the page says how it ended (plan new 270: "UI still Working after task Done", "Composer remained
 // Working"). The stream's end is only a cue: the server's page (or the task API) is read again, and the head's state, the
 // rail's dot, the panel and the composer follow it. A turn the server still has open is read again later, never shown as
-// finished; a page that moved on is left alone. Run against the real public/js/chat.js and public/js/c4.js.
+// finished; a page that moved on is left alone. Run against the real public/js/chat.js, public/js/c4.js and, for
+// /run/tasks/:id, the server's own page, its stream and public/js/run.js.
 const assert = require('assert');
 const fs = require('fs');
 const http = require('http');
@@ -14,6 +15,7 @@ const { boot, check, done } = require('./helpers/boot');
 
 const CHAT = fs.readFileSync(path.join(__dirname, '../public/js/chat.js'), 'utf8');
 const C4 = fs.readFileSync(path.join(__dirname, '../public/js/c4.js'), 'utf8');
+const RUN = fs.readFileSync(path.join(__dirname, '../public/js/run.js'), 'utf8');
 const KIT = fs.readFileSync(path.join(path.dirname(require.resolve('openvibe-shared/package.json')), 'ov-thread.js'), 'utf8');
 
 /** The task page as chat.js finds it: the same kit pieces server/http/chat.js draws it with. */
@@ -71,6 +73,59 @@ function browser(html, answers) {
     return { window, document, CustomEvent, streams, fetched, timers, reloads, run, tick, settle };
 }
 
+/**
+ * The run page (/run/tasks/:id) in a browser: the server's own markup, public/js/run.js, an EventSource the test feeds
+ * with the frames the server's stream sent, and a fetch that asks the server (or the answer a test holds). Nothing is
+ * written on linkedom's window (it writes through to Node's own globals, which the server under test uses): run.js
+ * reads a window of its own.
+ */
+function runBrowser(pageHtml, answer) {
+    const body = /<body[^>]*>([\s\S]*)<\/body>/.exec(pageHtml)[1].replace(/<script[\s\S]*?<\/script>/g, '');
+    const { document } = parseHTML(`<!doctype html><html><body>${body}</body></html>`);
+    const streams = [];
+    class FakeEventSource {
+        constructor(url) { this.url = url; this.on = {}; this.closed = false; this.readyState = 1; this.onerror = null; streams.push(this); }
+        addEventListener(type, fn) { (this.on[type] = this.on[type] || []).push(fn); }
+        close() { this.closed = true; this.readyState = 2; }
+        /** The frames the server sent, in order, as the browser hands them to the page. */
+        play(frames) { for (const f of frames) { if (this.closed) break; (this.on[f.event] || []).forEach((fn) => fn({ data: f.data })); } }
+    }
+    const fetched = [];
+    const timers = [];
+    const reloads = [];
+    const pending = [];
+    const clock = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+    const win = {
+        EventSource: FakeEventSource, DOMParser,
+        location: { reload() { reloads.push(1); } },
+        fetch: (url, o) => {
+            fetched.push(String(url));
+            const p = Promise.resolve(answer(String(url), o)).then((text) => ({ ok: true, text: async () => text }));
+            pending.push(p.catch(() => {}));
+            return p;
+        },
+        addEventListener() {},
+    };
+    new Function('window', 'document', 'setTimeout', 'fetch', 'EventSource', 'DOMParser', RUN)(win, document, clock, win.fetch, FakeEventSource, DOMParser);
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    /** Run the timers due now, then wait for the reads they made (a real server takes a while) and what follows them. */
+    const tick = async () => {
+        const due = timers.splice(0);
+        for (const t of due) t.fn();
+        while (pending.length) await pending.shift();
+        for (let i = 0; i < 4; i++) await settle();
+        return due.map((t) => t.ms);
+    };
+    return { document, streams, fetched, timers, reloads, tick };
+}
+
+/** An SSE body as frames: { event, data }. */
+const framesOf = (text) => text.split(/\n\n/).map((block) => {
+    const event = (/^event: (.*)$/m.exec(block) || [])[1];
+    const data = block.split('\n').filter((l) => l.startsWith('data: ')).map((l) => l.slice(6)).join('\n');
+    return event ? { event, data } : null;
+}).filter(Boolean);
+
 const text = (doc, sel) => (doc.querySelector(sel) ? doc.querySelector(sel).textContent.trim() : null);
 
 (async () => {
@@ -116,6 +171,118 @@ const text = (doc, sel) => (doc.querySelector(sel) ? doc.querySelector(sel).text
             assert.ok(!/^event: end$/m.test(res.text), 'no "end" event: the close is the only end a page sees');
         } finally { await t.close(); }
     });
+    // Also before any page below swaps the clock: the run page reads the real server while its script runs.
+    await check('/run/tasks/:id: its stream ends, so the page reads the task again; the pill says Finished and Cancel goes', async () => {
+        // A stand-in OpenVibe.Run: the job's stream (a line, running, its end), and the job as Run has it after.
+        const sse = http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+            res.write('event: output\nid: 1\ndata: {"type":"output","seq":1,"chunk":"{\\"t\\":\\"step\\",\\"text\\":\\"Cloning\\"}\\n"}\n\n');
+            res.write('event: state\nid: 2\ndata: {"type":"state","seq":2,"state":"running"}\n\n');
+            res.end('event: end\nid: 3\ndata: {"type":"end","seq":3,"state":"succeeded"}\n\n');
+        });
+        await new Promise((ok) => sse.listen(0, '127.0.0.1', ok));
+        let jobState = 'running';
+        const run = {
+            enabled: true,
+            async submit() { return { id: 'job_01J8Z3Q4R5S6T7V8W9X0Y1Z2R1', state: 'queued' }; },
+            async read(jobId) { return { id: jobId, state: jobState, result: jobState === 'succeeded' ? { ok: true, summary: 'Fixed the footer', files: [], log: [{ t: 'done', ok: true, text: 'done' }] } : null, error: null }; },
+            async cancel(jobId) { return { id: jobId, state: 'cancelled' }; },
+            async streamUrl() { return `http://127.0.0.1:${sse.address().port}/stream`; },
+        };
+        const t = await boot({ run });
+        try {
+            const db = t.ctx.store.db;
+            const ada = t.network.addUser('ada');
+            const bo = t.network.addUser('bo');
+            const actor = t.network.mintService('svc:actor', 'openvibe.codes', ['codes.task.start', 'codes.task.read']);
+            await db.exec(`INSERT INTO run_tasks (id, subject, project_id, job_id, repo, prompt, state, created_at, updated_at)
+                VALUES ('tsk_01J8Z3Q4R5S6T7V8W9X0Y1Z2T2', $1, 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P2', 'job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J00', 'https://github.com/a/b', 'by hand', 'succeeded', 1, 2)`, [ada.subject]);
+            // Node's http, not fetch, and a fresh socket each time (as above).
+            const ask = (method, p, headers, body) => new Promise((resolve, reject) => {
+                const req = http.request(`${t.base}${p}`, { method, agent: false, headers }, (res) => {
+                    let out = '';
+                    res.setEncoding('utf8');
+                    res.on('data', (c) => { out += c; });
+                    res.on('end', () => resolve({ status: res.statusCode, text: out }));
+                });
+                req.setTimeout(15000, () => req.destroy(new Error('no answer')));
+                req.on('error', reject);
+                req.end(body);
+            });
+            const as = (user, accept) => ({ cookie: t.signIn(user), Accept: accept });
+            const started = await ask('POST', '/api/v1/tasks', { Authorization: `Bearer ${actor}`, 'X-OV-Subject': ada.subject, Accept: 'application/json', 'Content-Type': 'application/json' },
+                JSON.stringify({ repo: 'https://github.com/octocat/Hello-World', prompt: 'Fix the footer.', idempotency_key: 'act_run1' }));
+            const id = JSON.parse(started.text).task.id;
+            const pagePath = `/run/tasks/${id}`;
+            const live = await ask('GET', pagePath, as(ada, 'text/html'));
+            assert.strictEqual(live.status, 200);
+            assert.ok(live.text.includes(`data-events="${pagePath}/events"`) && live.text.includes(`action="${pagePath}/cancel"`), 'the owner watches it live, with Cancel');
+            // Bo is nobody to this task: the page the script reads again answers him what it always did.
+            assert.strictEqual((await ask('GET', pagePath, as(bo, 'text/html'))).status, 404);
+
+            const b = runBrowser(live.text, (url) => ask('GET', url, as(ada, 'text/html')).then((r) => (r.status === 200 ? r.text : '')));
+            assert.strictEqual(b.streams.length, 1);
+            assert.strictEqual(b.streams[0].url, `${pagePath}/events`, 'the page follows its own stream');
+            const cancel = b.document.querySelector(`form[action="${pagePath}/cancel"]`);
+            assert.ok(cancel && !cancel.hidden);
+            // The stream the page reads, from the server: Run's frames go through, and once it closes Codes has the result.
+            jobState = 'succeeded';
+            const events = await ask('GET', `${pagePath}/events`, as(ada, 'text/event-stream'));
+            assert.strictEqual(events.status, 200);
+            const frames = framesOf(events.text);
+            assert.deepStrictEqual(frames.map((f) => f.event), ['output', 'state', 'end']);
+            b.streams[0].play(frames);
+            const pill = b.document.querySelector('.run-pill[data-state]');
+            assert.strictEqual(pill.textContent, 'Running', 'live: the job says it runs');
+            assert.ok(b.streams[0].closed, 'the stream closes at its end');
+            assert.ok((await b.tick()).includes(400), 'and the task is read a moment later');
+            assert.deepStrictEqual(b.fetched, [pagePath], 'its own page, as its viewer');
+            assert.strictEqual(pill.textContent, 'Finished', 'the pill says how it ended');
+            assert.ok(pill.classList.contains('run-pill-succeeded') && !pill.classList.contains('run-pill-running'), pill.className);
+            assert.ok(cancel.hidden, 'a finished task has nothing to cancel');
+            assert.strictEqual(b.reloads.length, 0);
+            assert.ok(!b.timers.length, 'nothing more is read');
+
+            // The same end read before Codes has written the result: still live on the server, so nothing claims it is
+            // over; it is read again, and once the server has it the page follows.
+            const c = runBrowser(live.text, (() => { let n = 0; return (url) => (n++ === 0 ? live.text : ask('GET', url, as(ada, 'text/html')).then((r) => r.text)); })());
+            c.streams[0].play(frames);
+            await c.tick();
+            assert.strictEqual(c.document.querySelector('.run-pill[data-state]').textContent, 'Running');
+            assert.ok(!c.document.querySelector('form[action$="/cancel"]').hidden, 'still live on the server: Cancel stays');
+            assert.deepStrictEqual(c.timers.map((x) => x.ms), [900], 'read again later');
+            await c.tick();
+            assert.strictEqual(c.document.querySelector('.run-pill[data-state]').textContent, 'Finished');
+            assert.ok(c.document.querySelector('form[action$="/cancel"]').hidden);
+
+            // A hand-over: the job ended but another attempt runs. The page is drawn again (it joins that job's stream).
+            const attempts = Number((/data-attempts="(\d+)"/.exec(live.text) || [])[1]);
+            assert.ok(attempts >= 1, 'the live page lists its attempts');
+            const handed = live.text.replace(`data-attempts="${attempts}"`, `data-attempts="${attempts + 1}"`);
+            const h = runBrowser(live.text, () => handed);
+            h.streams[0].play(frames);
+            await h.tick();
+            assert.strictEqual(h.reloads.length, 1, 'a newer attempt runs: the page is drawn again');
+            assert.ok(!h.timers.length);
+
+            // Still live after every read: the page is drawn again, never shown as finished.
+            const s = runBrowser(live.text, () => live.text);
+            s.streams[0].play(frames);
+            const waits = [];
+            for (let i = 0; i < 7 && !s.reloads.length; i++) waits.push(...await s.tick());
+            assert.deepStrictEqual(waits, [400, 900, 1800, 3600, 7200]);
+            assert.strictEqual(s.reloads.length, 1);
+            assert.ok(!s.document.querySelector('form[action$="/cancel"]').hidden);
+
+            // A read the server refuses (signed out meanwhile, a 404) draws the page again; it never shows another page.
+            const f = runBrowser(live.text, () => '');
+            f.streams[0].play(frames);
+            await f.tick();
+            assert.strictEqual(f.reloads.length, 1);
+            assert.strictEqual(f.document.querySelector('.run-pill[data-state]').textContent, 'Running');
+        } finally { await t.close(); await new Promise((ok) => sse.close(ok)); }
+    });
+
     await check('a turn the server has finished: the head, the rail, the panel and the composer all stop saying Working', async () => {
         const b = browser(TASK_PAGE('t1', { live: true }), [TASK_PAGE('t1', { live: true }), TASK_PAGE('t1', { live: false })]);
         b.run(KIT); b.run(CHAT);
@@ -210,7 +377,7 @@ const text = (doc, sel) => (doc.querySelector(sel) ? doc.querySelector(sel).text
         + '<div class="c4-actions"><form method="post" action="/run/tasks/t1/cancel"><button class="c4-button">Stop task</button></form></div></section>';
     const task = (state, attempts = []) => JSON.stringify({ id: 't1', state, attempts });
 
-    await check('the run page: the server closing the stream (its only end) reads the task again, so the chip says Done and Stop goes', async () => {
+    await check('the C4 task detail (public/js/c4.js): the server closing the stream (its only end) reads the task again, so the chip says Done and Stop goes', async () => {
         const b = browser(C4_DETAIL, [task('running'), task('succeeded', [{ n: 1, agent: 'claude-code', state: 'done' }])]);
         b.run(C4);
         await b.settle(); await b.settle();
@@ -228,7 +395,7 @@ const text = (doc, sel) => (doc.querySelector(sel) ? doc.querySelector(sel).text
         assert.ok(b.streams[0].closed, 'and it stops reconnecting to a task that has ended');
     });
 
-    await check('the run page: an answer that comes late never lands over a newer one', async () => {
+    await check('the C4 task detail: an answer that comes late never lands over a newer one', async () => {
         let slow;
         const held = new Promise((resolve) => { slow = resolve; });
         const b = browser(C4_DETAIL, [held, task('succeeded'), task('succeeded')]);
@@ -245,7 +412,7 @@ const text = (doc, sel) => (doc.querySelector(sel) ? doc.querySelector(sel).text
         assert.ok(b.document.querySelector('form[action$="/cancel"]').hidden);
     });
 
-    await check('the run page: a hand-over that runs again brings Stop back, and the open stream is kept for it', async () => {
+    await check('the C4 task detail: a hand-over that runs again brings Stop back, and the open stream is kept for it', async () => {
         const b = browser(C4_DETAIL, [task('running'), task('failed'), task('running')]);
         b.run(C4);
         await b.settle(); await b.settle();
