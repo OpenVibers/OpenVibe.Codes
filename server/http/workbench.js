@@ -160,7 +160,7 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         if (n.status === 'waiting') inner = me.owner ? form(`${read}${press('approve', 'Let it go to our agents')} ${press('back', 'Do not send it', true)}`) : `<p>It goes to our agents once the owner lets it go.</p>${n.may_change ? form(press('back', 'Take it back', true)) : ''}`;
         else if (n.status === 'sent') inner = `<p>On its way: an agent takes it as soon as one is free.</p>${n.may_change ? form(press('back', 'Take it back', true)) : ''}`;
         else if (n.status === 'working') inner = '<p>An agent is working on it. What it finds or changes comes back here.</p>';
-        else if (n.may_send && n.started) inner = n.status === 'question' ? say('Your answer to the agents', 'Send the answer') : say('Not right? Say what is wrong', 'Send it back');
+        else if (n.may_send && (n.started || n.status === 'question')) inner = n.status === 'question' ? say('Your answer to the agents', 'Send the answer') : say('Not right? Say what is wrong', 'Send it back');
         else if (n.may_send && n.status === 'open') inner = form(read + press('send', n.sends_at_once ? 'Send to our agents' : 'Ask to send it to our agents'));
         return inner || pr ? `<h2>Our agents</h2>${pr}${inner}` : '';
     }

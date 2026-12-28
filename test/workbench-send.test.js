@@ -256,6 +256,18 @@ const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box cover
             await help('POST', `/notes/${ID(32)}`, { json: { claim: last.claim, state: 'done' } });
         });
 
+        await check('an agent that could not even start asks too, and the page has a place to answer', async () => {
+            await write(people.ada, 33); await send(people.ada, 33);
+            const n = await claim(); assert.strictEqual(n.id, ID(33));
+            assert.strictEqual((await help('POST', `/notes/${ID(33)}`, { json: { claim: n.claim, state: 'failed', text: 'Its repository could not be opened.' } })).json().status, 'question');
+            const html = (await t.get(`/workbench/${ID(33)}`, { as: people.ada })).text;
+            assert.ok(html.includes('id="answer"') && html.includes('Send the answer') && !html.includes('Send to our agents'));
+            assert.strictEqual((await send(people.ada, 33)).json().code, 'workbench.answer', 'an answer needs words');
+            assert.strictEqual((await send(people.ada, 33, { text: 'Try again now.' })).json().status, 'sent');
+            const again = await claim(); assert.deepStrictEqual([again.id, again.job, again.comments.map((c) => c.text)], [ID(33), null, ['Try again now.']]);
+            await help('POST', `/notes/${ID(33)}`, { json: { claim: again.claim, state: 'done' } });
+        });
+
         await check('a website that is not ours is a reference and is never sent', async () => {
             await write(people.ada, 3, { page: { url: 'https://example.com/pricing', title: 'x' } });
             assert.deepStrictEqual([(await send(people.ada, 3)).status, (await send(people.ada, 3)).json().code], [422, 'workbench.reference']);

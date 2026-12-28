@@ -61,7 +61,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
                 if (said) throw fail(409, 'workbench.on_its_way', 'this note is already on its way: take it back first, or write a comment');
                 return { id, status: n.status };
             }
-            if (n.job && !said) throw fail(422, 'workbench.answer', n.status === 'question' ? 'write your answer first' : 'write what is not right first');
+            if ((n.job || n.status === 'question') && !said) throw fail(422, 'workbench.answer', n.status === 'question' ? 'write your answer first' : 'write what is not right first');
             if (goes && (n.author !== who.subject || read)) await asRead(n, read || {});
             // The answer goes with it: let go no earlier than it was written.
             const answer = said ? Date.parse((await comment(who, id, said)).at) : 0, at = Math.max(now(), answer);
