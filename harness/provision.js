@@ -534,6 +534,10 @@ function versions(id, env = process.env, { latest = false, spawn = spawnSync, ca
  * agent is none of those (an exec of node or of the agent resets them), so such a process is judged by its command line,
  * which /proc always shows; one whose command line cannot be read either is unknown.
  *
+ * A process with no memory of its own runs nothing: a zombie its parent has not reaped yet (state Z or X in its stat,
+ * readable by everyone), or one exiting (no program, no mapped files, every detail it has left readable). /proc makes
+ * such a process's environment root's, so it is not read; it holds no version.
+ *
  * A program that renames itself (Claude Code sets process.title = "claude") overwrites its command line: the link it
  * started through is gone from it, its program is node and its folder the job's. So a process whose command line names
  * no program and that runs with this runner's tools/bin on its PATH (as every job's agent does) counts as started
@@ -569,6 +573,7 @@ function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
     const ownCaps = capsOf(read(() => fs.readFileSync(path.join(procRoot, 'self', 'status'), 'utf8')));
     for (const pid of pids) {
         const dir = path.join(procRoot, pid);
+        if (/^[ZX]$/.test(String(stateOf(procRoot, pid)))) continue;
         const failed = [];
         // A detail that cannot be read is noted (never taken as "uses nothing"); one that is gone with its process is not.
         const take = (fn) => { try { return fn(); } catch (e) { if (!gone(e)) failed.push(e.code || 'error'); return null; } };
@@ -577,6 +582,7 @@ function versionsInUse(r, env, { procRoot = '/proc', inPlace = null } = {}) {
         const cmdline = take(() => fs.readFileSync(path.join(dir, 'cmdline'), 'utf8'));
         const maps = take(() => fs.readFileSync(path.join(dir, 'maps'), 'utf8'));
         if (failed.length && !fs.existsSync(dir)) continue;
+        if (!failed.length && exe === null && maps === '') continue; // exiting: its memory is gone
         if (failed.length && (cmdline === null || !closedForAReason(dir, uid, ownCaps))) {
             unknown.push({ pid, why: [...new Set(failed)].join(', ') });
             continue;
@@ -662,6 +668,13 @@ function closedForAReason(dir, uid, ownCaps) {
 // ── A job records the version its agent started on, so prune can tell it apart from the ones nobody runs ──
 
 const HOLD_NAME = /^\d+-[0-9a-f]{12}\.json$/;
+
+/** A process's state letter from <procRoot>/<pid>/stat (Z for a zombie), or null when it cannot be read. */
+function stateOf(procRoot, pid) {
+    let stat;
+    try { stat = fs.readFileSync(path.join(procRoot, String(pid), 'stat'), 'utf8'); } catch { return null; }
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0] || null;
+}
 
 /** A process's start time from <procRoot>/<pid>/stat: '' once it has ended, null when it cannot be read. */
 function procStart(procRoot, pid) {
