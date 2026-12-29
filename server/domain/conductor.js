@@ -265,6 +265,9 @@ function createConductor({ store, config = {}, log = console, run, attempts, tas
             const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [task.id]);
             if (!current || current.kind !== 'conductor') throw Object.assign(new Error('no such conductor'), { status: 404, code: 'conductor.not_found' });
             if (current.outcome === 'stopped') throw Object.assign(new Error('this conductor was stopped: start a new one'), { status: 409, code: 'conductor.stopped' });
+            // A Stop Run accepted, or one still waiting for its answer, closes the conversation once Run confirms, and
+            // its queued messages with it (closeTurns): a message taken now would never run.
+            if (tasks.stopHoldsWork(current)) throw Object.assign(new Error('this conductor is being stopped: start a new one'), { status: 409, code: 'conductor.stopped' });
             const n = await db.one('SELECT COALESCE(MAX(n), 0) + 1 AS n FROM codes_conductor_messages WHERE task_id = $1', [task.id]);
             const row = await db.one(
                 `INSERT INTO codes_conductor_messages (id, task_id, n, prompt, attachments, state, created_at, owner_prompt_start)

@@ -1658,19 +1658,38 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
         if (!attempts.length) return { error: 'the task has no attempt to carry on' };
         const live = attempts.slice().reverse().find((a) => !ENDED.has(a.state));
         if (live) {
-            const message = await queueMessage(row, clean.text);
+            const waits = await queueUnlessStopping(row, clean.text);
+            if (waits.error) return waits;
             await reopenFor(row.id, askedAt);
             log.info(`[Codes] task ${row.id}: a message waits for the next attempt`);
-            return { queued: true, message, attempt: live, row };
+            return { queued: true, message: waits.message, attempt: live, row: waits.row };
         }
         const carried = await continueTask(row, { note: clean.text, askedAt });
         if (carried.live) {
             // An attempt started between the check and the carry-on: the message waits after all.
-            const message = await queueMessage(carried.row || row, clean.text);
+            const waits = await queueUnlessStopping(carried.row || row, clean.text);
+            if (waits.error) return waits;
             await reopenFor(row.id, askedAt);
-            return { queued: true, message, attempt: carried.attempt, row: carried.row || row };
+            return { queued: true, message: waits.message, attempt: carried.attempt, row: waits.row };
         }
         return carried;
+    }
+
+    /**
+     * Queue a message for the next attempt, under the task's row lock, unless a Stop holds the task. The attempt stays
+     * live while Run is cancelling it (accepted), or while Run has not answered the Stop yet (pending); either way no
+     * next attempt follows once Run confirms, so a message taken now would be answered 202 and never run. It is refused
+     * (409), as it is once the task is stopped. stopJob claims the same lock before contacting Run, so a message is
+     * either queued before the Stop or refused after it.
+     */
+    async function queueUnlessStopping(row, text) {
+        return store.tx(async () => {
+            const current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
+            if (!current) return { error: 'no such task' };
+            if (current.outcome === 'stopped') return { error: 'the task was stopped on purpose' };
+            if (stopHoldsWork(current)) return { error: 'the task is being stopped on purpose: nothing more runs in it' };
+            return { message: await queueMessage(current, text), row: current };
+        });
     }
 
     /**
@@ -1916,10 +1935,17 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
             }
         }
         if (approvals) await approvals.stop(row.id, db);
-        return await db.one(
+        // A closed conversation is cancelled, whatever its last turn ended as: that turn's own state and result stay on
+        // its message (closeTurns above), and every reader of the task's state (the Dock, the lists, codes.task.*) says
+        // stopped, as it did when Stop closed it at once. A standalone task keeps Run's terminal state and result.
+        const closed = await db.one(
             `UPDATE run_tasks SET outcome = 'stopped', outcome_note = $2, stop_job_id = NULL, conductor_stop_requests = 0, stop_reply_deadline_ms = NULL,
                 end_state = CASE WHEN goal IS NOT NULL THEN 'dropped' ELSE end_state END,
-                updated_at = $3 WHERE id = $1 RETURNING *`, [row.id, 'the task was stopped on purpose', store.now()]);
+                state = CASE WHEN kind = 'conductor' THEN 'cancelled' ELSE state END,
+                finished_at = CASE WHEN kind = 'conductor' THEN COALESCE(finished_at, $4::timestamptz) ELSE finished_at END,
+                updated_at = $3 WHERE id = $1 RETURNING *`, [row.id, 'the task was stopped on purpose', store.now(), store.iso()]);
+        if (closed.state !== row.state) await taskOutbox.emitTask(closed, row.state);
+        return closed;
     }
 
     async function releaseStopRequest(row, deadline) {

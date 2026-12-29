@@ -552,7 +552,7 @@ const EVENT_FIXTURE = `fixture_${'approval'.repeat(6)}`;
             assert.strictEqual(reply.status, 200, reply.text);
             const saved = await taskRow(task.id);
             assert.strictEqual(saved.outcome, 'stopped');
-            assert.strictEqual(saved.state, state);
+            assert.strictEqual(saved.state, 'cancelled', 'a closed conversation is cancelled; the turn keeps its own ending');
             const [turn, queued] = await db.many('SELECT * FROM codes_conductor_messages WHERE task_id = $1 ORDER BY n', [task.id]);
             assert.strictEqual(turn.state, { succeeded: 'done', failed: 'failed', expired: 'failed', cancelled: 'stopped' }[state]);
             assert.deepStrictEqual(turn.result, job.result);
@@ -575,7 +575,7 @@ const EVENT_FIXTURE = `fixture_${'approval'.repeat(6)}`;
         readResults.set(task.job_id, () => job);
         assert.strictEqual((await jobEnded(task, job.state)()).status, 200);
         const saved = await taskRow(task.id);
-        assert.strictEqual(saved.state, 'succeeded');
+        assert.strictEqual(saved.state, 'cancelled', 'a closed conversation is cancelled; the turn keeps its own ending');
         assert.strictEqual(saved.outcome, 'stopped');
         const turns = await db.many('SELECT * FROM codes_conductor_messages WHERE task_id = $1 ORDER BY n', [task.id]);
         assert.deepStrictEqual(turns.map((m) => m.state), ['done', 'stopped']);
@@ -645,7 +645,7 @@ const EVENT_FIXTURE = `fixture_${'approval'.repeat(6)}`;
                 assert.strictEqual(reply.status, eventFirst ? 200 : 202, reply.text);
                 if (!eventFirst) await apply();
                 const saved = await taskRow(task.id);
-                assert.strictEqual(saved.state, state);
+                assert.strictEqual(saved.state, 'cancelled', 'a closed conversation is cancelled; the turn keeps its own ending');
                 assert.strictEqual(saved.outcome, 'stopped');
                 assert.strictEqual(saved.job_id, task.job_id);
                 assert.deepStrictEqual(saved.result, job.result);
@@ -895,7 +895,7 @@ const EVENT_FIXTURE = `fixture_${'approval'.repeat(6)}`;
         const res = await t.get('/api/v1/conductor/' + id + '/stop', { as: ada, json: {} });
         assert.strictEqual(res.status, 200, res.text);
         assert.strictEqual((await taskRow(id)).outcome, 'stopped');
-        assert.strictEqual(res.json().task.state, 'succeeded');
+        assert.strictEqual(res.json().task.state, 'cancelled');
         assert.deepStrictEqual(await db.one('SELECT * FROM codes_conductor_messages WHERE task_id = $1', [id]), turn);
         await assertStop(approval);
     });
@@ -982,6 +982,68 @@ const EVENT_FIXTURE = `fixture_${'approval'.repeat(6)}`;
         const entry = t.logs().split('\n').filter((line) => line.includes('approval ' + a.id)).at(-1);
         assert.ok(entry.includes('by unknown via unknown'), entry);
     });
+
+    // Review of 0f718a48, point 2: Stop answers 202 and the attempt stays live while Run cancels it. A message taken then
+    // would be answered 202 and never run (Run's confirmation closes the task, its queue with it): it is refused, as a
+    // message to a stopped task is, while Run has not answered the Stop yet and after it accepted it.
+    await check('A message while a standalone Stop waits for Run, or after Run accepted it, is refused, never taken and dropped', async () => {
+        const task = await taskRow(await plainTask());
+        const entered = latch(), answer = latch();
+        cancelResults.set(task.job_id, () => { entered.open(); return answer.promise; });
+        const stopping = stopTask(task);
+        try {
+            await entered.promise;
+            const during = await t.get('/api/v1/tasks/' + task.id + '/message', { as: ada, json: { text: 'sent while Run is asked to stop' } });
+            assert.strictEqual(during.status, 409, during.text);
+        } finally { answer.open(null); } // Run did not confirm: the Stop no longer holds the task
+        assert.strictEqual((await stopping).status, 409);
+        await queueNote(task); // taken again once nothing holds it
+        cancelResults.set(task.job_id, () => ({ id: task.job_id, state: 'running' }));
+        assert.strictEqual((await stopTask(task)).status, 202);
+        const after = await t.get('/api/v1/tasks/' + task.id + '/message', { as: ada, json: { text: 'sent after Run accepted the Stop' } });
+        assert.strictEqual(after.status, 409, after.text);
+        const viaRun = await t.get('/api/v1/runs/' + task.id + '/messages', { as: ada, json: { text: 'the Run API path' } });
+        assert.strictEqual(viaRun.status, 409, viaRun.text);
+        assert.strictEqual(viaRun.json().code, 'agents.run_closed', viaRun.text);
+        assert.deepStrictEqual(await queuedNotes(task), [{ state: 'queued' }], 'only the message sent before the Stop was taken');
+        readResults.set(task.job_id, () => ({ id: task.job_id, state: 'cancelled', result: null }));
+        assert.strictEqual((await jobEnded(task, 'cancelled')()).status, 200);
+        assert.strictEqual((await taskRow(task.id)).outcome, 'stopped');
+        const closed = await t.get('/api/v1/tasks/' + task.id + '/message', { as: ada, json: { text: 'sent after the stop' } });
+        assert.strictEqual(closed.status, 409, closed.text);
+    });
+
+    await check('A message to a conductor whose Stop Run accepted is refused, never queued behind the closing turn', async () => {
+        const task = await taskRow(await makeConductor());
+        cancelResults.set(task.job_id, () => ({ id: task.job_id, state: 'running' }));
+        assert.strictEqual((await t.get('/api/v1/conductor/' + task.id + '/stop', { as: ada, json: {} })).status, 202);
+        const before = await db.many('SELECT id FROM codes_conductor_messages WHERE task_id = $1', [task.id]);
+        const msg = await t.get('/api/v1/conductor/' + task.id + '/messages', { as: ada, json: { text: 'sent while it stops' } });
+        assert.strictEqual(msg.status, 409, msg.text);
+        const form = await formPost('/tasks/' + task.id + '/messages', ada, { text: 'sent from the page while it stops' });
+        assert.strictEqual(form.status, 303);
+        assert.match(decodeURIComponent(form.headers.get('location') || ''), /error=this conductor is being stopped/);
+        assert.deepStrictEqual(await db.many('SELECT id FROM codes_conductor_messages WHERE task_id = $1', [task.id]), before, 'no message was written');
+    });
+
+    // Review of 0f718a48, point 3: a closed conversation reads as stopped wherever its state is read, the Dock included.
+    for (const state of ['succeeded', 'failed']) {
+        await check('Closing an idle conversation whose last turn ' + state + ' shows it stopped, in the Dock too', async () => {
+            const id = await makeConductor();
+            const task = await taskRow(id);
+            await t.ctx.tasks.applyJob(task, terminalJob(task, state));
+            const turn = await db.one('SELECT * FROM codes_conductor_messages WHERE task_id = $1', [id]);
+            assert.strictEqual(turn.state, state === 'succeeded' ? 'done' : 'failed');
+            const res = await t.get('/api/v1/conductor/' + id + '/stop', { as: ada, json: {} });
+            assert.strictEqual(res.status, 200, res.text);
+            const saved = await taskRow(id);
+            assert.deepStrictEqual([saved.state, saved.outcome, res.json().task.state], ['cancelled', 'stopped', 'cancelled']);
+            assert.strictEqual(require('../server/domain/task-summary').summarize([saved])[0].status, 'stopped');
+            assert.deepStrictEqual(await db.one('SELECT * FROM codes_conductor_messages WHERE task_id = $1', [id]), turn, 'the last turn keeps its own ending');
+            const updates = await db.many("SELECT payload->>'state' AS state FROM codes_outbox WHERE topic = 'codes.task.updated' AND payload->>'task_id' = $1 ORDER BY created_at, event_id", [id]);
+            assert.strictEqual(updates.at(-1).state, 'cancelled', 'codes.task.updated says it was cancelled');
+        });
+    }
 
     await t.close();
     done();
