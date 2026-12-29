@@ -192,10 +192,12 @@ async function pickStarter(p, label) {
             await checkStart(p, width, `${width} after New session`, network);
             await pickStarter(p, `${width} after New session`);
             if (width === 1280) {
-                // The desktop-only startup read must also complete locally; a phone never proves it.
+                // The desktop-only startup read must also complete locally; a phone never proves it. Since
+                // openvibe-shared 4.556.0 (#1246) the list is filtered by the agent pills, so its empty note says
+                // "No sessions here yet." (it said "No sessions yet." before).
                 await h.eventually(async () => {
                     assert.ok(network.seen.get('/api/frame/runs'), 'desktop runs read answered by the Frame fixture');
-                    assert.ok(await p.evaluate("document.querySelector('.co-session .ovse-runs .ovse-note')?.textContent.startsWith('No sessions yet.') === true"),
+                    assert.ok(await p.evaluate("document.querySelector('.co-session .ovse-runs .ovse-note')?.textContent.startsWith('No sessions here yet.') === true"),
                         'the desktop drawer rendered the local empty runs response');
                 });
                 // From the computer to a phone and back, the start stays whole and without a ghost.

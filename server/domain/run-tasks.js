@@ -1004,8 +1004,17 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const placementKey = placed ? placed.option_key : null;
         const placementKind = placed ? `harness.${taskKind}` : null;
         // Free minutes on shared nodes (plan new 269): the node is chosen and its hold taken before the task is written
-        // or anything is sent; a person with none left today gets a 429 and nothing of the task exists.
-        const free = refusal ? { node: pin || null, hold: null, limits: null } : await freePlacement({ subject, agent, pin, taskId: id, key: id, args: runArgs });
+        // or anything is sent; a person with none left today gets a 429 and nothing of the task exists. A PR wake is the
+        // exception below: it is written and refused, so its claim is settled.
+        let free;
+        try {
+            free = refusal ? { node: pin || null, hold: null, limits: null } : await freePlacement({ subject, agent, pin, taskId: id, key: id, args: runArgs });
+        } catch (e) {
+            // A PR wake is refused like a wake with no agent: its row says why and the binding's claim is released. A throw
+            // here would read as "maybe sent" and keep the claim unknown, retried and blocking the person's own comment.
+            if (!(prWake && e && e.code === 'codes.free_minutes_used')) throw e;
+            free = { node: pin || null, hold: null, limits: null, refused: e };
+        }
         let inserted = existing;
         if (!inserted) await store.tx(async () => {
             inserted = await db.one(`INSERT INTO run_tasks (id, subject, project_id, repo, ref, prompt, agent, push, pull_request, state, via, idempotency_key, actor_ref, placement_line, placement_option_key, placement_step_kind, pin, goal, mode, model_plan, plan_source, preset, created_at, updated_at, agent_chosen, permission)
@@ -1046,6 +1055,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         };
         try {
             if (refusal) throw Object.assign(new Error(refusal), { code: 'codes.no_agent' });
+            if (free.refused) throw free.refused;
             // The job's harness runs with a short-lived run token that names the person (Codes C3): the environment
             // travels with the job's input and the machine's worker hands it to the harness.
             const funding = await attemptEnv({ subject, taskId: id, attemptId: first.attempt.id, agent: agent || null, budget, pin });

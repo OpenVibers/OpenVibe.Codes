@@ -569,6 +569,27 @@ function createChatRoutes(ctx) {
         ] });
     }
 
+    /**
+     * The one assignment receipt of a task handed to a machine the person picked (plan 307): the machine, the agent
+     * and whether the machine took it, read from the task as it is now. A task left to Auto (and every task from
+     * before machines were picked) has no pin, so no receipt: its panel says where it ran.
+     */
+    async function handoffReceipt(req, row) {
+        if (!row.pin) return null;
+        const compute = await computeFor(req);
+        const hit = ((compute && compute.ok && compute.candidates) || []).find((m) => m && m.id === row.pin);
+        const where = hit && hit.name ? String(hit.name).slice(0, 80) : 'your machine';
+        const first = tasks?.attempts ? (await tasks.attempts.list(row.id))[0] : null;
+        const agent = agentOf((first && first.agent) || row.agent, agentNames()).name;
+        const model = (first && first.model) || row.model || '';
+        const took = !!row.started_at || ['running', 'succeeded'].includes(row.state);
+        const outcome = took ? `${where} took it`
+            : row.state === 'queued' ? `waiting for ${where}`
+                : row.state === 'placed' ? `sent to ${where}`
+                    : row.state === 'expired' ? `${where} did not take it in time` : `${where} did not start it`;
+        return thread.divider({ text: `Handed to ${where} for ${agent}${model ? ` \u00b7 ${model}` : ''} \u00b7 ${outcome}` });
+    }
+
     /** Pin it to the top of the rail, or archive it out of the rail: the person's own choice, never automatic. */
     const keepButton = (row, action, on, label, icon) => `<form method="post" action="/tasks/${encodeURIComponent(row.id)}/${action}"><input type="hidden" name="${action}" value="${on ? '1' : '0'}">`
         + `<button class="ovk-btn ovk-btn--quiet" type="submit">${ico(icon)}<span>${esc(label)}</span></button></form>`;
@@ -622,11 +643,28 @@ function createChatRoutes(ctx) {
         let timer;
         const late = new Promise((resolve) => { timer = setTimeout(resolve, 1500, null); if (timer.unref) timer.unref(); });
         const read = Promise.resolve().then(() => machines.compute(token)).catch(() => null);
-        return await Promise.race([read, late]).finally(() => clearTimeout(timer));
+        const out = await Promise.race([read, late]).finally(() => clearTimeout(timer));
+        // An answer with no list of machines in it was not read: the form and the task's receipt say so, never a 500.
+        return out && Array.isArray(out.candidates) ? { ...out, sources: Array.isArray(out.sources) ? out.sources : [] } : null;
+    }
+    /**
+     * What became of the machine a "Run here" link named (?machine=, a device id from openvibe.my or Link's window):
+     * picked when Link says it is ready now, else why not, and Auto stays picked. A list that could not be read is
+     * said as such, never as "not yours".
+     */
+    function runHere(id, compute) {
+        if (!id) return null;
+        if (!compute || !compute.ok || !Array.isArray(compute.candidates)) return { note: 'Codes could not check that machine just now, so Auto picks one of your ready machines' };
+        const m = compute.candidates.find((c) => c && c.id === id);
+        if (!m) return { note: 'That machine is not one of your Link machines, so Auto picks one of your ready machines' };
+        if (m.status !== 'ready') return { note: `${String(m.name || 'That machine').slice(0, 80)} can\u2019t take a task now${m.reason ? ` (${String(m.reason).replace(/[.\s]+$/, '').slice(0, 160)})` : ''}, so Auto picks one of your ready machines` };
+        return { ready: m };
     }
     /** Where an agent's work runs, in one line: the person's own computer (which one, or how to pair one). */
-    function whereAgents(list) {
+    function whereAgents(list, here = null, agent = null) {
         const tail = '<span class="ch-where-tail">in a fresh copy of the code, with a pull request at the end</span>';
+        if (here && here.ready) return `${ico('machines')}<span>Runs on <b>${esc(String(here.ready.name || 'your computer').slice(0, 80))}</b>${agent ? ` with <b>${esc(agent)}</b>` : ''} <em class="ch-on">online</em> ${tail}</span>`;
+        if (here && here.note) return `${ico('machines')}<span>${esc(here.note)}.</span>`;
         if (list == null) return `${ico('machines')}<span>Runs on your computer ${tail}</span>`;
         if (!list.length) return `${ico('machines')}<span>Runs on your computer. <a href="https://openvibe.link/machines#pair">Pair it first</a>: it takes a minute, and the task waits for it.</span>`;
         const on = list.find((m) => m.state === 'online');
@@ -653,7 +691,13 @@ function createChatRoutes(ctx) {
         const repo = asked || (repos[0] && (repos[0].full_name || repos[0].url)) || '';
         // The Dock's Code tab names the ways create|openvibe|repo; the site's own are new|openvibe|code.
         const askedMode = { create: 'new', openvibe: 'openvibe', repo: 'code', new: 'new', code: 'code' }[String(req.query.mode || '')];
-        const mode = askedMode || (asked ? 'code' : repos.length ? 'code' : 'new');
+        // "Run here" (plan 307): a link that names one of the person's machines, and maybe the agent, opens this form
+        // with them picked, for their own code: something new is built online, not on a machine.
+        const askedMachine = String(req.query.machine || '').slice(0, 128);
+        const askedAgent = String(req.query.agent || '').slice(0, 100);
+        const agentKnown = !!askedAgent && (harnesses?.list?.() || []).some((a) => a.id === askedAgent);
+        let here = runHere(askedMachine, compute);
+        const mode = askedMode || (asked || askedMachine ? 'code' : repos.length ? 'code' : 'new');
         // The Dock's fallback when the tasks API is unreachable: its link carries the words here.
         const prompt = String(req.query.prompt || '').slice(0, 4000);
         const kind = start.KINDS[req.query.kind] ? req.query.kind : 'website';
@@ -687,23 +731,36 @@ function createChatRoutes(ctx) {
         // for an agent that does, each machine says whether it is installed AND signed in there, or why not. OpenVibe's
         // and shared machines are listed with Link's status and price, never picked. public/js/chat.js shows the
         // chosen agent's rows; without it every row shows, and POST /chat checks the pair again.
-        const machineOpt = (m, attrs) => `<option value="${esc(m.id)}"${m.ready ? '' : ' disabled'}${attrs}${optionAttrs({ state: m.ready ? 'ok' : 'off', badge: m.ready ? 'Ready' : 'Not ready', desc: m.price || 'No rental fee' })}>${esc(m.name)} · ${m.ready ? 'Ready' : esc(m.reason)}</option>`;
-        const anyAgent = (compute?.candidates || []).map((m) => machineOpt({ id: m.id, name: m.name || m.id, ready: m.status === 'ready', reason: m.reason || 'Unavailable', price: machineChoice.priceWord(m.price) }, ' data-ch-for=""')).join('');
+        const machineOpt = (m, attrs, picked = false) => `<option value="${esc(m.id)}"${m.ready ? (picked ? ' selected' : '') : ' disabled'}${attrs}${optionAttrs({ state: m.ready ? 'ok' : 'off', badge: m.ready ? 'Ready' : 'Not ready', desc: m.price || 'No rental fee' })}>${esc(m.name)} · ${m.ready ? 'Ready' : esc(m.reason)}</option>`;
         const agentList = models.list(harnesses, { cap: 24 }).map((a) => ({ id: a.agent, name: a.name }));
         const own = machineChoice.ownChoices({ agents: agentList, compute, machines: (reported && reported.machines) || [] });
-        const perAgent = agentList.filter((a) => own.some((m) => m.agent === a.id)).map((a) => `<optgroup label="${esc(`${a.name} · your machines`)}">${own.filter((m) => m.agent === a.id).map((m) => machineOpt(m, ` data-ch-for="${esc(a.id)}"`)).join('')}</optgroup>`).join('');
+        // "Run here" (plan 307) under the per-agent rule: when the agent the form opens with signs in on a machine, the
+        // named machine is picked in that agent's own rows and only where it is Ready for it, else Auto stays and says why.
+        const formAgent = agentKnown ? askedAgent : String(settings.default_agent || '');
+        const agentRows = !!formAgent && own.some((m) => m.agent === formAgent);
+        if (here && here.ready && agentRows) {
+            const row = own.find((m) => m.agent === formAgent && m.id === String(here.ready.id));
+            if (!row || !row.ready) {
+                const who = (agentList.find((a) => a.id === formAgent) || {}).name || formAgent;
+                const why = String((row && row.reason) || 'Unavailable').replace(/[.\s]+$/, '').slice(0, 160);
+                here = { note: `${String(here.ready.name || 'That machine').slice(0, 80)} can\u2019t take ${who} now (${why}), so Auto picks one of your ready machines` };
+            }
+        }
+        const pickedId = here && here.ready ? String(here.ready.id) : null;
+        const anyAgent = (compute?.candidates || []).map((m) => machineOpt({ id: m.id, name: m.name || m.id, ready: m.status === 'ready', reason: m.reason || 'Unavailable', price: machineChoice.priceWord(m.price) }, ' data-ch-for=""', !agentRows && pickedId === String(m.id))).join('');
+        const perAgent = agentList.filter((a) => own.some((m) => m.agent === a.id)).map((a) => `<optgroup label="${esc(`${a.name} · your machines`)}">${own.filter((m) => m.agent === a.id).map((m) => machineOpt(m, ` data-ch-for="${esc(a.id)}"`, agentRows && a.id === formAgent && pickedId === m.id)).join('')}</optgroup>`).join('');
         const placeGroup = (place, label) => { const rows = machineChoice.places(compute).filter((x) => x.place === place); return rows.length ? `<optgroup label="${esc(label)}">${rows.map((x) => `<option value="" disabled${optionAttrs({ state: 'off', badge: 'Not ready' })}>${esc(x.name)} · ${esc(x.reason)}${x.price ? ` · ${esc(x.price)}` : ''}</option>`).join('')}</optgroup>` : ''; };
         const runsOnPicker = `<label class="ch-pick ch-for-agents" title="Runs on"><span class="ch-sr">Runs on</span>${ico('machines')}<select name="machine" data-ch-machine data-ch-agents="${esc(own.map((m) => m.agent).filter((v, k, all) => all.indexOf(v) === k).join(' '))}" data-ov-select="bare" data-ov-title="Runs on"><option value="">Auto · a ready machine of yours</option>${anyAgent ? `<optgroup label="Your Link machines">${anyAgent}</optgroup>` : ''}${perAgent}${placeGroup('openvibe', 'OpenVibe\u2019s machines')}${placeGroup('shared', 'Shared machines')}</select>${ico('chevron', 'ch-caret')}</label>`;
 
         // In the bar: the clip and, for your own code, the repository (the one choice that cannot be guessed). Everything
         // else is behind Options (11-09, the owner: "too many options… hidden under a cog"), and a changed one shows as a chip.
         const pickers = repoPick;
-        const options = kindPick + projectPick + whoPicker(settings.default_agent ? `${settings.default_agent}|` : '', { cls: 'ch-for-agents', ready, catalog }) + effortPicker('', 'ch-for-agents') + runsOnPicker + officialReadiness(agentList, officialNodes);
+        const options = kindPick + projectPick + whoPicker(agentKnown ? `${askedAgent}|` : settings.default_agent ? `${settings.default_agent}|` : '', { cls: 'ch-for-agents', ready, catalog }) + effortPicker('', 'ch-for-agents') + runsOnPicker + officialReadiness(agentList, officialNodes);
         // The repositories a person used last are a tap away (the box also searches every one they can reach).
         const newRepo = `<a class="ch-chip ch-chip-new" href="/git">${ico('new')}New on OpenVibe Git</a>`;
         const recent = `<div class="ch-recent ch-for-code" role="group" aria-label="Your repositories">${newRepo}${repos.length > 1 ? repos.map((x) => `<button class="ch-chip" type="button" data-ch-saved-repo="${esc(x.url)}">${ico('repo')}${esc(x.full_name)}</button>`).join('') : ''}</div>`;
         const picked = `<p class="ch-picked ch-for-openvibe" data-ch-picked data-ch-match-url="/chat/match" aria-live="polite">${ico('ov')}<span data-ch-picked-text>Say what you want changed and which site, in your own words: Codes works out which projects to change.</span></p>`;
-        const where = `${recent}${picked}<p class="ch-where"><span class="ch-for-new">${ico('web')}<span>Built online at <b>openvibe.space</b><span class="ch-where-tail">: you see it before it is built</span></span></span><span class="ch-for-agents">${whereAgents(mine)}</span></p>`;
+        const where = `${recent}${picked}<p class="ch-where"><span class="ch-for-new">${ico('web')}<span>Built online at <b>openvibe.space</b><span class="ch-where-tail">: you see it before it is built</span></span></span><span class="ch-for-agents">${whereAgents(mine, here, agentKnown ? agentOf(askedAgent, agentNames()).name : null)}</span></p>`;
 
         // The ideas rail: it drifts sideways, stops under a pointer or the keyboard, and has its own pause. A press fills
         // the box (and picks the way it belongs to), ready to be changed. The second copy is only there for the loop.
@@ -820,7 +877,16 @@ function createChatRoutes(ctx) {
             for (const [i, x] of targets.entries()) {
                 const note = `\n\n(This request spans ${names.join(', ')}. This task is the ${names[i]} part; the others are separate tasks. Change only what this repository needs, and keep the names and behaviour consistent with the other parts.)`;
                 const each = parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000)));
-                const row = await tasks.start({ subject: req.viewer.subject, project: project.id || project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                let row;
+                try {
+                    row = await tasks.start({ subject: req.viewer.subject, project: project.id || project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                } catch (e) {
+                    // The day's free minutes on shared nodes ran out part way (plan new 269): the person lands on the part
+                    // that runs and is told which did not start, and why.
+                    if (!first || !e || e.code !== 'codes.free_minutes_used') throw e;
+                    const why = `${names.slice(i).join(', ')} did not start: ${e.message}`.slice(0, 200);
+                    return res.redirect(303, `/tasks/${encodeURIComponent(first.id)}?error=${encodeURIComponent(why)}`);
+                }
                 if (!first) first = row;
             }
             return res.redirect(303, `/tasks/${encodeURIComponent(first.id)}`);
@@ -865,7 +931,7 @@ function createChatRoutes(ctx) {
         const options = effortPicker('');
         return frame(req, res, {
             currentId: row.id, title: titleOf(row), heading: titleOf(row), state, panel: await sideHtml(row),
-            turns: [...errorTurns, ...await taskThread(row), ...kept],
+            turns: [...errorTurns, ...[await handoffReceipt(req, row)].filter(Boolean), ...await taskThread(row), ...kept],
             streamUrl: live ? `/api/v1/tasks/${encodeURIComponent(row.id)}/events?last_event_id=${lastSeq}` : '',
             composerHtml: row.outcome === 'stopped' ? '' : composer({
                 action: `/tasks/${encodeURIComponent(row.id)}/continue`, api: `/api/v1/tasks/${encodeURIComponent(row.id)}/continue`, live,

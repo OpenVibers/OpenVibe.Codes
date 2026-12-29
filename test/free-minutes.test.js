@@ -227,6 +227,36 @@ const REPO = 'https://github.com/Octocat/Hello-World';
             assert.strictEqual(calls.length, sends, 'no job was sent');
         });
 
+        await check('several projects: when the day runs out part way, the parts that started are answered, never a 429 over a running task', async () => {
+            const text = 'Add a leaderboard to Games and show it on Live';
+            const tasksOf = (subject) => db.many('SELECT id, repo FROM run_tasks WHERE subject = $1 ORDER BY created_at ASC', [subject]);
+            // The Dock's API: the first part holds the day's 5 minutes and runs; the second cannot start.
+            const ida = t.network.addUser('ida');
+            await onMachine(ida.subject, SHARED);
+            let sends = calls.length;
+            const api = await t.get('/api/v1/tasks', { as: ida, method: 'POST', json: { text, mode: 'openvibe' } });
+            assert.strictEqual(api.status, 201, `a task was started, so the answer is not a refusal: ${api.status} ${api.text}`);
+            let made = await tasksOf(ida.subject);
+            assert.strictEqual(made.length, 1, 'one part started');
+            assert.strictEqual(calls.length, sends + 1, 'one job was sent');
+            assert.strictEqual(api.json().id, made[0].id, 'the answer names the task that runs');
+            assert.deepStrictEqual(api.json().not_started.map((x) => x.code), ['codes.free_minutes_used'], 'and says which part did not start, and why');
+            assert.match(api.json().not_started[0].repository, /^OpenVibers\/OpenVibe\.(Games|Live)$/);
+            assert.notStrictEqual(`https://github.com/${api.json().not_started[0].repository}`, made[0].repo);
+            // The site's form: the person lands on the task that runs, told what did not start.
+            const jo = t.network.addUser('jo');
+            await onMachine(jo.subject, SHARED);
+            sends = calls.length;
+            const form = await t.get('/chat', { as: jo, method: 'POST', form: { mode: 'openvibe', project: 'auto', text, who: 'codex|' } });
+            made = await tasksOf(jo.subject);
+            assert.strictEqual(form.status, 303, `${form.status} ${form.text}`);
+            assert.strictEqual(made.length, 1);
+            assert.strictEqual(calls.length, sends + 1);
+            const where = decodeURIComponent(String(form.headers.get('location')));
+            assert.ok(where.startsWith(`/tasks/${made[0].id}?error=`), where);
+            assert.match(where, /did not start: Your 5 free minutes on shared nodes are used for today/);
+        });
+
         await check('the API says what the setup page shows', async () => {
             const fay = t.network.addUser('fay');
             await onMachine(fay.subject, SHARED);

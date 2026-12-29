@@ -173,5 +173,50 @@ globalThis.fetch = async (url, init = {}) => {
         assert.equal(fs.readlinkSync(path.join(w.tools, 'bin', 'opencode')), path.join(w.tools, 'releases', 'opencode', '1.0.5', 'bin', 'opencode'), 'the link did not move');
     });
 
+    await check('the CLI with side-by-side versions: OpenCode and Codex name upgrade-build only, and npm is not asked for them', () => {
+        const w = world();
+        // Codex from npm, side by side (harness/provision.js upgrade), with an older npm version kept on disk.
+        const store = path.join(w.tools, 'versions', '@openai+codex');
+        for (const v of ['0.45.0', '0.46.0']) {
+            fs.mkdirSync(path.join(store, v, 'bin'), { recursive: true });
+            fs.writeFileSync(path.join(store, v, 'bin', 'codex'), `#!/bin/sh\necho "codex-cli ${v}"\n`, { mode: 0o755 });
+        }
+        fs.symlinkSync(path.join(store, '0.46.0', 'bin', 'codex'), path.join(w.tools, 'bin', 'codex'));
+        // OpenCode on an upgrade-build release, with an npm version an earlier upgrade left on disk.
+        w.place('opencode', 'opencode', { release: '1.0.5' });
+        fs.mkdirSync(path.join(w.tools, 'versions', 'opencode-ai', '0.9.0', 'bin'), { recursive: true });
+        // A stand-in npm that would offer newer builds, and logs every call.
+        const npmLog = path.join(w.root, 'npm.log');
+        const npm = path.join(w.root, 'fake-npm');
+        fs.writeFileSync(npm, `#!/bin/sh\necho "$*" >> "${npmLog}"\necho '{"version":"9.9.9","dist.tarball":"https://registry.npmjs.org/x/-/x-9.9.9.tgz"}'\n`, { mode: 0o755 });
+        const preload = path.join(w.root, 'fake-github.js');
+        fs.writeFileSync(preload, `const answers = ${JSON.stringify({ opencode: OPENCODE, codex: CODEX })};
+globalThis.fetch = async (url) => {
+    const body = String(url).includes('/repos/sst/opencode/') ? answers.opencode : String(url).includes('/repos/openai/codex/') ? answers.codex : null;
+    if (!body) throw new Error('not here: ' + url);
+    return { ok: true, status: 200, json: async () => body };
+};
+`);
+        const cli = (...args) => spawnSync(process.execPath, ['--require', preload, path.join(__dirname, '..', 'bin', 'openvibe-codes.js'), 'doctor', ...args], { env: { ...w.env, OPENVIBE_CODES_NPM: npm, NO_COLOR: '1' }, encoding: 'utf8', timeout: 60_000 });
+        const text = cli();
+        const out = text.stdout + text.stderr;
+        // The release line names the version in use; the npm line under it says only what is older on disk.
+        assert.match(text.stdout, /\n\s+older on disk: 0\.45\.0 \(openvibe-codes doctor --prune\)\n/, out);
+        assert.match(text.stdout, /\n\s+older on disk: 0\.9\.0 \(openvibe-codes doctor --prune\)\n/, out);
+        assert.doesNotMatch(text.stdout, /no version linked/, out);
+        assert.doesNotMatch(text.stdout, /openvibe-codes upgrade (codex|opencode)|newest 9\.9\.9/, 'npm\'s upgrade is not named beside upgrade-build');
+        if (process.platform === 'linux' && process.arch === 'x64') {
+            assert.match(text.stdout, /\n\s+version 0\.46\.0 · newest linux-x64 build 0\.47\.0: openvibe-codes upgrade-build codex\n/, out);
+            assert.match(text.stdout, /\n\s+version 1\.0\.5 · newest linux-x64 build 1\.0\.6: openvibe-codes upgrade-build opencode\n/, out);
+        }
+        const asked = fs.existsSync(npmLog) ? fs.readFileSync(npmLog, 'utf8') : '';
+        assert.doesNotMatch(asked, /@openai\/codex|opencode-ai/, 'npm is not asked for OpenCode or Codex');
+        const json = JSON.parse(cli('--json').stdout);
+        const codex = json.agents.find((a) => a.id === 'codex');
+        assert.deepEqual([codex.versions.current, codex.versions.older, codex.versions.newest, codex.versions.upgrade], ['0.46.0', ['0.45.0'], null, null]);
+        assert.equal(codex.release.in_use, '0.46.0');
+        fs.rmSync(w.root, { recursive: true, force: true });
+    });
+
     done();
 })();

@@ -587,6 +587,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const jobInput = (repo, prompt) => JSON.stringify({ repo, prompt, permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}),
             ...(b.push === false ? {} : { push: { pull_request: b.pull_request !== false } }) });
         let firstRow = null;
+        const notStarted = [];
         try {
             if (targets && targets.length > 1) {
                 // One request across several projects: a task for each, each told what the others are, like the site.
@@ -595,7 +596,16 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
                     const note = `\n\n(This request spans ${names.join(', ')}. This task is the ${names[i]} part; the others are separate tasks. Change only what this repository needs, and keep the names and behaviour consistent with the other parts.)`;
                     const each = { ...parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000))),
                         ...(args.plan ? { plan: args.plan, plan_source: args.plan_source, preset: args.preset, model_fallbacks: args.model_fallbacks } : {}) };
-                    const row = await taskStore.start({ subject: p.subject, project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                    let row;
+                    try {
+                        row = await taskStore.start({ subject: p.subject, project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                    } catch (e) {
+                        // The day's free minutes on shared nodes ran out part way (plan new 269): the parts that started
+                        // run, so the answer names them and lists the rest with why, never a refusal over a running task.
+                        if (!firstRow || !e || e.code !== 'codes.free_minutes_used') throw e;
+                        notStarted.push(...targets.slice(i).map((y) => ({ repository: y.repository, code: e.code, detail: String(e.message).slice(0, 300) })));
+                        break;
+                    }
                     if (!firstRow) firstRow = row;
                 }
             } else {
@@ -610,7 +620,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
             await db.query('UPDATE run_tasks SET made_repo = $2::jsonb WHERE id = $1', [firstRow.id, JSON.stringify({ full_name: String(madeRepo.full_name).slice(0, 164), url: String(madeRepo.html_url).slice(0, 500) })])
                 .catch((e) => log.warn(`[Codes] task ${firstRow.id}: the made repository was not kept: ${String((e && e.message) || e).slice(0, 160)}`));
         }
-        return res.status(201).json({ id: firstRow.id, url: `${config.baseUrl}/tasks/${firstRow.id}`, ...(madeRepo ? { repository: { full_name: madeRepo.full_name, html_url: madeRepo.html_url, private: madeRepo.private } } : {}) });
+        return res.status(201).json({ id: firstRow.id, url: `${config.baseUrl}/tasks/${firstRow.id}`, ...(madeRepo ? { repository: { full_name: madeRepo.full_name, html_url: madeRepo.html_url, private: madeRepo.private } } : {}),
+            ...(notStarted.length ? { not_started: notStarted } : {}) });
     }
 
     r.post('/tasks', guardAny('codes.task.start'), actorLimits.budget('codes.task.start'), json, async (req, res) => {

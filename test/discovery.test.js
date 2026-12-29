@@ -58,6 +58,10 @@ const PRIVATE = ['/projects', '/staff', '/auth/', '/oauth/test-callback'];
             assert.ok(r.text.includes('(https://openvibe.services)'), 'no pointer to the developer platform');
             assert.ok(r.text.includes('https://openvibe.codes/sitemap.xml'), 'sitemap not listed');
             assert.ok(r.text.includes('(https://openvibe.codes/llms-full.txt)'), 'llms-full.txt not listed');
+            const hosts = new Set((r.text.match(/https:\/\/[a-z0-9.-]+/g) || []).map((u) => new URL(u).hostname));
+            const sites = require(require('path').join(require('path').dirname(require.resolve('openvibe-shared/seo')), 'crawl-sites.json')).sites.map((x) => new URL(x.url).hostname).filter((h) => h !== 'openvibe.codes');
+            assert.deepStrictEqual(sites.filter((h) => !hosts.has(h)), [], 'every other OpenVibe site is named');
+            assert.ok(!r.text.includes('\n## Optional') || r.text.lastIndexOf('\n## ') === r.text.indexOf('\n## Optional'), 'Optional stays last');
             for (const p of PRIVATE) assert.ok(!r.text.includes(`https://openvibe.codes${p}`), `private path in llms.txt: ${p}`);
         });
 

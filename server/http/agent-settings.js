@@ -15,6 +15,7 @@ const codeMode = require('../../harness/code-mode');
 const CLI_IDS = new Set(['claude-code', 'claude-other', 'codex', 'opencode', 'command-code', 'minimax-code', 'muse', 'antigravity', 'aider']);
 const API_IDS = new Set(['deepseek', 'openvibe-ai', 'openai-compatible']);
 const MODE_WORDS = { '': 'Your default', strict: 'Scripts only', beside: 'Scripts beside its own tools', off: 'Off' };
+const SKILL_MODES = Object.freeze({ inherit: 'Runner default', on: 'On', off: 'Off' });
 const VIA_WORDS = {
     claude: 'Strict works: its own file and shell tools turn off, and the work goes through scripts.',
     opencode: 'Strict works: its own tools are denied in the project\'s OpenCode config while it runs.',
@@ -47,6 +48,7 @@ function createAgentSettings(ctx, { page, wrap, header, flash, sameOrigin, viewe
         const group = (a) => (CLI_IDS.has(a.id) ? 'cli' : API_IDS.has(a.id) ? 'api' : 'acp');
         const fold = (a) => {
             const p = prefs[a.id] || {};
+            const skillsMode = p.skills === true ? 'on' : p.skills === false ? 'off' : 'inherit';
             const plan = codeMode.planFor(a.id, group(a) === 'cli' ? null : group(a));
             const efforts = effortsFor(a.id);
             const fl = state.get(a.id);
@@ -54,17 +56,25 @@ function createAgentSettings(ctx, { page, wrap, header, flash, sameOrigin, viewe
             const summary = [p.code_mode ? MODE_WORDS[p.code_mode] : '', p.model ? p.model : '', p.effort ? `${p.effort} reasoning` : '', p.instructions ? 'instructions' : ''].filter(Boolean).join(' · ') || 'Its own defaults';
             const modes = plan.via === 'own' || !plan.via ? ['']
                 : plan.strict ? ['', 'strict', 'beside', 'off'] : ['', 'beside', 'off'];
+            // What this tab shows for each field, sent back beside it: the save patches only the fields that differ
+            // from it, so a tab opened before another save cannot put that save's old values back.
+            const shownMode = modes.includes(p.code_mode || '') ? (p.code_mode || '') : '';
+            const shownEffort = efforts.includes(p.effort) ? p.effort : '';
+            const original = (f, v) => `<input type="hidden" name="p_${esc(a.id)}_${f}_original" value="${esc(v)}">`;
             const cmField = plan.via === 'own' || !plan.via
                 ? `<p class="c4-hint">${esc(plan.via === 'own' ? VIA_WORDS.own : plan.note || 'Code mode does not apply to it.')}</p>`
-                : `<label>Code mode <select name="p_${esc(a.id)}_code_mode">${modes.map((m) => `<option value="${m}"${(p.code_mode || '') === m ? ' selected' : ''}>${esc(MODE_WORDS[m])}${m === '' ? ` (${settings.code_mode ? 'on' : 'off'})` : ''}</option>`).join('')}</select></label>
+                : `${original('code_mode', shownMode)}<label>Code mode <select name="p_${esc(a.id)}_code_mode">${modes.map((m) => `<option value="${m}"${shownMode === m ? ' selected' : ''}>${esc(MODE_WORDS[m])}${m === '' ? ` (${settings.code_mode ? 'on' : 'off'})` : ''}</option>`).join('')}</select></label>
 <p class="c4-hint">${esc(VIA_WORDS[plan.via] || '')}</p>`;
             return `<details class="mp-role ag-fold" id="agent-${esc(a.id)}"${p && Object.keys(p).length ? ' open' : ''}>
 <summary class="mp-role-h"><div><h3>${esc(a.name || a.id)}</h3><p>${esc(summary)}${seen ? ` · ${esc(seen)}` : ''}</p></div></summary>
 <div class="mp-fields">${cmField}
-<label class="mp-model">Model <input name="p_${esc(a.id)}_model" value="${esc(p.model || '')}" maxlength="100" placeholder="Its own default" autocomplete="off" spellcheck="false"></label>
-${efforts.length ? `<label>Reasoning <select name="p_${esc(a.id)}_effort"><option value="">Its own default</option>${efforts.map((e) => `<option value="${esc(e)}"${p.effort === e ? ' selected' : ''}>${esc(e)}</option>`).join('')}</select></label>` : ''}
+${original('model', p.model || '')}<label class="mp-model">Model <input name="p_${esc(a.id)}_model" value="${esc(p.model || '')}" maxlength="100" placeholder="Its own default" autocomplete="off" spellcheck="false"></label>
+${efforts.length ? `${original('effort', shownEffort)}<label>Reasoning <select name="p_${esc(a.id)}_effort"><option value="">Its own default</option>${efforts.map((e) => `<option value="${esc(e)}"${shownEffort === e ? ' selected' : ''}>${esc(e)}</option>`).join('')}</select></label>` : ''}
+<input type="hidden" name="p_${esc(a.id)}_skills_original" value="${skillsMode}">
+<label class="ag-skills">Repository skills <select name="p_${esc(a.id)}_skills" aria-describedby="skills-help-${esc(a.id)}">${Object.entries(SKILL_MODES).map(([v, label]) => `<option value="${v}"${skillsMode === v ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
+<p id="skills-help-${esc(a.id)}" class="c4-hint">When enabled, a skill from the repository can guide a task whose request matches it.</p>
 </div>
-<label class="ag-instructions">Standing instructions <small>Added to every task it takes (${prefsOf.MAX_INSTRUCTIONS} characters at most).</small>
+${original('instructions', p.instructions || '')}<label class="ag-instructions">Standing instructions <small>Added to every task it takes (${prefsOf.MAX_INSTRUCTIONS} characters at most).</small>
 <textarea name="p_${esc(a.id)}_instructions" rows="3" maxlength="${prefsOf.MAX_INSTRUCTIONS}" placeholder="For example: run the tests before you finish; keep commits small.">${esc(p.instructions || '')}</textarea></label>
 </details>`;
         };
@@ -87,13 +97,31 @@ ${section('API models', 'Codes\' own agent loop over an API: the free AI, DeepSe
         if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.\n');
         const b = req.body || {};
         const patch = {};
+        // Line ends and edge spaces are not a change (a browser sends a textarea's line ends as CRLF).
+        const same = (was, now) => String(was).replace(/\r\n?/g, '\n').trim() === String(now).replace(/\r\n?/g, '\n').trim();
+        const valid = (v) => typeof v === 'string' && Object.hasOwn(SKILL_MODES, v);
         for (const a of (harnesses && harnesses.list ? harnesses.list() : [])) {
             const k = (f) => `p_${a.id}_${f}`;
-            if (![k('code_mode'), k('model'), k('effort'), k('instructions')].some((f) => b[f] !== undefined)) continue;
-            patch[a.id] = { code_mode: b[k('code_mode')] || null, model: b[k('model')] || null, effort: b[k('effort')] || null, instructions: b[k('instructions')] || null };
+            // The form sends every agent: patch only the fields that differ from what this tab showed, never what
+            // another tab or the API may have saved since. A post from a page rendered before the baselines (a
+            // legacy post) has none: each field it sends is taken as sent, as before, and the rest stay.
+            const fields = {};
+            for (const f of ['code_mode', 'model', 'effort', 'instructions']) {
+                const now = b[k(f)];
+                if (now === undefined) continue;
+                const was = b[k(`${f}_original`)];
+                if (was !== undefined && same(was, now)) continue;
+                fields[f] = now === '' ? null : now;
+            }
+            // Skills: only a valid change from this tab's own baseline. Older checkboxes have no baseline and must
+            // not overwrite skills.
+            const base = b[k('skills_original')];
+            const want = b[k('skills')];
+            if (valid(base) && valid(want) && base !== want) fields.skills = want === 'inherit' ? null : want === 'on';
+            if (Object.keys(fields).length) patch[a.id] = fields;
         }
         try {
-            await userSettings.save(req.viewer.subject, { harness_prefs: patch });
+            await userSettings.save(req.viewer.subject, {}, { harnessFields: patch });
             return res.redirect(303, '/settings/agents?ok=Agents%20saved');
         } catch (e) {
             return res.redirect(303, `/settings/agents?error=${encodeURIComponent(String((e && e.message) || 'the agents could not be saved').slice(0, 180))}`);
