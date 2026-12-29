@@ -235,9 +235,18 @@ function fakeProc(root, { exe, cwd, cmdline, environ }) {
     await check('a process with no memory left (a zombie not yet reaped, or one exiting) runs nothing: prune goes on', async () => {
         const { root, env, store } = setup();
         const row = (r) => r.agents.find((a) => a.id === 'claude-code');
-        // A real zombie: sh starts `true` in the background and becomes sleep, which never reaps it. The pipe ends once
-        // both have let go of it: sleep's output goes elsewhere, so the end means `true` has exited.
-        const parent = spawn('sh', ['-c', '(exec true) & echo $!; exec sleep 30 >/dev/null'], { stdio: ['ignore', 'pipe', 'ignore'] });
+        // A real zombie: the parent forks a child that exits at once, waits for it with WNOWAIT (which returns only once
+        // the child is a zombie, and leaves it unreaped), says its pid and becomes sleep, which never reaps it. The end
+        // of the pipe alone is not enough: a child closes its files while it exits, before the kernel makes it a zombie.
+        const parent = spawn('python3', ['-I', '-c', [
+            'import os',
+            'p = os.fork()',
+            'if p == 0: os._exit(0)',
+            'os.waitid(os.P_PID, p, os.WEXITED | os.WNOWAIT)',
+            'print(p, flush=True)',
+            'os.dup2(os.open(os.devnull, os.O_WRONLY), 1)',
+            "os.execvp('sleep', ['sleep', '30'])",
+        ].join('\n')], { stdio: ['ignore', 'pipe', 'ignore'] });
         let said = '';
         parent.stdout.on('data', (d) => { said += d; });
         await new Promise((resolve) => parent.stdout.once('end', resolve));
