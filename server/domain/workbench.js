@@ -10,6 +10,7 @@
  */
 const crypto = require('crypto');
 const { createWorkbenchSend } = require('./workbench-send');
+const { bare } = require('./bare-picture');
 
 const ID = /^nt_[0-9a-z]{8,40}$/, PICTURE = /^pic_[0-9a-zA-Z-]{8,60}$/, LEAVING_MS = 5 * 60000;
 const KINDS = new Set(['element', 'box', 'arrow', 'draw', 'pin', 'words']);
@@ -248,12 +249,13 @@ function createWorkbench({ store, media, repositoryOf = () => null, files = null
     }
 
     const leaving = () => fail(409, 'workbench.picture', 'that picture is being taken away; send it again in a moment');
-    const TYPES = { 'image/webp': (b) => b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP', 'image/png': (b) => b.subarray(0, 8).toString('hex') === '89504e470d0a1a0a', 'image/jpeg': (b) => b.subarray(0, 3).toString('hex') === 'ffd8ff' };
-    async function addPicture(who, id, pictureId, { bytes, mime, name } = {}) {
+    async function addPicture(who, id, pictureId, { bytes: sent, mime, name } = {}) {
         const row = await found(id);
         if (!mayChange(who, row)) throw fail(403, 'workbench.not_yours', 'only its writer and the owner add a picture');
         if (!PICTURE.test(String(pictureId))) throw fail(422, 'workbench.picture', 'that is not a picture\'s id');
-        if (!TYPES[mime] || !Buffer.isBuffer(bytes) || !TYPES[mime](bytes)) throw fail(415, 'workbench.picture', 'a picture is a WebP, PNG or JPEG file');
+        // Read from its bytes, and kept without where and when it was taken (a phone's photo says where: bare-picture.js).
+        const bytes = bare(sent, mime);
+        if (!bytes) throw fail(415, 'workbench.picture', 'a picture is a whole WebP, PNG or JPEG file');
         const old = await db.maybe('SELECT id, note_id, leaving FROM workbench_pictures WHERE id = $1', [pictureId]);
         if (old) { if (old.note_id !== id) throw fail(409, 'workbench.picture', 'that picture belongs to another note'); if (old.leaving != null) throw leaving(); return { id: pictureId, created: false }; }
         const have = await db.one('SELECT count(*) AS n FROM workbench_pictures WHERE note_id = $1', [id]);
