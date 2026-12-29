@@ -10,8 +10,8 @@ const { createWorkbench } = require('../server/domain/workbench');
 const { createStaff } = require('../server/domain/staff');
 
 const ID = (n) => `nt_send${String(n).padStart(8, '0')}`, KEY = 'helper-key-for-this-test';
-const WEBP = Buffer.concat([Buffer.from('RIFF'), Buffer.from([4, 0, 0, 0]), Buffer.from('WEBPVP8 ')]);
-const WEBP2 = Buffer.concat([WEBP, Buffer.from('another')]);
+const WEBP = Buffer.concat([Buffer.from('RIFF'), Buffer.from([14, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.from([2, 0, 0, 0, 0, 0])]);   // a whole file: a part that is not one is refused
+const WEBP2 = Buffer.concat([Buffer.from('RIFF'), Buffer.from([20, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.from([8, 0, 0, 0]), Buffer.from('another!')]);
 const NOTE = (o = {}) => ({ at: '2026-12-27T00:00:00.000Z', text: 'The box covers the timeline.', want: '', use: '', page: { url: 'https://openvibe.video/watch?v=1', title: 'A video', width: 1280 },
     marks: [{ id: 'm1', n: 1, kind: 'element', words: 'Not here', on: { selector: '.ovv-agent-overlay' }, geo: null }], ...o });
 

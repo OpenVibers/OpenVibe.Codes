@@ -22,6 +22,7 @@
  *   POST   /api/v1/workbench/helper/notes/:id           { claim, state, job?, pull_request?, text? }
  *   GET    /api/v1/workbench/helper/notes/:id/pictures/:pic   (header x-workbench-claim)
  *   GET    /workbench, /workbench/:id                          the pages; POST /workbench/:id for a comment or its status
+ *   GET    /workbench/new                                      a note from a phone: a link, a picture marked by finger; POST without JavaScript
  *
  * One guard stands before every route. It takes the Companion's token (its own issuer, the scope `workbench`; it carries
  * no role on purpose) or a signed-in session, and asks OpenVibe.Network whether that person holds staff.console.access
@@ -172,6 +173,51 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         return `<h2>Most likely from</h2><p class="wb-meta">A guess from the names on the page, best first.</p><ol class="wb-found">${found.files.map((f) => `<li>${f.url ? `<a href="${esc(f.url)}" rel="noopener noreferrer">${at(f)}</a>` : `<span>${at(f)}</span>`}<small>${esc(f.why)}</small></li>`).join('')}</ol>`;
     }
     const css = ['css/c4.css', 'css/workbench.css'];
+
+    /**
+     * A note from a phone (/workbench/new). A phone runs no extension, and a tool inside our pages would be in every
+     * page's reach, so on a phone the note is written here, on Codes: a link of the page (pasted, or shared with ?url=,
+     * ?text=, ?title=), a picture with marks drawn on it by finger (public/js/workbench-new.js), and the note. It is
+     * the same note as the extension's, through the same API. For anybody but our staff it is a page that does not
+     * exist: the very 404 of any other address, and a post from another site's page is one too.
+     */
+    const NOTE_ID = /^nt_[0-9a-z]{8,40}$/, newId = () => `nt_${crypto.randomBytes(10).toString('hex')}`;
+    const linkIn = (v) => { const m = /https?:\/\/[^\s<>"'`]+/i.exec(String(v || '')); return m ? m[0].slice(0, 2000) : ''; };
+    const TOOLS = [['box', 'Box'], ['arrow', 'Arrow'], ['draw', 'Line'], ['pin', 'Pin'], ['words', 'Words']];
+    page.use('/workbench/new', async (req, res, next) => {
+        const w = req.viewer && req.viewer.kind === 'user' ? await who(req) : {};
+        if (!w.staff) return next('router');
+        req.staff = w.staff;
+        res.set({ 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex' });
+        return next();
+    });
+    page.get('/workbench/new', (req, res) => {
+        // A shared page's title is the page's words: it stays the page's, never the writer's, and the rest of a shared text is not kept.
+        const q = req.query, url = linkIn(q.url) || linkIn(q.text), error = String(q.error || '').slice(0, 200);
+        const light = 'class="c4-button c4-button-light"';
+        shell(req, res, { title: 'Mark a page', css, scripts: ['js/workbench-new.js'], here: '/workbench', body: `<div class="c4"><main class="c4-main wb wb-new">
+<p><a href="/workbench">All notes</a></p><h1>Mark a page</h1>
+<form method="post" action="/workbench/new" class="wb-write" data-wb-new><input type="hidden" name="id" value="${newId()}"><input type="hidden" name="title" value="${esc(String(q.title || '').slice(0, 300))}">
+<label for="wb-url">Link to the page</label><input id="wb-url" name="url" type="url" inputmode="url" autocomplete="off" required maxlength="2000" value="${esc(url)}" placeholder="https://openvibe.live/">
+<p class="wb-meta">A link to one of our sites can go to our agents. Any other site is kept as a reference.</p><p class="wb-meta" data-wb-same hidden></p>
+<div class="wb-draw" data-wb-draw hidden><div class="wb-tools"><label ${light} for="wb-pic">Add a picture</label><input id="wb-pic" class="c4-sr-only" type="file" accept="image/png,image/jpeg,image/webp"><button type="button" ${light} data-act="none" hidden>No picture</button></div>
+<div class="wb-tools" role="toolbar" aria-label="Draw on the picture" data-wb-tools hidden>${TOOLS.map(([k, l], i) => `<button type="button" ${light} data-tool="${k}" aria-pressed="${i === 0}">${l}</button>`).join('')}<button type="button" ${light} data-act="undo" disabled>Undo</button><button type="button" ${light} data-act="redo" disabled>Redo</button></div>
+<canvas class="wb-canvas" role="img" aria-label="The picture: draw on it with a finger" hidden></canvas><ol class="wb-marks" data-wb-marks></ol></div>
+<label for="wb-text">What is wrong</label><textarea id="wb-text" name="text" rows="4" maxlength="4000"></textarea>
+<label for="wb-use">Another site? What should we do with it</label><textarea id="wb-use" name="use" rows="2" maxlength="4000"></textarea>
+<p class="notice c4-notice c4-notice-bad" role="alert" data-wb-error${error ? '' : ' hidden'}>${esc(error)}</p><button class="c4-button" type="submit">Save the note</button></form>
+</main></div>` });
+    });
+    /** Without JavaScript: the link and the words, no picture. With it, the page saves through the API above. */
+    page.post('/workbench/new', express.urlencoded({ extended: false, limit: '40kb' }), async (req, res) => {
+        const b = req.body || {}, id = NOTE_ID.test(String(b.id)) ? b.id : newId();
+        const again = (why) => res.redirect(303, `/workbench/new?${new URLSearchParams({ url: linkIn(b.url), title: String(b.title || '').slice(0, 300), error: why })}`);
+        if (!String(b.text || '').trim() && !String(b.use || '').trim()) return again('Write what is wrong first');
+        try {
+            await workbench.save(req.staff, id, { note: { at: new Date(now()).toISOString(), text: b.text, want: '', use: b.use, page: { url: linkIn(b.url), title: String(b.title || '').slice(0, 300) }, marks: [] } });
+        } catch (e) { if (!e || !e.code || !Number.isInteger(e.status)) throw e; return again(e.message); }
+        res.redirect(303, `/workbench/${id}`);
+    });
     page.use('/workbench', (_req, res, next) => { res.set({ 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex' }); next(); });
     page.get('/workbench', async (req, res) => {
         if (!await guard(req, res)) return;
@@ -180,7 +226,7 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         const pick = (name, label, rows, value) => `<label>${label}<select name="${name}">${rows.map(([v, t]) => `<option value="${esc(v)}"${v === value ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
         const more = l.next ? `<p><a class="c4-button" href="/workbench?${esc(new URLSearchParams({ site: q.site, author: q.author, status: q.status, before: l.next }).toString())}">Older notes</a></p>` : '';
         shell(req, res, { title: 'Workbench', css, here: '/workbench', body: `<div class="c4"><main class="c4-main wb">
-<h1>Workbench</h1><p>What our staff marked, on every site. <a href="/workbench/people">Who sends without asking</a></p>
+<h1>Workbench</h1><p>What our staff marked, on every site. <a href="/workbench/new">Mark a page from a phone</a> · <a href="/workbench/people">Who sends without asking</a></p>
 <form class="wb-filters" method="get" action="/workbench">${pick('site', 'Site', [['', 'Every site'], ...f.sites.map((s) => [s.site, `${s.site} (${s.notes})`])], q.site)}${pick('author', 'Person', [['', 'Everybody'], ...f.people.map((p) => [p.subject, `${p.name} (${p.notes})`])], q.author)}${pick('status', 'Status', [['unfinished', 'Not done'], ['all', 'All'], ...Object.entries(STATUS)], q.status)}<button class="c4-button" type="submit">Show</button></form>
 ${l.notes.length ? `<ul class="wb-notes">${l.notes.map((n) => `<li><a href="/workbench/${esc(n.id)}"><b>${esc(n.title)}</b><small>${esc(n.site)} · ${esc(n.author.name)} · ${n.marks} ${n.marks === 1 ? 'mark' : 'marks'}${n.comments ? ` · ${n.comments} ${n.comments === 1 ? 'comment' : 'comments'}` : ''} · ${when(n.updated_at)}</small>${n.likely ? `<small class="wb-likely">Most likely ${at(n.likely)}</small>` : ''}</a>${badge(n.status)}</li>`).join('')}</ul>${more}` : '<p>No notes here yet. Open a page, press Alt+Shift+M and mark something.</p>'}
 </main></div>` });
