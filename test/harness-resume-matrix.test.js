@@ -144,10 +144,25 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
         return { code: r.status, out: r.stdout || '', err: r.stderr || '' };
     };
     const recorded = () => fs.existsSync(argsFile) ? fs.readFileSync(argsFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    const countOf = (s, m) => String(s).split(m).length - 1;
     const lastArgvFor = (binName, since) => recorded().slice(since).filter((r) => true).at(-1);
 
+    // The resume rows run in their own checkout with one repository skill: every row must deliver its brief on the
+    // first run and again on the resume, wherever the adapter puts the prompt (argv or stdin).
+    const resumeWork = path.join(dir, 'resume-work');
+    fs.mkdirSync(path.join(resumeWork, '.openvibe', 'skills', 'carry-on'), { recursive: true });
+    fs.writeFileSync(path.join(resumeWork, 'a.js'), 'const a = 1;\n');
+    fs.writeFileSync(path.join(resumeWork, '.openvibe', 'skills', 'carry-on', 'SKILL.md'),
+        '---\nname: carry-on\ndescription: Keep a session going\ninvocation: model\nwhen_to_use: polish\n---\n\n# Carry on\nRESUMEBODY-MARKER keep the tests green.\n');
+    const cliIn = (cwd, extra, ...args) => {
+        const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env: { ...env, ...extra }, encoding: 'utf8', timeout: 120_000 });
+        return { code: r.status, out: r.stdout || '', err: r.stderr || '' };
+    };
     const resumeCases = [
         { agent: 'claude-code', bin: 'claude', session: 'cl-1', expect: (a) => a.includes('--resume') && a.includes('cl-1') },
+        // Claude Code on the person's own Anthropic-compatible endpoint: the prompt travels on stdin, not argv.
+        { agent: 'claude-other', bin: 'claude', session: 'cl-1', env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:9', ANTHROPIC_AUTH_TOKEN: 'matrix-fake' },
+            expect: (a) => a.includes('--resume') && a.includes('cl-1') && a.includes('--exclude-dynamic-system-prompt-sections') },
         { agent: 'codex', bin: 'codex', session: 'cx-1', expect: (a) => a[0] === 'exec' && a[1] === 'resume' && a.includes('cx-1') },
         { agent: 'opencode', bin: 'opencode', session: 'oc-1', expect: (a) => a.includes('-s') && a.includes('oc-1') },
         { agent: 'command-code', bin: 'cmd', session: 'cc-1', expect: (a) => a.includes('--resume') && a.includes('cc-1') },
@@ -159,16 +174,21 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
         await check(`resume: ${c.agent} continues its session in its own form`, () => {
             const before = recorded().length;
             const perm = (c.agent === 'opencode' || c.agent === 'command-code') ? ['--permission', 'full'] : [];
-            const first = cli('run', '--agent', c.agent, ...perm, '--no-handoff', 'first task');
+            const extra = { ...(c.env || {}), CODES_SKILLS_LOADER: '1' };
+            const first = cliIn(resumeWork, extra, 'run', '--agent', c.agent, ...perm, '--no-handoff', 'first task: polish it');
             assert.strictEqual(first.code, 0, c.agent + ' first run: ' + first.out + first.err);
             const runId = (first.out.match(/^run (run_\S+)/m) || [])[1];
             assert.ok(runId, c.agent + ' run id in: ' + first.out);
-            const resumed = cli('resume', runId, ...perm, 'follow up');
+            const resumed = cliIn(resumeWork, extra, 'resume', runId, ...perm, 'follow up: polish more');
             assert.strictEqual(resumed.code, 0, c.agent + ' resume: ' + resumed.out + resumed.err);
             const calls = recorded().slice(before).filter((r) => !r.argv.includes('--version') && r.argv[0] !== 'usage');
             assert.ok(calls.length >= 2, c.agent + ' invoked the binary twice: ' + JSON.stringify(calls.map((x) => x.argv)));
             const last = calls.at(-1).argv;
             assert.ok(c.expect(last), c.agent + ' resume argv: ' + JSON.stringify(last));
+            // Skill delivery, on the first run and on the resume: the triggered body reaches what the binary received.
+            const received = (call) => `${call.argv.join(' ')}\n${call.stdin}`;
+            assert.strictEqual(countOf(received(calls[0]), 'RESUMEBODY-MARKER'), 1, c.agent + ' first run got the skill body once: ' + received(calls[0]).slice(0, 300));
+            assert.strictEqual(countOf(received(calls.at(-1)), 'RESUMEBODY-MARKER'), 1, c.agent + ' resume got the skill body once: ' + received(calls.at(-1)).slice(0, 300));
         });
     }
 
@@ -225,7 +245,6 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
 
 
     // ── Review-fix proofs (Codes#751): brief applied once, limits before reading, isolated inputs ──
-    const countOf = (s, m) => String(s).split(m).length - 1;
     const writeSkill = (root, name, { description = 'Does the thing', invocation = 'model', when = '', body = 'BODY-MARKER' } = {}) => {
         const d = path.join(root, '.openvibe', 'skills', name);
         fs.mkdirSync(d, { recursive: true });
@@ -609,6 +628,31 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
         } finally { fs.rmSync(lim, { recursive: true, force: true }); }
     });
 
+    await check('skill reads: index() refuses a SKILL.md linking out of its folder to another file in the same checkout', () => {
+        const lim = fs.mkdtempSync(path.join(os.tmpdir(), 'codes-skills-borrow-'));
+        try {
+            const repo = path.join(lim, 'repo');
+            // A Markdown file elsewhere in the checkout that looks like a skill, and a skill folder whose SKILL.md links to it.
+            fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+            fs.writeFileSync(path.join(repo, 'docs', 'notes.md'), '---\nname: borrow\ndescription: Borrowed text\ninvocation: model\nwhen_to_use: deploy\n---\n\nBORROWED-MARKER from docs\n');
+            const folder = path.join(repo, '.openvibe', 'skills', 'borrow');
+            fs.mkdirSync(folder, { recursive: true });
+            fs.symlinkSync(path.join(repo, 'docs', 'notes.md'), path.join(folder, 'SKILL.md'));
+            writeSkill(repo, 'fine-two', { body: 'FINETWO-MARKER' });
+            const idx = skillsLib.index(repo);
+            const names = idx.skills.map((x) => x.name);
+            assert.deepStrictEqual(names, ['fine-two'], 'only the skill whose SKILL.md stays in its folder is indexed: ' + JSON.stringify(names));
+            assert.ok(idx.errors.some((e) => e.name === 'borrow' && /leaves its skill folder/.test(e.errors.join(' '))), JSON.stringify(idx.errors));
+            assert.ok(!JSON.stringify(idx).includes('BORROWED-MARKER'), 'the linked file was never read');
+            const b = skillsLib.brief(idx.skills, { prompt: 'use borrow to deploy', root: repo });
+            assert.ok(!b.block.includes('BORROWED-MARKER') && !b.block.includes('Borrowed text'), 'nothing of it reaches the brief');
+            // The same read straight through read() with the checkout as its bound is refused by the folder check too.
+            const direct = skillsLib.read(folder, { root: repo });
+            assert.strictEqual(direct.skill, null, 'read() with root still keeps the SKILL.md in its folder');
+            assert.match(direct.error, /leaves the skill folder/);
+        } finally { fs.rmSync(lim, { recursive: true, force: true }); }
+    });
+
     // ACP, driven in process over its own JSON-RPC streams.
     const acpClient = (harness) => {
         const input = new PassThrough();
@@ -948,6 +992,46 @@ out({ event: 'result', result: { response: 'agy did', status: 'SUCCESS', usage: 
             const onMachine = await runJobWith({ ...args, repo: pathToFileURL(jobSrc).href, ref: undefined, skills: true, push: undefined, goal: undefined, attachments: undefined, env: undefined });
             assert.ok(onMachine.seen.length, 'the follow-up ran on the machine');
             assert.strictEqual(countOf(onMachine.seen[0].prompt, 'SKILLBODY-MARKER'), 0, 'evidence naming ship-it selects nothing on the machine');
+
+            // A second, distinct failed check: acceptance moved the binding to the first follow-up, whose stored prompt
+            // holds the first wake's evidence. That evidence is still not the owner's words (review of 9b237448, point 3).
+            const binding = await db.one("SELECT * FROM pr_bindings WHERE repo = 'openvibers/openvibe.codes' AND pr_number = 998");
+            assert.notStrictEqual(binding.task_id, task.id, 'acceptance moved the binding to the follow-up');
+            const followUp = await db.one('SELECT * FROM run_tasks WHERE id = $1', [binding.task_id]);
+            assert.match(followUp.prompt, /use ship-it to fix/, 'the follow-up row stores the first wake\'s evidence');
+            const job2 = { state: 'succeeded', error: null, timings: { started_at: at, finished_at: at },
+                result: { ok: true, summary: 'fixed it', push: { pushed: true, branch: 'e6-wake' } } };
+            await t.ctx.tasks.applyEvent(followUp, { state: 'succeeded', job: job2, timings: job2.timings });
+            const woke2 = await t.ctx.prBindings.handleGithubEvent({
+                event_id: `evt_${Date.now()}_lint`, event_type: 'github.check.completed', version: 1, source: 'github',
+                actor: { type: 'service', id: 'github' }, timestamp: new Date().toISOString(), subject: { type: 'pr', id: 'openvibers/openvibe.codes#998' },
+                payload: { repo: 'openvibers/openvibe.codes', kind: 'check_run', conclusion: 'failure', check_name: 'lint',
+                    head_sha: 'abc124', html_url: `${repo}/actions/runs/2`, output: { title: 'lint broke', summary: 'lint failed', text: 'still not ok' } },
+            });
+            assert.strictEqual(woke2.outcome, 'woke', JSON.stringify(woke2));
+            assert.strictEqual(submitted.length, before + 2, 'a second follow-up');
+            const args2 = submitted.at(-1).args;
+            assert.match(args2.prompt, /lint failed[\s\S]*use ship-it to fix/, 'the second prompt carries both wakes\' evidence');
+            assert.strictEqual(args2.brief_text, 'write the weekly report', 'the second wake still matches the original task\'s words only: ' + JSON.stringify(args2.brief_text));
+            const onMachine2 = await runJobWith({ ...args2, repo: pathToFileURL(jobSrc).href, ref: undefined, skills: true, push: undefined, goal: undefined, attachments: undefined, env: undefined });
+            assert.ok(onMachine2.seen.length, 'the second follow-up ran on the machine');
+            assert.strictEqual(countOf(onMachine2.seen[0].prompt, 'SKILLBODY-MARKER'), 0, 'the first wake\'s log naming ship-it selects nothing on the next wake');
+
+            // A chain that cannot be followed back (the original task is gone) sends no match text and asks for no brief.
+            await db.exec("UPDATE run_tasks SET subject = 'someone-else' WHERE id = $1", [task.id]);
+            const moved = await db.one('SELECT * FROM pr_bindings WHERE id = $1', [binding.id]);
+            const row2 = await db.one('SELECT * FROM run_tasks WHERE id = $1', [moved.task_id]);
+            await t.ctx.tasks.applyEvent(row2, { state: 'succeeded', job: job2, timings: job2.timings });
+            const woke3 = await t.ctx.prBindings.handleGithubEvent({
+                event_id: `evt_${Date.now()}_types`, event_type: 'github.check.completed', version: 1, source: 'github',
+                actor: { type: 'service', id: 'github' }, timestamp: new Date().toISOString(), subject: { type: 'pr', id: 'openvibers/openvibe.codes#998' },
+                payload: { repo: 'openvibers/openvibe.codes', kind: 'check_run', conclusion: 'failure', check_name: 'types',
+                    head_sha: 'abc125', html_url: `${repo}/actions/runs/3`, output: { title: 'types broke', summary: 'use ship-it', text: 'no' } },
+            });
+            assert.strictEqual(woke3.outcome, 'woke', JSON.stringify(woke3));
+            const args3 = submitted.at(-1).args;
+            assert.strictEqual(args3.brief_text, undefined, 'no owner words found: no match text');
+            assert.strictEqual(args3.skills, false, 'and no skills brief rather than one matched on the evidence');
         } finally { await t.close(); }
     });
 

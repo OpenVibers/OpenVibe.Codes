@@ -151,10 +151,10 @@ function contained(real, within) {
  * Read one skill folder (or one SKILL.md path) into a record. A thin folder with no SKILL.md is an error and not a
  * skill.
  *
- * Every read is bounded, whoever calls it: the SKILL.md must be a regular file within the size cap, and its real path
- * must stay inside the checkout (`root`) — or, for a direct read with no root, inside the folder the caller named. A
- * symlink out of it is refused unread. The file opened is the checked real path, so a swap after the check reads
- * nothing outside either.
+ * Every read is bounded, whoever calls it: the SKILL.md must be a regular file within the size cap, its real path
+ * must stay inside its own skill folder, and — when a checkout (`root`) is named — inside the checkout too. A
+ * symlink out of either is refused unread, even one whose target is another file in the same checkout. The file
+ * opened is the checked real path, so a swap after the check reads nothing outside either.
  *
  * @param {string} file the SKILL.md (or its folder)
  * @param {object} [opts]
@@ -164,14 +164,19 @@ function contained(real, within) {
 function read(file, { root = null } = {}) {
     const p = path.resolve(String(file || ''));
     const skillFile = fs.existsSync(p) && fs.statSync(p).isDirectory() ? path.join(p, 'SKILL.md') : p;
-    // Limits before any read: only a regular file within the size cap, inside the checkout, is opened.
+    // Limits before any read: only a regular file within the size cap, inside its own skill folder AND (when a
+    // checkout is named) inside the checkout, is opened. Both checks always run: a SKILL.md linking to another
+    // Markdown file elsewhere in the same checkout is still refused.
     let within;
+    let folder;
     let real;
     try {
-        within = fs.realpathSync(root ? path.resolve(String(root)) : path.dirname(skillFile));
+        folder = fs.realpathSync(path.dirname(skillFile));
+        within = root ? fs.realpathSync(path.resolve(String(root))) : folder;
         real = fs.realpathSync(skillFile);
     } catch (err) { return { skill: null, error: `cannot read ${skillFile}: ${err.message}` }; }
-    if (!contained(real, within)) return { skill: null, error: `${skillFile} leaves the ${root ? 'checkout' : 'skill folder'} — it was not read` };
+    if (!contained(real, folder)) return { skill: null, error: `${skillFile} leaves the skill folder — it was not read` };
+    if (!contained(real, within)) return { skill: null, error: `${skillFile} leaves the checkout — it was not read` };
     let fst;
     try { fst = fs.statSync(real); } catch (err) { return { skill: null, error: `cannot read ${skillFile}: ${err.message}` }; }
     if (!fst.isFile()) return { skill: null, error: `${skillFile} is not a regular file` };
@@ -278,7 +283,9 @@ function index(root, { roots = [] } = {}) {
             let refused = null;
             try {
                 const real = fs.realpathSync(skillMd);
+                const folderReal = fs.realpathSync(path.join(dir, name));
                 if (real !== baseReal && !real.startsWith(baseReal + path.sep)) refused = 'SKILL.md leaves the checkout — skipped, not read';
+                else if (!contained(real, folderReal)) refused = 'SKILL.md leaves its skill folder — skipped, not read';
                 else if (!fs.statSync(skillMd).isFile()) refused = 'SKILL.md is not a regular file — skipped, not read';
                 else if (fs.statSync(skillMd).size > MAX_SKILL_BYTES) refused = `SKILL.md is over ${MAX_SKILL_BYTES} bytes — skipped, not read`;
             } catch { refused = 'no readable SKILL.md'; }

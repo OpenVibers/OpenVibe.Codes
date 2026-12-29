@@ -74,6 +74,10 @@ const STOP_RE = /^\s*stop\s*(?:[:—–-]\s*.*)?[.!]?\s*$/i;
 /** Ended reasons that are final: GitHub merged or closed the PR, so no comment re-opens the binding. */
 const FINAL_REASONS = new Set(['merged', 'closed']);
 const MAX_PROMPT = 16000;
+/** The head followupPrompt() writes; its group is the task the follow-up followed. */
+const FOLLOWUP_HEAD = /^(?:Automatic follow-up \d+ of \d+|Follow-up requested by a person) for \S+ pull request #\d+ \(ticket task ([A-Za-z0-9_]+)\)\./;
+/** How many follow-ups ownerWordsOf() walks back at most (automatic fixes are capped; manual ones are not). */
+const MAX_CHAIN = 50;
 /** A comment's author could not be checked against GitHub now: the event is retried, never read as "allowed". */
 class PermissionUnavailable extends Error {
     constructor(message) { super(message); this.name = 'PermissionUnavailable'; this.code = 'codes.pr_permission_unavailable'; this.retry = true; }
@@ -352,16 +356,37 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
         });
     }
 
+    /**
+     * The person's own words behind a binding's current task. Acceptance moves the binding to each follow-up, whose
+     * stored prompt is followupPrompt() — Codes' head and the PR's evidence (a CI log, a comment) — so a follow-up is
+     * never read as the owner's words: the walk goes back through the follow-ups (each one a recorded wake, its head
+     * naming the task it followed) to the task the person started, and takes that task's words. A broken chain
+     * answers null: the caller then sends no match text at all.
+     */
+    async function ownerWordsOf(parent) {
+        let row = parent;
+        for (let hop = 0; row && hop <= MAX_CHAIN; hop++) {
+            const wake = await db.maybe('SELECT wake_id FROM pr_wake_deliveries WHERE wake_id = $1 LIMIT 1', [row.id]);
+            if (!wake) return personWords(row);
+            const prev = (FOLLOWUP_HEAD.exec(String(row.prompt || '')) || [])[1];
+            if (!prev || prev === row.id) return null;
+            row = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 AND subject = $2', [prev, row.subject]);
+        }
+        return null;
+    }
+
     async function followupArgs(binding, parent, evidence, { automatic, fixN }) {
         const last = await db.maybe('SELECT agent, session FROM codes_attempts WHERE task_id = $1 ORDER BY n DESC LIMIT 1', [parent.id]);
         const agent = (last && last.agent) || parent.agent || null;
         const resume = last && typeof last.session === 'string' && last.session ? last.session : null;
+        // The PR's evidence (comments, checks) is not the person's, and neither is an earlier follow-up's prompt, which
+        // carries the evidence of its own wake: only the original task's own words select the repository's skills on
+        // the machine. With none found, the follow-up asks for no skills brief rather than match the evidence.
+        const words = String((await ownerWordsOf(parent)) || '').trim();
         return parseArgs(JSON.stringify({
             repo: parent.repo, ref: binding.branch,
             prompt: followupPrompt({ binding, parent, evidence, fixN, automatic }), agent,
-            // The PR's evidence (comments, checks) is not the person's: only the original task's own words select
-            // the repository's skills on the machine.
-            ...(personWords(parent).trim() ? { brief_text: personWords(parent) } : {}),
+            ...(words ? { brief_text: words } : { skills: false }),
             permission: 'edit',
             push: { branch: binding.branch, pull_request: false, update: true }, ...(resume ? { resume } : {}),
         }));
