@@ -164,6 +164,13 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         else if (n.may_send && n.status === 'open') inner = form(read + press('send', n.sends_at_once ? 'Send to our agents' : 'Ask to send it to our agents'));
         return inner || pr ? `<h2>Our agents</h2>${pr}${inner}` : '';
     }
+    /** Where the marks most likely come from: a guess Codes made from the names on the page (server/domain/workbench-files.js). */
+    const at = (f) => `${esc(f.repository.split('/')[1])} <code>${esc(f.file)}${f.line ? `:${Number(f.line)}` : ''}</code>`;
+    function guess(found) {
+        if (!found) return '';
+        if (!found.files.length) return found.problem ? `<p class="wb-meta">Which file draws it: ${esc(found.problem)}.</p>` : '';
+        return `<h2>Most likely from</h2><p class="wb-meta">A guess from the names on the page, best first.</p><ol class="wb-found">${found.files.map((f) => `<li>${f.url ? `<a href="${esc(f.url)}" rel="noopener noreferrer">${at(f)}</a>` : `<span>${at(f)}</span>`}<small>${esc(f.why)}</small></li>`).join('')}</ol>`;
+    }
     const css = ['css/c4.css', 'css/workbench.css'];
     page.use('/workbench', (_req, res, next) => { res.set({ 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex' }); next(); });
     page.get('/workbench', async (req, res) => {
@@ -175,7 +182,7 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         shell(req, res, { title: 'Workbench', css, here: '/workbench', body: `<div class="c4"><main class="c4-main wb">
 <h1>Workbench</h1><p>What our staff marked, on every site. <a href="/workbench/people">Who sends without asking</a></p>
 <form class="wb-filters" method="get" action="/workbench">${pick('site', 'Site', [['', 'Every site'], ...f.sites.map((s) => [s.site, `${s.site} (${s.notes})`])], q.site)}${pick('author', 'Person', [['', 'Everybody'], ...f.people.map((p) => [p.subject, `${p.name} (${p.notes})`])], q.author)}${pick('status', 'Status', [['unfinished', 'Not done'], ['all', 'All'], ...Object.entries(STATUS)], q.status)}<button class="c4-button" type="submit">Show</button></form>
-${l.notes.length ? `<ul class="wb-notes">${l.notes.map((n) => `<li><a href="/workbench/${esc(n.id)}"><b>${esc(n.title)}</b><small>${esc(n.site)} · ${esc(n.author.name)} · ${n.marks} ${n.marks === 1 ? 'mark' : 'marks'}${n.comments ? ` · ${n.comments} ${n.comments === 1 ? 'comment' : 'comments'}` : ''} · ${when(n.updated_at)}</small></a>${badge(n.status)}</li>`).join('')}</ul>${more}` : '<p>No notes here yet. Open a page, press Alt+Shift+M and mark something.</p>'}
+${l.notes.length ? `<ul class="wb-notes">${l.notes.map((n) => `<li><a href="/workbench/${esc(n.id)}"><b>${esc(n.title)}</b><small>${esc(n.site)} · ${esc(n.author.name)} · ${n.marks} ${n.marks === 1 ? 'mark' : 'marks'}${n.comments ? ` · ${n.comments} ${n.comments === 1 ? 'comment' : 'comments'}` : ''} · ${when(n.updated_at)}</small>${n.likely ? `<small class="wb-likely">Most likely ${at(n.likely)}</small>` : ''}</a>${badge(n.status)}</li>`).join('')}</ul>${more}` : '<p>No notes here yet. Open a page, press Alt+Shift+M and mark something.</p>'}
 </main></div>` });
     });
     page.get('/workbench/people', async (req, res) => {
@@ -210,7 +217,7 @@ ${error ? `<p class="notice c4-notice c4-notice-bad" role="alert">${esc(error)}<
 <p class="wb-meta">${badge(n.status)} ${esc(n.author.name)} · ${when(n.created_at)} · <a href="${esc(n.url)}" rel="noopener noreferrer nofollow">${esc(n.site)}</a>${n.repository ? ` · <a href="https://github.com/${esc(n.repository)}">${esc(n.repository.split('/')[1])}</a>` : ''}</p>
 ${error ? `<p class="notice c4-notice c4-notice-bad" role="alert">${esc(error)}</p>` : ''}${said(n.note.text)}${n.note.want ? `<h2>What it should be instead</h2>${said(n.note.want)}` : ''}${n.note.use ? `<h2>What to do with it</h2>${said(n.note.use)}` : ''}
 ${n.pictures.length ? `<div class="wb-pictures">${n.pictures.map((p) => `<a href="/api/v1/workbench/notes/${esc(n.id)}/pictures/${esc(p.id)}"><img src="/api/v1/workbench/notes/${esc(n.id)}/pictures/${esc(p.id)}" alt="${esc(p.name)}" loading="lazy"></a>`).join('')}</div>` : ''}
-${n.note.marks.length ? `<h2>Marks</h2><ol class="wb-marks">${n.note.marks.map(mark).join('')}</ol>` : ''}
+${n.note.marks.length ? `<h2>Marks</h2><ol class="wb-marks">${n.note.marks.map(mark).join('')}</ol>` : ''}${guess(n.found)}
 <h2>Comments</h2>${n.comments.length ? `<ul class="wb-comments">${n.comments.map((c) => `<li><b>${esc(c.author.name)}</b> <small>${when(c.at)}</small>${said(c.text)}</li>`).join('')}</ul>` : '<p>Nobody said anything yet.</p>'}
 <form method="post" action="/workbench/${esc(n.id)}" class="wb-write"><label for="text">Your comment</label><textarea id="text" name="text" rows="3" maxlength="4000" required></textarea><button class="c4-button" type="submit" name="do" value="comment">Comment</button></form>
 ${sending(me, n)}
