@@ -14,6 +14,8 @@
  *                                uploading page's script can navigate to the preview; refresh and back work)
  *   GET  /memory/import/preview/:token  that preview, to the person who uploaded it, until it expires
  *   POST /memory/import/:id/commit  the candidates the person ticked, and the draft is gone
+ *   POST /memory/services/:provider/discover  read-only preview of one connected source; nothing kept
+ *   POST /memory/services/:provider/sync  explicit selection from a current owner-bound review
  *   POST /memory/import      a portable file: written at once, or (CODES_MEMORY_PORTABLE_REVIEW) previewed by the store
  *   GET  /memory/import/portable/:token  that review: one tick per item, conflicts side by side
  *   POST /memory/import/portable/:token  the ticked indexes and the file's fingerprint, or Discard all
@@ -113,6 +115,11 @@ const PROBLEMS = {
     'memory.service_unreachable': 'That service could not be reached. Check the address.',
     'memory.service_rate_limited': 'The service is rate-limiting the key. Try again later.',
     'memory.service_failed': 'The service did not answer in a way we could read.',
+    'memory.discovery_changed': 'The source changed since you reviewed it. Review the notes again.',
+    'memory.service_disconnected': 'The source connection changed. Review it again.',
+    'memory.review_unconfirmed': 'The reviewed sync could not be confirmed. Review the source again before keeping anything.',
+    'memory.review_owner_changed': 'You are signed in as someone else now. Review the source again.',
+    'auth.identity_changed': 'You are signed in as someone else now. Nothing was sent; try again.',
     'memory.sharing_unavailable': 'Sharing is not configured on OpenVibe yet.',
     'share.not_found': 'That sharing setting is not there.',
     'share.exists': 'That store is already shared.',
@@ -146,6 +153,7 @@ function createMemoryRoutes(ctx, kit) {
     const { page, wrap, header, pill, flash, sameOrigin, viewer, form, signIn } = kit;
     const { sso, memory } = ctx;
     const portableReview = Boolean(ctx.config?.memory?.portableReview);
+    const reviewedServiceSync = ctx.config?.memory?.reviewedServiceSync === true;
     // Export and delete by source, by project or both: off until OpenVibe.AI #1007 is deployed (config.js).
     const filtersOn = !!(ctx.config && ctx.config.memoryFilters && ctx.config.memoryFilters.enabled);
     const log = ctx.log || console;
@@ -221,6 +229,71 @@ function createMemoryRoutes(ctx, kit) {
         hit.doc = null;
         hit.out = null;
         return message;
+    }
+
+    // One live review per owner and source. Keep only the nonce, hash and allowed indexes, never the note text.
+    // Starting another review, changing the connection, canceling or sending consumes the previous decision.
+    const serviceReviews = new Map();
+    const serviceChanges = new Map();
+    const serviceKey = (req, provider) => JSON.stringify([String(viewer(req) || ''), provider]);
+    async function changeService(req, provider, change) {
+        const key = serviceKey(req, provider);
+        serviceReviews.delete(key);
+        serviceChanges.set(key, (serviceChanges.get(key) || 0) + 1);
+        try { return await change(); }
+        finally {
+            serviceReviews.delete(key);
+            const active = serviceChanges.get(key) - 1;
+            if (active) serviceChanges.set(key, active); else serviceChanges.delete(key);
+        }
+    }
+    function beginServiceReview(key) {
+        const now = Date.now();
+        for (const [k, hit] of serviceReviews) if (hit.expiresAt <= now) serviceReviews.delete(k);
+        serviceReviews.delete(key);
+        while (serviceReviews.size >= REVIEW_MAX) serviceReviews.delete(serviceReviews.keys().next().value);
+        const hit = { nonce: crypto.randomBytes(18).toString('base64url'), expiresAt: now + REVIEW_TTL };
+        serviceReviews.set(key, hit);
+        return hit;
+    }
+    // A session refresh inside withToken can switch req.viewer to another person, and a newer review, a connection
+    // change or the clock can retire this one while the call waits. Each authenticated continuation (the first call
+    // and the retry after a refresh) and each answer is checked against the owner and the review captured at the start.
+    function currentServiceReview(req, owner, key, hit) {
+        if (String(viewer(req) || '') !== owner) throw Object.assign(new Error('Review owner changed'), { code: 'memory.review_owner_changed' });
+        if (serviceReviews.get(key) !== hit || Date.now() >= hit.expiresAt) throw Object.assign(new Error('Review no longer current'), { code: 'memory.discovery_changed' });
+    }
+    function readServiceReview(out, provider) {
+        if (out?.read_only !== true || !Array.isArray(out.sources) || out.sources.length !== 1
+            || out.sources[0]?.source !== provider) throw Object.assign(new Error('Source answer unavailable'), { code: 'memory.service_failed' });
+        const source = out.sources[0];
+        if (source.status !== 'read') throw Object.assign(new Error('Source unavailable'), { code: source.status === 'not_connected'
+            ? 'memory.service_not_found' : 'memory.service_failed' });
+        if (typeof source.discovery_hash !== 'string' || !/^[0-9a-f]{64}$/.test(source.discovery_hash)
+            || !Array.isArray(source.items) || source.items.length > 200 || typeof source.truncated !== 'boolean'
+            || !source.items.every((it, i) => it && it.index === i && typeof it.text === 'string'
+                && !!it.text.trim() && it.text.length <= 20000 && KINDS.includes(it.kind) && ['new', 'same'].includes(it.change))) {
+            throw Object.assign(new Error('Reviewed source unsupported or incomplete'), { code: 'memory.service_failed' });
+        }
+        return source;
+    }
+    function serviceReviewPage(req, res, provider, hit, source) {
+        const name = ({ mem0: 'mem0', letta: 'Letta', zep: 'Zep' })[provider];
+        const title = 'Review notes from ' + name;
+        res.set('Cache-Control', 'private, no-store');
+        const head = header(title, 'Nothing is kept until you tick notes and press Keep selected.');
+        const rows = source.items.map((item) => '<label class="c4-check" for="service-keep-' + item.index + '">'
+            + '<input type="checkbox" id="service-keep-' + item.index + '" name="keep" value="' + item.index + '">'
+            + '<span>' + esc(item.text) + '<small>' + esc(kindName(item.kind)) + ' · '
+            + (item.change === 'same' ? 'Already in your memory' : 'New note') + '</small></span></label>').join('');
+        const form = '<form class="c4-form c4-service-review" method="post" action="/memory/services/' + provider + '/sync">'
+            + '<input type="hidden" name="review" value="' + esc(hit.nonce) + '"><input type="hidden" name="tab" value="services">'
+            + '<p class="c4-hint">' + source.items.length + (source.items.length === 1 ? ' note shown.' : ' notes shown.')
+            + (source.truncated ? ' Only the first 200 are shown; the others will not be kept.' : '') + '</p>'
+            + (rows ? '<div class="c4-checks">' + rows + '</div>' : '<p>No notes to keep.</p>')
+            + '<div class="c4-actions">' + (rows ? '<button class="c4-button" type="submit" name="action" value="keep">Keep selected</button>' : '')
+            + '<button class="c4-button c4-button-quiet" type="submit" name="action" value="discard">Cancel, keep nothing</button></div></form>';
+        return page(req, res, title, wrap(head + '<section class="c4-card">' + form + '</section>'));
     }
 
     // Keep selected posts one field per ticked item, up to the store's 10 000; the page's ordinary form parser stops at
@@ -646,7 +719,7 @@ function createMemoryRoutes(ctx, kit) {
         } catch (e) { problem = e; }
         if (problem) return '<section class="c4-card c4-empty"><h2>Services</h2><p>' + esc(problemWord(problem)) + '</p></section>';
         const intro = '<p class="c4-hint">Connect a memory service with your own key. OpenVibe keeps the key sealed on the server, '
-            + 'shows only its last four characters, and reads the service only when you press Sync. The key is never written into a page or a log.</p>';
+            + 'shows only its last four characters, and reads the service only when you choose to review its notes. The key is never written into a page or a log.</p>';
         const cards = providers.map((p) => {
             const connected = !!p.connected;
             const state = !connected ? 'Not connected' : (p.status === 'failing' ? 'Key needs attention' : p.status === 'ok' ? 'Connected' : 'Saved, not tested');
@@ -661,8 +734,10 @@ function createMemoryRoutes(ctx, kit) {
                 + '<input type="hidden" name="tab" value="services">' + fields
                 + '<button class="c4-button" type="submit">' + (connected ? 'Save and test again' : 'Save and test') + '</button></form>';
             const actions = connected
-                ? '<form method="post" action="/memory/services/' + esc(p.provider) + '/sync"><input type="hidden" name="tab" value="services">'
-                    + '<button class="c4-button c4-button-quiet" type="submit">Sync now</button></form>'
+                ? (reviewedServiceSync && SERVICES.includes(p.provider)
+                    ? '<form method="post" action="/memory/services/' + esc(p.provider) + '/discover"><input type="hidden" name="tab" value="services">'
+                        + '<button class="c4-button c4-button-quiet" type="submit">Review notes</button></form>'
+                    : '<p class="c4-hint">Review-based sync is not available yet.</p>')
                     + '<form method="post" action="/memory/services/' + esc(p.provider) + '/disconnect"><input type="hidden" name="tab" value="services">'
                     + '<button class="c4-button c4-button-danger" type="submit">Forget the key</button></form>'
                 : '';
@@ -946,11 +1021,11 @@ function createMemoryRoutes(ctx, kit) {
         if (!SERVICES.includes(provider)) return back(req, res, 'services', '', 'No such memory service.');
         const body = req.body || {};
         try {
-            const out = await withToken(req, res, (token) => memory.connect(token, provider, {
+            const out = await changeService(req, provider, () => withToken(req, res, (token) => memory.connect(token, provider, {
                 ...(String(body.key || '') ? { key: String(body.key) } : {}),
                 ...(String(body.base_url || '').trim() ? { base_url: String(body.base_url).trim() } : {}),
                 ...(String(body.account || '').trim() ? { account: String(body.account).trim() } : {}),
-            }));
+            })));
             const service = out.service || {};
             if (service.status === 'failing') return back(req, res, 'services', '', 'Saved, but the key test failed: ' + String(service.last_error || 'the service refused it').slice(0, 140));
             return back(req, res, 'services', (service.name || provider) + ' is connected.');
@@ -959,17 +1034,76 @@ function createMemoryRoutes(ctx, kit) {
         }
     });
 
-    // Read the service and put what it has into the store. The answer is counts, never text.
+    // Explicitly read one source, then immediately render its notes. None of those notes is held in Codes.
+    router.post('/memory/services/:provider/discover', form, async (req, res) => {
+        if (refuse(req, res)) return res;
+        const provider = String(req.params.provider || '');
+        if (!reviewedServiceSync || !SERVICES.includes(provider)) return back(req, res, 'services', '', 'Review-based sync is not available.');
+        const owner = String(viewer(req) || '');
+        const key = serviceKey(req, provider);
+        if (serviceChanges.has(key)) return back(req, res, 'services', '', 'The source connection is changing. Review it again afterwards.');
+        const hit = beginServiceReview(key);
+        try {
+            const out = await withToken(req, res, (token) => {
+                currentServiceReview(req, owner, key, hit);
+                return memory.discoverService(token, provider);
+            });
+            if (String(viewer(req) || '') !== owner) throw Object.assign(new Error('Review owner changed'), { code: 'memory.review_owner_changed' });
+            if (serviceReviews.get(key) !== hit || Date.now() >= hit.expiresAt) return back(req, res, 'services', '', 'That review expired or was replaced. Review the source again.');
+            const source = readServiceReview(out, provider);
+            hit.hash = source.discovery_hash;
+            hit.shown = new Set(source.items.map((it) => it.index));
+            return serviceReviewPage(req, res, provider, hit, source);
+        } catch (e) {
+            if (serviceReviews.get(key) === hit) serviceReviews.delete(key);
+            return back(req, res, 'services', '', problemWord(e));
+        }
+    });
+
+    // A review is single-use, even if the store is slow or its answer cannot be confirmed. No legacy sync fallback.
     router.post('/memory/services/:provider/sync', form, async (req, res) => {
         if (refuse(req, res)) return res;
         const provider = String(req.params.provider || '');
-        if (!SERVICES.includes(provider)) return back(req, res, 'services', '', 'No such memory service.');
+        if (!reviewedServiceSync || !SERVICES.includes(provider)) return back(req, res, 'services', '', 'Review-based sync is not available.');
+        const owner = String(viewer(req) || '');
+        const key = serviceKey(req, provider);
+        const hit = serviceReviews.get(key);
+        const body = req.body || {};
+        if (!hit || !hit.hash || !hit.shown || Date.now() >= hit.expiresAt || body.review !== hit.nonce) {
+            return back(req, res, 'services', '', 'That review is no longer here. Review the source again.');
+        }
+        // Retain a spent marker while an SSO refresh is pending; a replacement review/connection invalidates it.
+        if (hit.spent) return back(req, res, 'services', '', 'That review was already sent. Review the source again.');
+        hit.spent = true;
+        if (body.action === 'discard') {
+            serviceReviews.delete(key);
+            return back(req, res, 'services', 'Nothing was kept.');
+        }
+        const ticked = body.keep == null ? [] : Array.isArray(body.keep) ? body.keep : [body.keep];
+        if (body.action !== 'keep' || ticked.length > 200
+            || !ticked.every((v) => typeof v === 'string' && /^(0|[1-9][0-9]{0,2})$/.test(v) && hit.shown.has(Number(v)))) {
+            serviceReviews.delete(key);
+            return back(req, res, 'services', '', 'That choice could not be read. Review the source again.');
+        }
+        const keep = [...new Set(ticked.map(Number))].sort((a, b) => a - b);
+        if (!keep.length) {
+            serviceReviews.delete(key);
+            return back(req, res, 'services', 'Nothing was ticked, so nothing was kept.');
+        }
         try {
-            const out = await withToken(req, res, (token) => memory.syncService(token, provider));
+            const out = await withToken(req, res, (token) => {
+                currentServiceReview(req, owner, key, hit);
+                return memory.syncService(token, provider, { keep, discovery_hash: hit.hash });
+            });
+            // The store has answered for the owner's token. If the session now names someone else, their page is not
+            // told the owner's counts. (A review retired while the write was in flight still had its write confirmed.)
+            if (String(viewer(req) || '') !== owner) throw Object.assign(new Error('Review owner changed'), { code: 'memory.review_owner_changed' });
             return back(req, res, 'services', 'Synced ' + out.imported + (out.imported === 1 ? ' note' : ' notes') + ' from ' + provider
                 + (out.deduped ? ' (' + out.deduped + ' already there)' : '') + '.');
         } catch (e) {
             return back(req, res, 'services', '', problemWord(e));
+        } finally {
+            if (serviceReviews.get(key) === hit) serviceReviews.delete(key);
         }
     });
 
@@ -979,7 +1113,7 @@ function createMemoryRoutes(ctx, kit) {
         const provider = String(req.params.provider || '');
         if (!SERVICES.includes(provider)) return back(req, res, 'services', '', 'No such memory service.');
         try {
-            await withToken(req, res, (token) => memory.disconnect(token, provider));
+            await changeService(req, provider, () => withToken(req, res, (token) => memory.disconnect(token, provider)));
             return back(req, res, 'services', provider + ' was forgotten.');
         } catch (e) {
             return back(req, res, 'services', '', problemWord(e));

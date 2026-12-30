@@ -34,7 +34,7 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
     // The store is reached on the loopback when Codes and AI share a host (the vault does the same).
     const base = String((config.ai && (config.ai.internalUrl || config.ai.url)) || 'https://ai.openvibe.services').replace(/\/+$/, '');
 
-    async function call(token, method, path, body) {
+    async function call(token, method, path, body, { reviewed = false } = {}) {
         if (!token) throw Object.assign(new Error('Not signed in'), { status: 401, code: 'memory.signed_out' });
         let res;
         try {
@@ -45,6 +45,7 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
                     ...(body ? { 'Content-Type': 'application/json' } : {}),
                 },
                 ...(body ? { body: JSON.stringify(body) } : {}),
+                ...(reviewed ? { redirect: 'error' } : {}),
                 signal: AbortSignal.timeout(8000),
             });
         } catch (e) {
@@ -219,13 +220,30 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
         return { removed: Number(doc.removed) || 0 };
     }
 
-    /** Read the service and put what it has into the store; the answer is counts only. */
-    async function syncService(token, provider) {
-        const doc = await call(token, 'POST', `${MEMORY_PATH}/services/${encodeURIComponent(provider)}/sync`, {});
-        return {
-            provider: doc.provider || provider, found: Number(doc.found) || 0, imported: Number(doc.imported) || 0,
-            deduped: Number(doc.deduped) || 0, skipped: Number(doc.skipped) || 0,
-        };
+    /** Read only the chosen service, never every connection. The route validates the returned review. */
+    async function discoverService(token, provider) {
+        return await call(token, 'GET', `${MEMORY_PATH}/discover?sources=${encodeURIComponent(provider)}`, null, { reviewed: true });
+    }
+
+    /** Never send the old empty-body sync from Codes; only an explicit reviewed choice. */
+    async function syncService(token, provider, review) {
+        if (!review || !Array.isArray(review.keep) || !review.keep.length || review.keep.length > 200
+            || !review.keep.every((i) => Number.isInteger(i) && i >= 0 && i < 200)
+            || new Set(review.keep).size !== review.keep.length
+            || typeof review.discovery_hash !== 'string' || !/^[0-9a-f]{64}$/.test(review.discovery_hash)) {
+            throw Object.assign(new Error('A reviewed choice is required'), { status: 422, code: 'input.invalid' });
+        }
+        const doc = await call(token, 'POST', `${MEMORY_PATH}/services/${encodeURIComponent(provider)}/sync`, {
+            keep: review.keep, discovery_hash: review.discovery_hash,
+        }, { reviewed: true });
+        // A legacy or unreadable response cannot be presented as a confirmed reviewed sync.
+        if (doc.reviewed !== true || doc.provider !== provider || doc.kept !== review.keep.length
+            || !Number.isSafeInteger(doc.imported) || doc.imported < 0
+            || !Number.isSafeInteger(doc.deduped) || doc.deduped < 0
+            || doc.imported + doc.deduped > doc.kept) {
+            throw Object.assign(new Error('Reviewed sync could not be confirmed'), { status: 503, code: 'memory.review_unconfirmed' });
+        }
+        return { provider, imported: doc.imported, deduped: doc.deduped };
     }
 
     /** The one portable file, decrypted for the person's own export; `source` needs OpenVibe.AI #1007. */
@@ -279,7 +297,7 @@ function createMemory({ config, fetchImpl = globalThis.fetch, log = console } = 
     }
 
     return { items, patch, remove, removeBySource, removeWhere, profile, reads, split, settle, providers, preview, commit, discard,
-        services, connect, disconnect, syncService, exportFile, importFile, previewFile, shared, sharedStore };
+        services, connect, disconnect, discoverService, syncService, exportFile, importFile, previewFile, shared, sharedStore };
 }
 
 module.exports = { createMemory, MEMORY_PATH };

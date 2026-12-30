@@ -196,6 +196,7 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
     async function asViewer(req, res, fn) {
         const token = req.token || (req.viewer && req.viewer.token) || null;
         if (!token) throw Object.assign(new Error('Not signed in'), { status: 401 });
+        const before = (req.viewer && req.viewer.subject) || (req.user && req.user.subject_id) || null;
         try {
             return await fn(token);
         } catch (err) {
@@ -205,6 +206,11 @@ function createSso({ config, keys, fetchImpl = globalThis.fetch, now = () => Dat
             req.user = fresh.claims;
             req.token = fresh.token;
             req.viewer = viewerFrom(fresh.claims, fresh.token);
+            // The refreshed session belongs to someone else (the browser signed in as another person meanwhile): the
+            // call was asked for the first person, so it is never sent with the second one's token.
+            if (before && req.viewer.subject !== before) {
+                throw Object.assign(new Error('The session now belongs to someone else'), { status: 401, code: 'auth.identity_changed' });
+            }
             return fn(fresh.token);
         }
     }

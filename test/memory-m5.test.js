@@ -48,7 +48,14 @@ async function startStore() {
                 assert.ok(call.body && call.body.key, 'the key reached the store');
                 return json(200, { service: { provider: 'mem0', name: 'mem0', hint: String(call.body.key).slice(-4), status: 'ok', checked_at: WHEN, last_sync_at: null, last_sync_count: 0 } });
             }
-            if (req.method === 'POST' && url.pathname === '/api/v1/memory/services/mem0/sync') return json(200, { provider: 'mem0', found: 4, imported: 3, deduped: 1, skipped: 0 });
+            if (req.method === 'GET' && url.pathname === '/api/v1/memory/discover' && url.searchParams.get('sources') === 'mem0') {
+                return json(200, { read_only: true, sources: [{ source: 'mem0', status: 'read', truncated: false, discovery_hash: 'a'.repeat(64),
+                    items: [{ index: 0, text: 'Synthetic service note.', change: 'new', kind: 'fact' }] }] });
+            }
+            if (req.method === 'POST' && url.pathname === '/api/v1/memory/services/mem0/sync') {
+                assert.deepStrictEqual(call.body, { keep: [0], discovery_hash: 'a'.repeat(64) });
+                return json(200, { provider: 'mem0', found: 1, reviewed: true, kept: 1, imported: 1, deduped: 0, skipped: 0 });
+            }
             if (req.method === 'DELETE' && url.pathname === '/api/v1/memory/services/mem0') return json(200, { removed: 1 });
             if (req.method === 'GET' && url.pathname === '/api/v1/memory/shared') return json(200, { stores: [{ owner: A, audience: 'people', role: 'viewer', shared_at: WHEN }] });
             if (req.method === 'GET' && url.pathname === `/api/v1/memory/stores/${A}`) {
@@ -78,7 +85,7 @@ async function startStore() {
 (async () => {
 await check('the Services tab lists mem0, Letta and Zep, and connect/sync/forget go to the store with the person token', async () => {
     const store = await startStore();
-    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url } });
+    const h = await boot({ env: { CODES_AI_INTERNAL_URL: store.url, CODES_MEMORY_REVIEWED_SERVICE_SYNC: '1' } });
     try {
         const user = h.network.addUser('maria');
         const page = await h.get('/memory?tab=services', { as: user });
@@ -96,10 +103,16 @@ await check('the Services tab lists mem0, Letta and Zep, and connect/sync/forget
         assert.match(put.auth, /^Bearer /, 'with the person token');
         assert.ok(!String(saved.headers.get('location')).includes(MEM0_KEY), 'the key is not in the redirect');
 
-        const synced = await h.get('/memory/services/mem0/sync', { as: user, method: 'POST', form: { tab: 'services' } });
+        const review = await h.get('/memory/services/mem0/discover', { as: user, method: 'POST', form: { tab: 'services' } });
+        assert.strictEqual(review.status, 200, review.text);
+        assert.ok(review.text.includes('Synthetic service note.'));
+        assert.match(review.headers.get('cache-control'), /no-store/);
+        assert.ok(!store.last('POST', '/api/v1/memory/services/mem0/sync'), 'nothing was written during review');
+        const nonce = /name="review" value="([\w-]+)"/.exec(review.text)[1];
+        const synced = await h.get('/memory/services/mem0/sync', { as: user, method: 'POST', form: { tab: 'services', action: 'keep', review: nonce, keep: '0' } });
         assert.strictEqual(synced.status, 303);
-        assert.match(String(synced.headers.get('location')), /ok=Synced%203%20notes/, String(synced.headers.get('location')));
-        assert.ok(store.last('POST', '/api/v1/memory/services/mem0/sync'), 'the sync reached the store');
+        assert.match(String(synced.headers.get('location')), /ok=Synced%201%20note/, String(synced.headers.get('location')));
+        assert.deepStrictEqual(store.last('POST', '/api/v1/memory/services/mem0/sync').body, { keep: [0], discovery_hash: 'a'.repeat(64) });
 
         const forgot = await h.get('/memory/services/mem0/disconnect', { as: user, method: 'POST', form: { tab: 'services' } });
         assert.strictEqual(forgot.status, 303);
