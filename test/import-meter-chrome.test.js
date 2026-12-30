@@ -5,23 +5,16 @@
  * ov-upload.js, a stand-in server for POST /api/v1/sessions/imports: a dropped file is packed, sent with its name,
  * the meter ends "done", and a refusal ends "failed" with the server's words.
  *
- * Skipped (exit 0) without Chrome or Playwright, or with OV_SKIP_BROWSER=1.
+ * Skipped (exit 0) without Chrome, or with OV_SKIP_BROWSER=1; OV_REQUIRE_BROWSER=1 makes a missing Chrome an error.
  */
 const assert = require('assert');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const zlib = require('zlib');
-
-let playwright = null;
-try { playwright = require('playwright'); } catch {
-    try { playwright = require(process.env.PLAYWRIGHT_MODULE || '/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright'); } catch { playwright = null; }
-}
-const CHROME = process.env.CHROME_BIN || '/usr/bin/google-chrome';
-if (process.env.OV_SKIP_BROWSER === '1' || !playwright || !fs.existsSync(CHROME)) {
-    console.log('import-meter-chrome: skipped (no Chrome; set CHROME_BIN)');
-    process.exit(0);
-}
+const h = require('openvibe-shared/browser-harness');
+const c = require('./helpers/chrome');
+c.needChrome('import-meter-chrome');
 
 const importJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'import.js'), 'utf8');
 const uploadJs = fs.readFileSync(require.resolve('openvibe-shared/ov-upload'), 'utf8');
@@ -51,38 +44,32 @@ const page = `<!doctype html><html><head><meta charset="utf-8"><title>t</title><
     });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${server.address().port}`;
-    const browser = await playwright.chromium.launch({ executablePath: CHROME });
+    const browser = await c.start();
     try {
-        const p = await browser.newPage();
-        const errors = [];
-        p.on('pageerror', (e) => errors.push(e.message));
+        const p = await h.openPage(browser, await browser.newContext());
         // The page reloads itself after a good import; keep it on the first load.
-        await p.addInitScript(() => { window.setTimeout = ((orig) => (fn, ms, ...a) => orig(fn, ms >= 2000 ? 1e9 : ms, ...a))(window.setTimeout); });
+        await p.send('Page.addScriptToEvaluateOnNewDocument', { source: 'window.setTimeout = ((orig) => (fn, ms, ...a) => orig(fn, ms >= 2000 ? 1e9 : ms, ...a))(window.setTimeout);' });
         await p.goto(base + '/');
-        const drop = async (name, text) => p.evaluate(([n, t]) => {
-            const input = document.getElementById('f');
-            const dt = new DataTransfer();
-            dt.items.add(new File([t], n, { type: 'application/json' }));
-            input.files = dt.files;
-            input.dispatchEvent(new Event('change'));
-        }, [name, text]);
+        // A file picked in the file chooser (a change event on the input), as a person picks it.
+        const drop = (name, text) => c.pickFiles(p, '#f', [c.tempFile(name, text)]);
+        const text = (sel) => p.evaluate(`document.querySelector(${JSON.stringify(sel)}).textContent`);
 
         await drop('my session.json', JSON.stringify({ messages: ['hello', 'world'] }));
-        await p.waitForFunction(() => document.querySelector('.ov-progress') && document.querySelector('.ov-progress').dataset.state === 'done', null, { timeout: 15000 });
+        await c.until(p, "document.querySelector('.ov-progress')?.dataset.state === 'done'", { why: 'the meter says done' });
         assert.strictEqual(got.length, 1);
         assert.strictEqual(got[0].name, 'my session.json');
         assert.strictEqual(got[0].type, 'application/octet-stream');
         assert.deepStrictEqual(JSON.parse(zlib.gunzipSync(got[0].body).toString()), { messages: ['hello', 'world'] }, 'the file went packed, whole');
-        assert.match(await p.textContent('[data-imp-status]'), /Imported "My session"/);
-        assert.match(await p.textContent('.ov-progress'), /Imported\./);
+        assert.match(await text('[data-imp-status]'), /Imported "My session"/);
+        assert.match(await text('.ov-progress'), /Imported\./);
 
         refuse = true;
         await drop('notes.txt', 'plain words');
-        await p.waitForFunction(() => document.querySelector('.ov-progress').dataset.state === 'failed', null, { timeout: 15000 });
-        assert.match(await p.textContent('.ov-progress'), /Not a session file/);
-        assert.strictEqual((await p.$$('.ov-progress')).length, 1, 'one meter, reused');
-        assert.deepStrictEqual(errors, []);
-        console.log('import-meter-chrome: packed, sent with its name, the meter says done, and a refusal says why');
+        await c.until(p, "document.querySelector('.ov-progress').dataset.state === 'failed'", { why: 'the meter says failed' });
+        assert.match(await text('.ov-progress'), /Not a session file/);
+        assert.strictEqual(await p.evaluate("document.querySelectorAll('.ov-progress').length"), 1, 'one meter, reused');
+        assert.deepStrictEqual(c.thrown(p), []);
+        c.say('import-meter-chrome: packed, sent with its name, the meter says done, and a refusal says why');
     } finally {
         await browser.close();
         server.close();
