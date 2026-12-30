@@ -343,7 +343,7 @@ function localReviewer(harness, { cwd = process.cwd(), timeoutMs = 10 * 60_000, 
         }
         let final = null;
         try {
-            const it = harness.run({ prompt, agent: pick.id, permission: 'read', handoff: false, maxAttempts: 1, cwd, timeoutMs, stallMs });
+            const it = harness.run({ prompt, agent: pick.id, permission: 'read', handoff: false, maxAttempts: 1, cwd, timeoutMs, stallMs, skills: false });
             for await (const e of it) if (e && e.type === 'result') final = e;
         } catch (e) { final = { is_error: true, result: (e && e.message) || String(e) }; }
         if (!final || final.is_error || !String(final.result || '').trim()) {
