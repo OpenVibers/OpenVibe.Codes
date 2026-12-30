@@ -214,7 +214,7 @@ function createConductorApi({ config, store, keys, harnesses, tasks, conductor, 
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such conductor of yours');
         const out = await conductor.stop(row);
         if (out.error) return problem(req, res, 409, 'codes.task_conflict', out.error);
-        return res.json(await conductor.view(out.row));
+        return res.status(out.pending ? 202 : 200).json(await conductor.view(out.row));
     });
 
     /**
@@ -320,9 +320,11 @@ function createConductorApi({ config, store, keys, harnesses, tasks, conductor, 
         const b = req.body && typeof req.body === 'object' ? req.body : {};
         const decision = b.decision === 'allow' ? 'allow' : b.decision === 'deny' ? 'deny' : null;
         if (!decision) return problem(req, res, 422, 'approval.decision_invalid', 'decision is allow or deny');
-        const row = await approvals.decideAny(req.person.subject, req.params.id, { decision, message: b.message });
+        const row = await approvals.decideAny(req.person.subject, req.params.id, { decision, message: b.message, decidedVia: 'api' });
         if (!row) return problem(req, res, 404, 'approval.not_found', 'no such approval of yours');
-        log.info(`[Codes] approval ${row.id} ${row.decision} by ${req.person.subject}`);
+        // The audit line credits the decider of record on the stored row — a repeat call after a stop
+        // must not credit this caller for the conductor's decision.
+        log.info(`[Codes] approval ${row.id} ${row.decision} by ${row.decided_by || 'unknown'} via ${row.decided_via || 'unknown'}`);
         return res.json(approvals.present(row));
     });
 

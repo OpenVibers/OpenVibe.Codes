@@ -67,7 +67,7 @@ function mcpChild(env) {
             return { id, state: 'queued' };
         },
         async read(jobId) { return { id: jobId, state: 'running' }; },
-        async cancel() { return { state: 'cancelled' }; },
+        async cancel(id) { return { id, state: 'cancelled' }; },
         async streamUrl() { throw new Error('no stream in this test'); },
     };
     const notices = [];

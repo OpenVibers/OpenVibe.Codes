@@ -306,6 +306,31 @@ const HOUR = 3600_000;
             assert.strictEqual(attempt.state, 'stopped', 'nor waits again for a message: the stop is final');
         });
 
+        await check('a Stop Run confirms with its own time: the task, its attempt and the machine\'s last job all end then', async () => {
+            report(95, 30);
+            await refresh();
+            const id = (await post('/api/v1/conductor', { folder: '/home/ada/run-time', machine: NODE, model: 'opus', safety: 'ask' })).json().task.id;
+            const turnJob = (await rowOf(id)).job_id;
+            // Run's cancelled reply carries the moment it really ended the job; Codes' own clock is 90 s on by then.
+            const ranUntil = new Date().toISOString();
+            const cancel = run.cancel;
+            const realNow = Date.now;
+            run.cancel = async (jobId) => { const j = jobs.get(jobId); j.state = 'cancelled'; j.timings = { finished_at: ranUntil }; return j; };
+            Date.now = () => realNow() + 90_000;
+            try {
+                assert.strictEqual((await post(`/api/v1/conductor/${id}/stop`, {})).status, 200);
+            } finally { run.cancel = cancel; Date.now = realNow; }
+            const row = await rowOf(id);
+            assert.strictEqual(row.outcome, 'stopped');
+            assert.strictEqual(new Date(row.finished_at).toISOString(), ranUntil, 'the task ends when Run ended its job');
+            const last = await lastJobs();
+            assert.strictEqual(last.codex.job_id, turnJob);
+            assert.strictEqual(last.codex.finished_at, ranUntil, 'the machine\'s last job ends then too');
+            const attempt = await db.one('SELECT state, finished_at FROM codes_attempts WHERE task_id = $1', [id]);
+            assert.strictEqual(attempt.state, 'stopped');
+            assert.strictEqual(new Date(attempt.finished_at).toISOString(), ranUntil, 'and so does its attempt: one time for the stop');
+        });
+
         await check('a late cancelled receipt of a stopped turn never displaces a newer job on the same machine and agent', async () => {
             report(95, 30);
             await refresh();

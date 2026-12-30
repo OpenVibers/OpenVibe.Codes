@@ -114,6 +114,18 @@ function eventOf(id, type, jobId, subject, project, state, timings = {}) {
             assert.strictEqual(reads.length, 1, 'a replay does not read Run again');
         });
 
+        await check('a second terminal event ID cannot replace the first trusted terminal receipt', async () => {
+            const before = await db.one('SELECT result, finished_at, session_complete_at FROM run_tasks WHERE id = $1', [task.id]);
+            const count = await db.value('SELECT COUNT(*)::int FROM codes_outbox');
+            readResult = { ok: true, summary: 'different late body' };
+            const second = eventOf('evt_01M61F7R3WXM5T5ET9CRGNHEP5', 'run.job.succeeded', JOB_A, ada.subject, project, 'succeeded',
+                { finished_at: new Date(Date.now() + 60000).toISOString() });
+            const r = await deliver(second);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(await db.one('SELECT result, finished_at, session_complete_at FROM run_tasks WHERE id = $1', [task.id]), before);
+            assert.strictEqual(await db.value('SELECT COUNT(*)::int FROM codes_outbox'), count);
+        });
+
         await check('a bad signature is refused; a job that is not a Codes task is ignored', async () => {
             const body = JSON.stringify({ event: eventOf('evt_01M61F7R3WXM5T5ET9CRGNHEP3', 'run.job.failed', JOB_A, ada.subject, project, 'failed'), seq: 1 });
             const bad = await t.get('/internal/events', { method: 'POST', body, headers: { 'content-type': 'application/json', ...signDeliveryHeaders(body, 'wrong'.repeat(8)) } });

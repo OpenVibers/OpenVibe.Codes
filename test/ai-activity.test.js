@@ -18,7 +18,8 @@ const { boot, check, done } = require('./helpers/boot');
         async submit() { return { id: 'job_01J8Z3Q4R5S6T7V8W9X0Y1Z2J1', state: 'queued' }; },
         async read(jobId) {
             return {
-                id: jobId, state: readState, result: null, error: null,
+                // A finished job carries the runner's result document: a success without one is not an ending yet.
+                id: jobId, state: readState, result: readState === 'succeeded' ? { ok: true, summary: 'done' } : null, error: null,
                 timings: { started_at: new Date(Date.now() - 90000).toISOString(), finished_at: readState === 'succeeded' ? new Date().toISOString() : null },
             };
         },

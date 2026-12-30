@@ -115,17 +115,17 @@ const REPO = 'https://github.com/Octocat/Hello-World';
             const task = await tasks.start({ subject: ben.subject, project: PROJECT, args: args() });
             const t0 = Date.now() - 3 * MIN;
             await deliver(task.job_id, { state: 'running', placement: { node: SHARED, provider: null, region: null }, timings: { placed_at: iso(t0), started_at: iso(t0) } });
-            // The job ends after two minutes; the owner's stop arrives a moment later and only ends the task locally.
+            // The job ends after two minutes; the owner's stop arrives a moment later, and Run refuses it (409, ended).
             jobs.get(task.job_id).state = 'succeeded';
             jobs.get(task.job_id).timings.finished_at = iso(t0 + 2 * MIN);
             jobs.get(task.job_id).result = done_;
             const stopped = await tasks.stopTask(await rowOf(task.id));
-            assert.strictEqual(stopped.row.state, 'cancelled');
+            assert.strictEqual(stopped.error, 'Run did not confirm the stop', 'a stop Run did not confirm does not end the task');
             await deliver(task.job_id, { state: 'succeeded' });
             const [h] = await holdsOf(ben.subject);
             assert.deepStrictEqual([h.state, Number(h.used_ms)], ['settled', 2 * MIN], 'two minutes ran on the shared node; the rest goes back');
             assert.strictEqual((await policyOf(ben)).left_minutes, DAILY - 2);
-            assert.strictEqual((await rowOf(task.id)).state, 'cancelled', 'the task stays stopped');
+            assert.strictEqual((await rowOf(task.id)).state, 'succeeded', 'the work that finished is kept, not recorded as stopped');
         });
 
         await check('own-machine-by-event: a job Run placed on the person\'s own machine used nothing when its end comes as an event', async () => {

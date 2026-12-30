@@ -19,7 +19,8 @@ const { createBenchPublisher } = require('../server/domain/bench-publisher');
                 jobs.push(j);
                 return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z${String(jobs.length).padStart(3, '0')}`, state: 'queued' };
             },
-            async cancel(id) { cancels.push(id); return { ok: true }; },
+            // Run answers a cancel with the job (run.job-read-result@1); a queued job, sent to no node, is cancelled at once.
+            async cancel(id) { cancels.push(id); return { id, state: 'cancelled' }; },
         },
         benchAttemptEnded: async () => {},
     });
@@ -156,7 +157,7 @@ const { createBenchPublisher } = require('../server/domain/bench-publisher');
             }));
             const admitted = await queue.admit({ subject: ev.subject, project, session: s5, cells: run });
             assert.strictEqual(admitted.started.length, 2);
-            const first = await t.ctx.tasks.applyJob(admitted.started[0], { id: admitted.started[0].job_id, state: 'succeeded', result: { output: 'ok' } });
+            const first = await t.ctx.tasks.applyJob(admitted.started[0], { id: admitted.started[0].job_id, state: 'succeeded', result: { ok: true, summary: 'ok', output: 'ok' } });
             await publisher.onTaskTerminal(first);
             assert.strictEqual(posts.length, 0, 'half a run is not published');
             const r = await t.get(`${path(s5)}/cancel`, { method: 'POST', bearer: t.network.userToken(ev) });

@@ -39,10 +39,11 @@ without `codes:` before it or `~N` after it.
   max). A swap needs the task between attempts: 409 `agents.run_busy` while one runs. A model on the person's own
   machine (`source: machines`), a model id Codes cannot pass to a harness, an unknown harness or any other field is
   409 `agents.use_unavailable`; nothing starts.
-- A task stopped on purpose is 409 `agents.run_closed`. An `Idempotency-Key` header (or `idempotency_key`) answers a
+- A task stopped on purpose is 409 `agents.run_closed`, and so is one whose Stop Run has accepted or not answered
+  yet: a message then would never run. An `Idempotency-Key` header (or `idempotency_key`) answers a
   repeat with the first answer for ten minutes. Attachments are refused here (422): attach files on the task's page.
 - `POST /api/v1/runs/:id/stop` (`codes.task.cancel`) stops the running attempt, as `POST /tasks/:id/stop`, and answers
-  `{ id, ref, status: "stopped" }`.
+  `{ id, ref, status: "stopped" }` on confirmation. While Run is cancelling the job, the response is HTTP 202 with its current status.
 
 ## When the worker restarts
 
