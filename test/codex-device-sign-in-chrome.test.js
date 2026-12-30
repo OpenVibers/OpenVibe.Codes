@@ -6,26 +6,19 @@
  * The machine now runs `codex login --device-auth`, and the page shows the link and the one-time code to type there
  * (never the "paste the code" form, which is Claude Code's way), in real Chrome, with the machine's real output.
  *
- * Skipped (exit 0) without Chrome, or with OV_SKIP_BROWSER=1.
+ * Skipped (exit 0) without Chrome, or with OV_SKIP_BROWSER=1; OV_REQUIRE_BROWSER=1 makes a missing Chrome an error.
  *   node test/codex-device-sign-in-chrome.test.js
  */
 const assert = require('assert');
-const fs = require('fs');
+const h = require('openvibe-shared/browser-harness');
+const c = require('./helpers/chrome');
 const { LOGIN_ARGS } = require('../harness/provision');
 const { boot, check, done } = require('./helpers/boot');
 
 assert.deepStrictEqual(LOGIN_ARGS.codex, ['login', '--device-auth'], 'the machine runs the device-code sign-in');
 assert.deepStrictEqual(LOGIN_ARGS['claude-code'], ['auth', 'login'], 'Claude Code keeps its own');
 
-let playwright = null;
-try { playwright = require('playwright'); } catch {
-    try { playwright = require(process.env.PLAYWRIGHT_MODULE || '/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright'); } catch { playwright = null; }
-}
-const CHROME = process.env.CHROME_BIN || '/usr/bin/google-chrome';
-if (process.env.OV_SKIP_BROWSER === '1' || !playwright || !fs.existsSync(CHROME)) {
-    console.log('codex-device-sign-in-chrome: skipped (no Chrome; set CHROME_BIN)');
-    process.exit(0);
-}
+c.needChrome('codex-device-sign-in-chrome');
 
 const NODE = 'lnk_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1';
 const DEVICE = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1';
@@ -53,24 +46,29 @@ const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n
         });
 
         await check('Chrome: the link and the code to type there, no paste-back form', async () => {
-            browser = await playwright.chromium.launch({ executablePath: CHROME, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
-            const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+            browser = await c.start();
+            const p = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
             const [name, ...rest] = t.signIn(ada).split('=');
-            await ctx.addCookies([{ name, value: rest.join('='), url: t.base }]);
-            const page = await ctx.newPage();
-            const errors = [];
-            page.on('pageerror', (e) => errors.push(String(e)));
+            await c.setCookie(p, name, rest.join('='), t.base);
+            // The machine's side, answered in the browser: the sign-in job starts, and its events stream the real output.
             let started = null;
-            await page.route('**/api/v1/me/agents/codex/sign-in', (route) => { started = route.request().postDataJSON(); route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job_id: 'job_device' }) }); });
-            await page.route('**/api/v1/me/agents/sign-in/job_device/events', (route) => route.fulfill({
-                status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
-                body: sse('state', { state: 'running' }) + sse('output', { chunk: FIRST }) + sse('output', { chunk: SECOND }),
-            }));
-            await page.goto(`${t.base}/setup#agent-codex`, { waitUntil: 'load', timeout: 15000 });
-            await page.click('[data-c4-signin="codex"] [data-c4-signin-start]');
+            const SIGN_IN = '/api/v1/me/agents/codex/sign-in', EVENTS = '/api/v1/me/agents/sign-in/job_device/events';
+            const answer = (requestId, status, type, body) => p.send('Fetch.fulfillRequest', {
+                requestId, responseCode: status, body: Buffer.from(body).toString('base64'),
+                responseHeaders: [{ name: 'Content-Type', value: type }, { name: 'Cache-Control', value: 'no-cache' }],
+            }).catch(() => {});
+            p.on('Fetch.requestPaused', ({ requestId, request }) => {
+                const at = new URL(request.url).pathname;
+                if (at === SIGN_IN) { started = JSON.parse(request.postData || 'null'); return answer(requestId, 202, 'application/json', JSON.stringify({ job_id: 'job_device' })); }
+                if (at === EVENTS) return answer(requestId, 200, 'text/event-stream', sse('state', { state: 'running' }) + sse('output', { chunk: FIRST }) + sse('output', { chunk: SECOND }));
+                return p.send('Fetch.continueRequest', { requestId }).catch(() => {});
+            });
+            await p.send('Fetch.enable', { patterns: [{ urlPattern: t.base + SIGN_IN }, { urlPattern: t.base + EVENTS }] });
+            await p.goto(`${t.base}/setup#agent-codex`);
             const box = '[data-c4-signin="codex"]';
-            await page.waitForSelector(`${box} [data-c4-signin-device]:not([hidden])`, { timeout: 8000 });
-            const seen = await page.$eval(box, (b) => ({
+            await c.click(p, `${box} [data-c4-signin-start]`);
+            await c.until(p, `document.querySelector('${box} [data-c4-signin-device]:not([hidden])')`, { timeout: 8000, why: 'the device code shows' });
+            const seen = await p.evaluate(`(() => { const b = document.querySelector('${box}'); return {
                 href: b.querySelector('[data-c4-signin-link]').getAttribute('href'),
                 link: !b.querySelector('[data-c4-signin-link]').hidden,
                 code: b.querySelector('[data-c4-device-code]').textContent,
@@ -78,7 +76,7 @@ const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n
                 step: b.querySelector('.c4-signin-steps [data-step="code"]').textContent,
                 say: b.querySelector('.c4-signin-say').textContent,
                 wide: document.documentElement.scrollWidth,
-            }));
+            }; })()`);
             assert.deepStrictEqual(started, { machine: NODE }, 'on her machine, by the id Codes knows it by');
             assert.strictEqual(seen.href, 'https://auth.openai.com/codex/device', 'the device page, without the colour codes');
             assert.ok(seen.link, 'the link shows');
@@ -87,7 +85,7 @@ const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n
             assert.strictEqual(seen.step, 'Type the code shown here');
             assert.match(seen.say, /type the code below there/);
             assert.strictEqual(seen.wide, 390, 'the code fits a phone');
-            assert.deepStrictEqual(errors, []);
+            assert.deepStrictEqual(c.thrown(p), []);
         });
     } finally {
         if (browser) await browser.close().catch(() => {});
