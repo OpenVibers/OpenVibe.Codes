@@ -26,7 +26,7 @@ const express = require('express');
 const { http, serviceAuth } = require('openvibe-contracts');
 const { parseDelivery } = require('openvibe-sdk/events');
 const accountDataLib = require('openvibe-sdk/account-data');
-const { TERMINAL, STATES } = require('./domain/run-tasks');
+const { TERMINAL, STATES, matchingTerminalJob } = require('./domain/run-tasks');
 
 const RUN_TOPICS = Object.freeze([
     'run.job.queued', 'run.job.started', 'run.job.succeeded', 'run.job.failed', 'run.job.cancelled', 'run.job.expired',
@@ -122,8 +122,12 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
 
         // A terminal event reads the job once for the result (run.job.* carry no result). A failure here is retried by
         // Events; the inbox row is only written in the transaction that applies the event.
+        // A recovered PR-wake receipt already carries the job it read; its terminal evidence is held to the same rule.
         let job = receipt?.job || null;
-        if (TERMINAL.has(state) && !job) job = await run.read(jobId, tasks.who(row));
+        if (TERMINAL.has(state)) {
+            if (!job) job = await run.read(jobId, tasks.who(row));
+            if (!matchingTerminalJob(row, state, job)) throw new Error('Run has not supplied matching terminal evidence');
+        }
 
         const applied = await store.tx(async () => {
             const inserted = await db.maybe(
@@ -143,7 +147,7 @@ function createEventsConsumer({ config, store, tasks, run, accountData, accountS
         // follow-up starts a Run job. A failure here is logged, not fatal: the delivery is applied, and the decision
         // is made again by the fallback (the read of Run after 10 quiet minutes).
         if (!applied.duplicate) {
-            try { await tasks.afterEnd(applied.task_id); } catch (err) { log.warn(`[Codes] task ${applied.task_id} decision failed: ${err.message}`); }
+            try { await tasks.afterEnd(applied.task_id, jobId); } catch (err) { log.warn(`[Codes] task ${applied.task_id} decision failed: ${err.message}`); }
         }
         return applied;
     }

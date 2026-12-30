@@ -229,11 +229,15 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
         return stopped ? null : row.session;
     }
 
-    /** Benchmark tasks the person started today plus the cells still waiting: what the daily cap counts. */
+    /**
+     * Benchmark tasks the person started today plus the cells still waiting: what the daily cap counts. One statement,
+     * so one snapshot: another process's hand-off makes a cell's task outside the person's lock, and two reads would
+     * miss a cell that started between them (neither waiting by the first nor started by the second).
+     */
     async function usedToday(subject, now) {
         const today = now - (now % DAY_MS);
-        return Number(await db.value("SELECT COUNT(*)::int AS n FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND created_at >= $2", [subject, today]))
-            + await waiting(subject);
+        return Number(await db.value(`SELECT ((SELECT COUNT(*) FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND created_at >= $2)
+            + (SELECT COUNT(*) FROM codes_bench_waiting w WHERE w.subject = $1 AND ${NOT_STARTED}))::int AS n`, [subject, today]));
     }
 
     /**

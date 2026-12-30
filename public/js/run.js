@@ -91,7 +91,7 @@
 
     function follow(section) {
         var log = section.querySelector('[data-log]');
-        var pill = document.querySelector('[data-state]');
+        var pill = document.querySelector('.run-pill[data-state]');
         var buffer = '';
         if (!log || !window.EventSource) return;
         var view = null;
@@ -128,6 +128,10 @@
         var lastState = section.getAttribute('data-state') || 'queued';
         source.addEventListener('end', function () {
             source.close();
+            settle(section, function (state) {
+                lastState = state;
+                if (view && section.dataset.agentUi !== '1') view.status(state, LABEL[state] || state);
+            });
             // Switch from live streaming to replay without a full reload: the session lines are read back from
             // /run/tasks/:id/session.json and pushed into the same agent-session view.
             if (view && window.fetch && section.dataset.agentUi !== '1') {
@@ -159,6 +163,56 @@
             // reloaded, not too often while the stream stays away.
             if (source.readyState === 2) setTimeout(function () { window.location.reload(); }, 15000);
         };
+    }
+
+    /**
+     * The job's end is only a cue: Codes writes how the task ended after the job's stream closes (server/http/run.js
+     * reads the result then), and a hand-over starts another job. So the task's own page is read again, as its viewer
+     * (the same check as the page), and this page follows it: the state pill, the timeline with how it ended, and
+     * Cancel only while the server still draws it. A task the server still has live is read again (0.4 s, 0.9 s, then
+     * twice as long each time) and then the page is drawn again, which joins the stream of whatever job runs now; a
+     * newer attempt running (a hand-over) draws the page again at once. One read at a time; nothing lands on a page
+     * that is gone.
+     */
+    function settle(section, onState) {
+        var events = section.getAttribute('data-events') || '';
+        var url = events.replace(/\/events$/, '');
+        if (!url || url === events || !window.fetch || !window.DOMParser) return;
+        var gone = function () { return section.isConnected === false; };
+        var attemptsOf = function (doc) {
+            var t = doc.querySelector('[data-timeline]');
+            return t ? Number(t.getAttribute('data-attempts')) || 0 : 0;
+        };
+        var read = function (wait) {
+            if (gone()) return;
+            fetch(url, { headers: { Accept: 'text/html' }, credentials: 'same-origin' })
+                .then(function (r) { return r.ok ? r.text() : ''; })
+                .then(function (text) {
+                    if (gone()) return;
+                    if (!text) { window.location.reload(); return; }
+                    var doc = new window.DOMParser().parseFromString(text, 'text/html');
+                    var freshPill = doc.querySelector('.run-pill[data-state]');
+                    var pill = document.querySelector('.run-pill[data-state]');
+                    if (!freshPill) { window.location.reload(); return; }
+                    if (doc.querySelector('[data-events]')) {
+                        if (attemptsOf(doc) > attemptsOf(document)) { window.location.reload(); return; }
+                        if (wait > 8000) window.location.reload(); else setTimeout(function () { read(wait * 2); }, wait);
+                        return;
+                    }
+                    if (pill) { pill.className = freshPill.className; pill.textContent = freshPill.textContent; }
+                    var timeline = document.querySelector('[data-timeline]');
+                    var freshTimeline = doc.querySelector('[data-timeline]');
+                    if (timeline && freshTimeline) timeline.innerHTML = freshTimeline.innerHTML;
+                    // A finished task has nothing left to cancel: the server's page has no Cancel, and neither has this one.
+                    document.querySelectorAll('form[action$="/cancel"]').forEach(function (f) {
+                        if (!doc.querySelector('form[action="' + f.getAttribute('action') + '"]')) f.hidden = true;
+                    });
+                    var state = (/run-pill-([a-z]+)/.exec(freshPill.className) || [])[1];
+                    if (state && LABEL[state]) onState(state);
+                })
+                .catch(function () { if (!gone()) window.location.reload(); });
+        };
+        setTimeout(function () { read(900); }, 400);
     }
 
     /** A finished session's lines, drawn in a new view. */

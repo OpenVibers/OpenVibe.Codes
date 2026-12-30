@@ -13,6 +13,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const hospitality = require('openvibe-shared/agent-hospitality');
 const seo = require('openvibe-shared/seo');
 const { twinUrl } = require('openvibe-shared/agent-layer');
 const cache = require('openvibe-shared/cache-policy');
@@ -114,12 +115,17 @@ function twinOf(url, base) {
 function llmsTxt({ name, summary, details, sections = [], optional = [], base = null }) {
     const out = [`# ${name}`, '', `> ${String(summary || '').replace(/\s+/g, ' ').trim()}`, ''];
     if (details) out.push(String(details).trim(), '');
-    for (const sec of [...sections, ...(optional.length ? [{ title: 'Optional', links: optional }] : [])]) {
+    // What an agent can do here and where every other OpenVibe site is: the ending each site's llms.txt shares.
+    const titled = (title) => sections.some((x) => x && x.title === title);
+    const tail = base ? hospitality.llmsTail({ base }).filter((sec) => !titled(sec.title)) : [];
+    for (const sec of [...sections, ...tail, ...(optional.length ? [{ title: 'Optional', links: optional }] : [])]) {
         if (!sec) continue;
         const links = (sec.links || []).map((l) => '- [' + l.title + '](' + (l.canonical ? l.url : twinOf(l.url, base)) + ')' + (l.note ? ': ' + String(l.note).replace(/\s+/g, ' ').trim() : ''));
         const notes = (sec.notes || []).map((n) => String(n).replace(/\s+/g, ' ').trim());
-        if (!links.length && !notes.length) continue;
+        const lines = (sec.lines || []).map(String);   // the shared ending is written lines
+        if (!links.length && !notes.length && !lines.length) continue;
         out.push('## ' + sec.title, '');
+        if (lines.length) out.push(...lines, '');
         if (links.length) out.push(...links, '');
         if (notes.length) out.push(...notes, '');
     }

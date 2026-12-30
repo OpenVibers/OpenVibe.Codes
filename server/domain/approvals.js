@@ -15,7 +15,8 @@
  *
  * Nothing here runs a command: the decision travels back to the MCP tool in the job, which answers Claude Code with
  * {behavior: 'allow'|'deny'}. A row decided once is never decided again (the first answer wins), and an approval whose
- * conductor ended is denied with the reason, so a waiting tool is never left hanging.
+ * conductor ended is denied with the reason, so a waiting tool is never left hanging. Who decided and from where
+ * (`decided_by`/`decided_via`: the task page, the inbox, the API, or a conductor stop) is kept with the decision.
  *
  * The stored `input` is the tool's arguments, for the record; the `summary` is the one line the person reads. Neither is
  * ever sent to the Network: the notification carries the summary and a link, nothing more.
@@ -24,6 +25,16 @@
 const TASK = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SUMMARY_MAX = 400;
 const INPUT_MAX = 16 * 1024;
+/** The surfaces a decision can arrive from (AL1 provenance): the task page, the inbox, the conductor API, a stop. */
+const VIAS = new Set(['task', 'inbox', 'api', 'stop']);
+
+/** A decision's provenance, kept only when it is one of the known surfaces; `by` is capped like any kept text. */
+function provenance(by, via) {
+    return {
+        by: by ? String(by).slice(0, 200) : null,
+        via: VIAS.has(via) ? via : null,
+    };
+}
 
 const iso = (v) => {
     if (!v) return null;
@@ -84,18 +95,32 @@ function createApprovals({ store, config = {}, log = console, notify = null, use
         // One waiting approval per (task, tool, summary): Claude Code asks again for the same call only when the first
         // answer was lost, and a person should not be asked the same thing twice.
         const line = (summary == null ? summarize(name, input) : String(summary).replace(/\s+/g, ' ').trim()).slice(0, SUMMARY_MAX);
-        const seen = await db.maybe(
-            'SELECT * FROM codes_approvals WHERE task_id = $1 AND tool = $2 AND summary = $3 AND decision IS NULL ORDER BY created_at DESC LIMIT 1',
-            [task.id, name, line],
-        );
-        if (seen) return seen;
-        const row = await db.one(
-            `INSERT INTO codes_approvals (id, task_id, tool, input, summary, created_at)
-             VALUES ($1, $2, $3, $4::jsonb, $5, $6::timestamptz) RETURNING *`,
-            [store.newId('apr'), task.id, name, keptInput(input) ? JSON.stringify(keptInput(input)) : null, line, store.iso()],
-        );
-        await tell(task, row);
-        log.info(`[Codes] approval ${row.id}: ${name} waits for ${task.subject}`);
+        const made = await store.tx(async () => {
+            // Stop takes the same task lock before settling approvals. A request that arrived earlier
+            // but reaches this lock after Stop must not insert a new waiting row.
+            const current = await db.maybe('SELECT state, outcome FROM run_tasks WHERE id = $1 FOR UPDATE', [task.id]);
+            if (!current) throw Object.assign(new Error('no such task'), { status: 404, code: 'approval.task_not_found' });
+            if (current.state === 'cancelled' || current.outcome === 'stopped') {
+                throw Object.assign(new Error('the task was stopped'), { status: 409, code: 'approval.task_stopped' });
+            }
+            const seen = await db.maybe(
+                'SELECT * FROM codes_approvals WHERE task_id = $1 AND tool = $2 AND summary = $3 AND decision IS NULL ORDER BY created_at DESC LIMIT 1',
+                [task.id, name, line],
+            );
+            if (seen) return { row: seen, created: false };
+            const inputKept = keptInput(input);
+            const row = await db.one(
+                `INSERT INTO codes_approvals (id, task_id, tool, input, summary, created_at)
+                 VALUES ($1, $2, $3, $4::jsonb, $5, $6::timestamptz) RETURNING *`,
+                [store.newId('apr'), task.id, name, inputKept ? JSON.stringify(inputKept) : null, line, store.iso()],
+            );
+            return { row, created: true };
+        });
+        const { row } = made;
+        if (made.created) {
+            await tell(task, row);
+            log.info(`[Codes] approval ${row.id}: ${name} waits for ${task.subject}`);
+        }
         return row;
     }
 
@@ -133,40 +158,43 @@ function createApprovals({ store, config = {}, log = console, notify = null, use
         return Number(row.n);
     }
 
-    /** Record a decision once; the first one wins (a second press answers the row it found). */
-    async function settle(id, decision, message) {
+    /** Record a decision once, with who made it and from where; the first one wins (a second press answers the row it found). */
+    async function settle(id, decision, message, { by = null, via = null } = {}) {
         const made = decision === 'allow' || decision === 'always' ? 'allow' : 'deny';
+        const p = provenance(by, via);
         return await store.tx(async () => {
             const row = await db.maybe('SELECT * FROM codes_approvals WHERE id = $1 FOR UPDATE', [id]);
             if (!row) return null;
             if (row.decision) return row;
             return await db.one(
-                `UPDATE codes_approvals SET decision = $2, message = $3, decided_at = $4::timestamptz WHERE id = $1 RETURNING *`,
-                [row.id, made, message ? String(message).slice(0, 500) : null, store.iso()],
+                `UPDATE codes_approvals SET decision = $2, message = $3, decided_at = $4::timestamptz, decided_by = $5, decided_via = $6 WHERE id = $1 RETURNING *`,
+                [row.id, made, message ? String(message).slice(0, 500) : null, store.iso(), p.by, p.via],
             );
         });
     }
 
-    async function decide(taskId, id, { decision, message = null } = {}) {
+    async function decide(taskId, id, { decision, message = null, decidedBy = null, decidedVia = 'task' } = {}) {
         const row = await get(taskId, id);
         if (!row) return null;
-        return await settle(row.id, decision, message);
+        return await settle(row.id, decision, message, { by: decidedBy, via: decidedVia });
     }
 
-    /** The phone's inbox is not under a task: the person's own approval, found by its id. */
-    async function decideAny(subject, id, { decision, message = null } = {}) {
+    /** The phone's inbox is not under a task: the person's own approval, found by its id. The subject the lookup
+     *  verified is the decider of record; a caller may name its surface (the API) but not another person. */
+    async function decideAny(subject, id, { decision, message = null, decidedVia = 'inbox' } = {}) {
         const row = await db.maybe(
             'SELECT a.* FROM codes_approvals a JOIN run_tasks t ON t.id = a.task_id WHERE a.id = $1 AND t.subject = $2',
             [String(id || ''), subject],
         );
         if (!row) return null;
-        return await settle(row.id, decision, message);
+        return await settle(row.id, decision, message, { by: subject, via: decidedVia });
     }
 
-    /** The conductor stopped: anything still waiting is denied with that reason, so the tool it asked about is answered. */
-    async function stop(taskId) {
-        return await db.exec(
-            `UPDATE codes_approvals SET decision = 'deny', message = $2, decided_at = $3::timestamptz
+    /** The conductor stopped: anything still waiting is denied with that reason, so the tool it asked about is answered.
+     *  `exec` lets a caller settle inside its own transaction (stopTask), so the stop and the settle commit together. */
+    async function stop(taskId, exec = db) {
+        return await exec.exec(
+            `UPDATE codes_approvals SET decision = 'deny', message = $2, decided_at = $3::timestamptz, decided_by = 'conductor', decided_via = 'stop'
               WHERE task_id = $1 AND decision IS NULL`,
             [taskId, 'the conductor was stopped', store.iso()],
         );
@@ -182,6 +210,8 @@ function createApprovals({ store, config = {}, log = console, notify = null, use
             summary: row.summary || null,
             decision: row.decision || null,
             message: row.message || null,
+            ...(row.decided_by ? { decided_by: row.decided_by } : {}),
+            ...(row.decided_via ? { decided_via: row.decided_via } : {}),
             created_at: iso(row.created_at),
             decided_at: iso(row.decided_at),
             ...(row.prompt ? { task_prompt: String(row.prompt).slice(0, 300) } : {}),

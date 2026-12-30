@@ -34,7 +34,7 @@ const express = require('express');
 const { serviceAuth, capabilities, http, validate } = require('openvibe-contracts');
 const { asyncRouter } = require('./router');
 const { parseArgs } = require('../../harness/job');
-const { createRunTasks, TERMINAL } = require('../domain/run-tasks');
+const { createRunTasks } = require('../domain/run-tasks');
 const { createAgentsRunView } = require('../domain/agents-run');
 const { createTaskEvents } = require('./task-events');
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
@@ -584,18 +584,29 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         }
         // A pull request at the end, as the composer promises (12-11: the page's messenger starts tasks here, and Codex's
         // Run test on ov-node-01 made its change and left it uncommitted twice); a caller that says push: false keeps it.
-        const jobInput = (repo, prompt) => JSON.stringify({ repo, prompt, permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}),
+        const jobInput = (repo, prompt, briefText = null) => JSON.stringify({ repo, prompt, ...(briefText ? { brief_text: briefText } : {}), permission: 'edit', ...(who && who.agent ? { agent: who.agent } : {}), ...(who && who.model ? { model: who.model } : {}),
             ...(b.push === false ? {} : { push: { pull_request: b.pull_request !== false } }) });
         let firstRow = null;
+        const notStarted = [];
         try {
             if (targets && targets.length > 1) {
                 // One request across several projects: a task for each, each told what the others are, like the site.
                 const names = targets.map((x) => x.repository.replace(/^OpenVibers\//, ''));
                 for (const [i, x] of targets.entries()) {
                     const note = `\n\n(This request spans ${names.join(', ')}. This task is the ${names[i]} part; the others are separate tasks. Change only what this repository needs, and keep the names and behaviour consistent with the other parts.)`;
-                    const each = { ...parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000))),
+                    // The span note is Codes' own text: the person's words travel beside it for the skills brief.
+                    const each = { ...parseArgs(jobInput(x.url, `${text}${note}`.slice(0, 16000), text)),
                         ...(args.plan ? { plan: args.plan, plan_source: args.plan_source, preset: args.preset, model_fallbacks: args.model_fallbacks } : {}) };
-                    const row = await taskStore.start({ subject: p.subject, project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                    let row;
+                    try {
+                        row = await taskStore.start({ subject: p.subject, project, args: each, attachmentIds: i === 0 ? ids : [], pin, mode: 'openvibe' });
+                    } catch (e) {
+                        // The day's free minutes on shared nodes ran out part way (plan new 269): the parts that started
+                        // run, so the answer names them and lists the rest with why, never a refusal over a running task.
+                        if (!firstRow || !e || e.code !== 'codes.free_minutes_used') throw e;
+                        notStarted.push(...targets.slice(i).map((y) => ({ repository: y.repository, code: e.code, detail: String(e.message).slice(0, 300) })));
+                        break;
+                    }
                     if (!firstRow) firstRow = row;
                 }
             } else {
@@ -610,7 +621,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
             await db.query('UPDATE run_tasks SET made_repo = $2::jsonb WHERE id = $1', [firstRow.id, JSON.stringify({ full_name: String(madeRepo.full_name).slice(0, 164), url: String(madeRepo.html_url).slice(0, 500) })])
                 .catch((e) => log.warn(`[Codes] task ${firstRow.id}: the made repository was not kept: ${String((e && e.message) || e).slice(0, 160)}`));
         }
-        return res.status(201).json({ id: firstRow.id, url: `${config.baseUrl}/tasks/${firstRow.id}`, ...(madeRepo ? { repository: { full_name: madeRepo.full_name, html_url: madeRepo.html_url, private: madeRepo.private } } : {}) });
+        return res.status(201).json({ id: firstRow.id, url: `${config.baseUrl}/tasks/${firstRow.id}`, ...(madeRepo ? { repository: { full_name: madeRepo.full_name, html_url: madeRepo.html_url, private: madeRepo.private } } : {}),
+            ...(notStarted.length ? { not_started: notStarted } : {}) });
     }
 
     r.post('/tasks', guardAny('codes.task.start'), actorLimits.budget('codes.task.start'), json, async (req, res) => {
@@ -953,6 +965,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
         const out = await taskStore.stopTask(row);
         if (out.error) return problem(req, res, 409, 'codes.task_conflict', out.error);
+        if (out.pending) return res.status(202).json({ id: row.id, ref: `codes:${row.id}`, status: out.row.state });
         log.info(`[Codes] task ${row.id} stopped through the Run API by ${req.principal.via || req.principal.subject}`);
         return res.json({ id: row.id, ref: `codes:${row.id}`, status: 'stopped' });
     });
@@ -1109,21 +1122,21 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
         const out = await taskStore.stopTask(row);
         if (out.error) return problem(req, res, 409, 'codes.task_conflict', out.error);
+        if (out.pending) {
+            const task = req.principal.owner ? { id: row.id, state: out.row.state } : await timeline(out.row);
+            return res.status(202).json({ ...task, pending: true });
+        }
         log.info(`[Codes] task ${row.id} stopped by ${req.principal.via || req.principal.subject}`);
         if (req.principal.owner) return res.json({ ok: true });
         return res.json(await timeline(out.row));
     });
 
     r.post('/tasks/:id/cancel', guard('codes.task.cancel'), actorLimits.budget('codes.task.start'), async (req, res) => {
-        let row = await mine(req);
+        const row = await mine(req);
         if (!row) return problem(req, res, 404, 'codes.task_not_found', 'no such task of this service for this person');
         // A benchmark task cancelled cancels its matrix: the cells still waiting never take its slot (plan 276).
         await taskStore.withdrawBench(row);
-        if (row.job_id && !TERMINAL.has(row.state)) {
-            try { await run.cancel(row.job_id, taskStore.who(row)); } catch (e) { log.warn(`[Codes] cancel ${row.id}: ${e.message}`); }
-            row = await taskStore.refresh(row, { force: true });
-        }
-        return res.json(taskStore.present(row));
+        return res.json(taskStore.present(await taskStore.cancelTask(row)));
     });
 
     return r;

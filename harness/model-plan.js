@@ -64,7 +64,7 @@ function projectCheck(kind, cwd) {
 }
 
 /** A plan uses only the OpenVibe.AI harness, which already supplies provider routing and receipts. */
-async function runModelPlan({ plan, task, harness, cwd, diff, say, compact, permission = 'edit', sandboxed = false, check = projectCheck }) {
+async function runModelPlan({ plan, task, briefBlock = '', harness, cwd, diff, say, compact, permission = 'edit', sandboxed = false, check = projectCheck }) {
     const emit = (line) => say(line);
     const done = await executePlan(plan, {
         task,
@@ -76,8 +76,11 @@ async function runModelPlan({ plan, task, harness, cwd, diff, say, compact, perm
         },
         invoke: async ({ role, phase, model, effort, budget, prompt }) => {
             const started = Date.now();
+            // The skills brief rides build/repair steps only, matched once against the person's original text by
+            // the caller; review/verify steps and the runner itself never re-apply it (skills: false).
+            const stepPrompt = briefBlock && (phase === 'build' || phase === 'repair') ? `${prompt}\n\n${briefBlock}` : prompt;
             const run = harness.run({
-                prompt, task: phase === 'build' || phase === 'repair' ? 'edit' : 'review', agent: 'openvibe-ai',
+                prompt: stepPrompt, skills: false, task: phase === 'build' || phase === 'repair' ? 'edit' : 'review', agent: 'openvibe-ai',
                 model: model === 'auto' ? 'openvibe/auto' : model, effort, cwd,
                 permission: phase === 'build' || phase === 'repair' ? permission : 'read', handoff: false, maxAttempts: 1,
                 sandboxed, ...(budget?.minutes ? { timeoutMs: budget.minutes * 60000 } : {}),

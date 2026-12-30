@@ -102,7 +102,8 @@ async function mount(enabled) {
         },
         async read() { throw new Error('not used'); }, async cancel(id) {
             if (hooks.cancelFault) throw Object.assign(new Error(`Run answered ${hooks.cancelFault}`), { status: hooks.cancelFault });
-            cancels.push(id); return { state: 'cancelled' };
+            // Run's reply is the job document: only a reply naming this job confirms its cancel.
+            cancels.push(id); return { id, state: 'cancelled' };
         }, async streamUrl() { throw new Error('not used'); },
     };
     const t = await boot({ run, github: gh.github, env: { CODES_EVENTS_SECRET: SECRET, ...(enabled ? { CODES_PR_FOLLOW_ENABLED: '1' } : {}) } });

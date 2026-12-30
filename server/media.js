@@ -22,6 +22,11 @@
  * and body), an answer cut off, or a success that is not JSON is Media being busy, not a missing picture: no more
  * lookups until its Retry-After has passed, and the picture stays on its line marked `busy` with `retry_after` (no URL)
  * instead of being dropped. A 404 or 410 still drops it.
+ *
+ * One object Media is not ready with yet (a 409, 423 or 425: an upload not finished, still being checked) is not
+ * missing either, and holds back no other picture: it alone waits its Retry-After. So does a 200 whose answer is no
+ * usable signed URL (no URL, not https, with a user name, already expired) or is larger than one (META_MAX_BYTES).
+ * Another refusal (400, 403, a 401 again with a new token) is left out: there is nothing to wait for.
  */
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
 
@@ -31,6 +36,8 @@ const SCOPE = 'media.object.upload media.object.read';
 const KEEP_MAX = 5000;        // signed URLs kept at once
 const BUSY_DEFAULT_S = 5;     // Media busy without a Retry-After
 const BUSY_MAX_S = 60;
+const META_MAX_BYTES = 64 * 1024;   // a download answer is a small JSON object; more than this is not one
+const NOT_READY = new Set([409, 423, 425]);   // this object, not yet: ask again after its wait
 
 /** Media's own wait, from its Retry-After header or problem body, 1 to 60 seconds. */
 function retryAfterOf(res, json) {
@@ -40,11 +47,33 @@ function retryAfterOf(res, json) {
     return Math.min(BUSY_MAX_S, Math.max(1, Math.ceil(s)));
 }
 
-function busyError(retryAfter, message) {
+/** Not there yet, never missing. `gate` is Media itself busy (every lookup waits); without it, only this object. */
+function busyError(retryAfter, message, gate = true) {
     const err = new Error(message || 'Media is busy');
     err.busy = true;
-    err.retryAfter = retryAfter;
+    err.gate = !!gate;
+    err.retryAfter = Math.min(BUSY_MAX_S, Math.max(1, Math.ceil(Number(retryAfter) || BUSY_DEFAULT_S)));
     return err;
+}
+
+/** The answer's text, at most `max` bytes: null when it is larger (the rest is not read). */
+async function readCapped(res, max) {
+    const body = res && res.body;
+    if (!body || typeof body.getReader !== 'function') {
+        const text = String(await res.text());
+        return Buffer.byteLength(text) > max ? null : text;
+    }
+    const reader = body.getReader();
+    const parts = [];
+    let size = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > max) { reader.cancel().catch(() => {}); return null; }
+        parts.push(Buffer.from(value));
+    }
+    return Buffer.concat(parts).toString('utf8');
 }
 
 function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens = null, now = Date.now, timeoutMs = 30000 } = {}) {
@@ -53,6 +82,8 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
     const url = String(media.url || '').replace(/\/+$/, '');
     const app = String(media.app || 'codes').trim() || 'codes';
     const ttl = Math.min(3600, Math.max(60, Number(media.ttl) || DEFAULT_TTL));
+    // A signed URL is https, or http only when Media itself is (a development Media on this machine).
+    const schemes = /^http:/i.test(url) ? ['https:', 'http:'] : ['https:'];
     const base = () => `${url}/api/v2/${encodeURIComponent(app)}/objects`;
     const auth = tokens || (oauth.clientSecret && config.networkInternalUrl
         ? createServiceTokenClient({ tokenUrl: `${config.networkInternalUrl}/oauth/token`, clientId: oauth.clientId, clientSecret: oauth.clientSecret, audience: 'openvibe.media', scope: SCOPE, fetch: fetchImpl })
@@ -86,19 +117,21 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
         try {
             res = await Promise.race([fetchImpl(apiUrl, { method, headers, body: body == null ? undefined : JSON.stringify(body), signal: ctrl.signal }), late]);
             if (res.status === 401 && auth.invalidate) auth.invalidate();
-            text = await Promise.race([res.text(), late]);
+            text = await Promise.race([readCapped(res, META_MAX_BYTES), late]);
         } catch (e) {
             throw busyError(BUSY_DEFAULT_S, `Media did not answer: ${String(e && e.message).slice(0, 120)}`);
         } finally {
             clearTimeout(timer);
         }
+        if (text === null) throw busyError(BUSY_DEFAULT_S, `Media answered HTTP ${res.status} with more than ${META_MAX_BYTES} bytes`);
         let json = null;
         try { json = text ? JSON.parse(text) : null; } catch { json = null; }
         if (!res.ok) {
             const err = new Error(`Media answered HTTP ${res.status}`);
             err.status = res.status;
             err.body = json || text.slice(0, 200);
-            if (res.status === 429 || res.status >= 500) { err.busy = true; err.retryAfter = retryAfterOf(res, json); }
+            if (res.status === 429 || res.status === 408 || res.status >= 500) { err.busy = true; err.gate = true; err.retryAfter = retryAfterOf(res, json); }
+            else if (NOT_READY.has(res.status)) { err.busy = true; err.gate = false; err.retryAfter = retryAfterOf(res, json); }
             throw err;
         }
         // A success whose body is not JSON (a proxy's page, a cut answer) says nothing about the object: busy, not gone.
@@ -127,7 +160,21 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
     // first. A URL is handed out only while half its life is left, so a picture the page loads lazily still opens.
     const kept = new Map();
     const asking = new Map();   // the same key → the call in flight
+    const waits = new Map();    // the same key → when this object alone may be asked again (not ready, no usable URL)
     let busyUntil = 0;
+
+    /** A download answer Codes may hand out: a usable URL that has not expired, else null. */
+    function usable(r) {
+        if (!r || typeof r !== 'object' || Array.isArray(r) || typeof r.url !== 'string' || !r.url) return null;
+        let u;
+        try { u = new URL(r.url); } catch { return null; }
+        if (!schemes.includes(u.protocol) || u.username || u.password) return null;
+        if (r.expires_at != null) {
+            const ends = Date.parse(r.expires_at);
+            if (!Number.isFinite(ends) || ends <= now()) return null;
+        }
+        return { url: u.href, expires_at: r.expires_at == null ? null : String(r.expires_at) };
+    }
 
     function keep(key, r) {
         const at = now();
@@ -147,7 +194,10 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
         if (hit && hit.until > now()) return { url: hit.url, expires_at: hit.expires_at };
         if (hit) kept.delete(key);
         if (asking.has(key)) return await asking.get(key);
-        if (busyUntil > now()) throw busyError(Math.ceil((busyUntil - now()) / 1000));
+        if (busyUntil > now()) throw busyError((busyUntil - now()) / 1000);
+        const wait = waits.get(key);
+        if (wait && wait > now()) throw busyError((wait - now()) / 1000, 'Media is not ready with this picture', false);
+        if (wait) waits.delete(key);
         const ask = (async () => {
             try {
                 const download = `${base()}/${encodeURIComponent(id)}/download?ttl=${ttl}`;
@@ -159,11 +209,17 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
                     if (!(e && e.status === 401 && auth.invalidate)) throw e;
                     r = await call('GET', download, subject, null, true);
                 }
-                if (!r || !r.url) return null;
-                keep(key, r);
-                return { url: r.url, expires_at: r.expires_at || null };
+                const ok = usable(r);
+                if (!ok) throw busyError(BUSY_DEFAULT_S, 'Media answered without a usable signed URL', false);
+                keep(key, ok);
+                return ok;
             } catch (e) {
-                if (e && e.busy) busyUntil = Math.max(busyUntil, now() + e.retryAfter * 1000);
+                if (e && e.busy && e.gate !== false) busyUntil = Math.max(busyUntil, now() + e.retryAfter * 1000);
+                else if (e && e.busy) {
+                    waits.delete(key);
+                    waits.set(key, now() + e.retryAfter * 1000);
+                    while (waits.size > KEEP_MAX) waits.delete(waits.keys().next().value);
+                }
                 throw e;
             } finally {
                 asking.delete(key);
@@ -206,7 +262,10 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
         return out;
     }
 
-    /** A list of attachments whose objects become signed URLs: { url, … }. */
+    /**
+     * A list of attachments whose objects become signed URLs: { url, … }. A status a stored line carried is never
+     * passed on: only this answer marks a picture busy.
+     */
     async function signAttachments(list, subject) {
         const arr = Array.isArray(list) ? list : [];
         if (!arr.length || !configured()) return arr;
@@ -214,12 +273,13 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
         for (const a of arr) {
             if (!a || typeof a !== 'object') continue;
             if (!a.media || a.url) { out.push(a); continue; }
+            const { busy: _busy, retry_after: _retry, ...rest } = a;
             try {
                 const s = await signed(a.media, subject);
-                if (s && s.url) out.push(Object.assign({}, a, { url: s.url }));
+                if (s && s.url) out.push({ ...rest, url: s.url });
             } catch (e) {
                 // Busy is not missing: the picture stays, with no URL yet and when to ask again.
-                if (e && e.busy) { out.push(Object.assign({}, a, { url: '', busy: true, retry_after: e.retryAfter })); continue; }
+                if (e && e.busy) { out.push({ ...rest, url: '', busy: true, retry_after: e.retryAfter }); continue; }
                 warn(`[Codes] a picture could not be signed: ${String(e && e.message).slice(0, 160)}`);
             }
         }
@@ -229,4 +289,4 @@ function createMedia({ config, fetchImpl = globalThis.fetch, log = null, tokens 
     return { configured, put, signed, bytes, remove, uploadAttachments, signAttachments, apiBase: base };
 }
 
-module.exports = { createMedia, DEFAULT_TTL, MAX_BYTES, KEEP_MAX };
+module.exports = { createMedia, DEFAULT_TTL, MAX_BYTES, KEEP_MAX, META_MAX_BYTES };

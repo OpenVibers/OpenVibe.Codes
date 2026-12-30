@@ -201,6 +201,9 @@ async function createApp(opts = {}) {
     // GitHub issues as tasks (plan §AD.6 (2)): a watched repository's labeled issues; started by server/index.js.
     ctx.issueTickets = require('./domain/issue-tickets').createIssueTickets({ store, tasks, config, log });
     tasks.attachBindings(ctx.prBindings);
+    // Stopping a task settles its waiting tool approvals (AL1 provenance): every stop entry point funnels
+    // through stopTask, which can only deny them through the approvals module wired here.
+    if (typeof tasks.attachApprovals === 'function') tasks.attachApprovals(ctx.approvals);
     // Race mode (compare-arena-ecosystem.md §5): one task, two harnesses, one budget, the tests first and the merge
     // later. Its sides are ordinary tasks, so tasks tells it when a side ended; its check jobs are its own rows.
     ctx.races = opts.races || createRaces({
@@ -393,7 +396,7 @@ async function createApp(opts = {}) {
     {
         ctx.workbenchMedia = require('./media').createMedia({ config, log });
         ctx.staff = require('./domain/staff').createStaff({ config });
-        ctx.workbench = require('./domain/workbench').createWorkbench({ store, media: ctx.workbenchMedia, repositoryOf: require('./domain/site-repositories').repositoryOf, log });
+        ctx.workbench = require('./domain/workbench').createWorkbench({ store, media: ctx.workbenchMedia, repositoryOf: require('./domain/site-repositories').repositoryOf, files: require('./domain/workbench-files').createWorkbenchFiles({ git: ctx.forge, log }), staffOf: async (s) => { const p = await ctx.staff.of(s); return p && p.can('staff.console.access') ? p : null; }, staffAll: async () => (await ctx.staff.all()).filter((p) => p.can('staff.console.access')), log });
         ctx.workbenchRoutes = require('./http/workbench').createWorkbenchRoutes({ config, sso, staff: ctx.staff, workbench: ctx.workbench, shell: (...a) => ctx.chatShell(...a), log });
     }
     app.use('/api/v1', ctx.workbenchRoutes.api);
