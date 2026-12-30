@@ -632,8 +632,8 @@ ${!race && mine ? raceForm(row) : ''}`;
         if (!sameOrigin(req)) return res.status(403).type('text/plain').send('Cross-site form posts are refused.\n');
         const row = await own(req, req.params.id);
         if (!row) return res.status(404).type('text/plain').send('No such task of yours.\n');
-        // The running attempt stops: the outcome is "stopped" and nothing carries it on.
-        try { await taskStore.stopTask(row); } catch (e) { log.warn(`[Codes] cancel ${row.id}: ${e.message}`); }
+        const out = await taskStore.stopTask(row);
+        if (out.error) return res.status(409).type('text/plain').send(out.error);
         return res.redirect(303, `/run/tasks/${row.id}`);
     });
 

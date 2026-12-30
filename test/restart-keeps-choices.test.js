@@ -34,10 +34,11 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P3';
     const registered = [];
     const unreadable = new Set();   // run tokens whose spend AI cannot answer for (503)
     const unreadableOnce = new Set();   // run tokens whose spend AI answers 503 for once, then answers again
+    const whileRead = new Map();   // run token -> what happens elsewhere while AI is reading its spend (once)
     const ai = http.createServer((req, res) => {
         const chunks = [];
         req.on('data', (c) => chunks.push(c));
-        req.on('end', () => {
+        req.on('end', async () => {
             const send = (status, doc) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(doc)); };
             if (req.url.startsWith('/api/v1/credentials')) return send(404, { detail: 'no key for this provider' });
             const jti = decodeURIComponent(req.url.split('/').pop());
@@ -47,6 +48,8 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P3';
                 registered.push({ jti, body });
                 return send(200, { jti, ...body });
             }
+            const meanwhile = req.method === 'GET' && whileRead.get(jti);
+            if (meanwhile) { whileRead.delete(jti); await meanwhile(); }
             if (unreadable.has(jti)) return send(503, { detail: 'AI is restarting too' });
             if (unreadableOnce.delete(jti)) return send(503, { detail: 'AI is restarting too' });
             const row = budgets.get(jti) || { budget_usd: null, budget_tokens: null, spent_usd: 0, spent_tokens: 0 };
@@ -66,7 +69,8 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P3';
             return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z3${String(counter).padStart(2, '0')}`, state: 'queued' };
         },
         async read(jobId) { return { id: jobId, state: 'running' }; },
-        async cancel() { return { state: 'cancelled' }; },
+        // Run answers a cancel with the job document: only a reply naming this job confirms its cancel.
+        async cancel(id) { return { id, state: 'cancelled' }; },
         async streamUrl() { throw new Error('no stream in this test'); },
     };
     // No key of the person's own and no plan: every attempt runs on a run token, so its budget is visible.
@@ -257,6 +261,25 @@ const PROJECT = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P3';
             const held = submits.length === jobsBefore && after.outcome === 'unfinished' && /could not be read/.test(after.outcome_note || '') && notices.length === noticesBefore + 1 && attempts.length === 1;
             assert.ok(carried || held, `told one thing and doing another: ${seen}`);
             if (carried) assert.strictEqual(Number(attempts[1].budget_usd), 0.4, `carried on with what was left: ${seen}`);
+        });
+
+        await check('a Stop accepted while the lost job\'s spend is read is not overwritten by the hold', async () => {
+            const row = await startTask({ agent: 'codex', model: 'gpt-5-codex', limits: { usd: 0.5 } });
+            await running(row.id);
+            const first = lastToken();
+            unreadable.add(first.jti);
+            // The owner's Stop is accepted by Run (the other process) between afterEnd's read of the task and the hold.
+            whileRead.set(first.jti, () => db.exec('UPDATE run_tasks SET stop_job_id = job_id WHERE id = $1', [row.id]));
+            const noticesBefore = notices.length;
+            const jobsBefore = submits.length;
+            await workerRestarted(B, row.id);
+            await B.afterEnd(row.id);
+            assert.ok(!whileRead.has(first.jti), 'the spend was read');
+            const after = await rowOf(row.id);
+            assert.strictEqual(submits.length, jobsBefore, 'no job after an accepted Stop');
+            assert.strictEqual(after.outcome, null, `the hold did not overwrite the Stop: ${after.outcome_note}`);
+            assert.strictEqual(notices.length, noticesBefore, 'nobody is told to continue a task they stopped');
+            assert.strictEqual((await attemptsOf(row.id)).length, 1);
         });
 
         await check('a worker failure that comes after Stop starts nothing', async () => {

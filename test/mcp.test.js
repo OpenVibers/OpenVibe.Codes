@@ -69,11 +69,12 @@ async function fakeGitHub() {
 (async () => {
     const calls = [];
     let counter = 0;
+    let cancelState = 'cancelled';
     const run = {
         enabled: true,
         async submit(o) { counter++; const id = `job_01J8Z3Q4R5S6T7V8W9X0Y1Z2L${String(counter).padStart(2, '0')}`; calls.push(['submit', o]); return { id, state: 'queued' }; },
         async read(jobId) { return { id: jobId, state: 'running' }; },
-        async cancel() { return { state: 'cancelled' }; },
+        async cancel(id) { return { id, state: cancelState }; },
         async streamUrl() { throw new Error('no stream in this test'); },
     };
     const t = await boot({ run });
@@ -176,6 +177,10 @@ async function fakeGitHub() {
 
         await check('codes_task_stop: a running sub-task stops', async () => {
             const started = await mcp.call('codes_task_start', { prompt: 'a second piece', repo, agent: 'opencode' });
+            cancelState = 'running';
+            const pending = await mcp.call('codes_task_stop', { id: started.id });
+            cancelState = 'cancelled';
+            assert.deepStrictEqual(pending, { id: started.id, state: 'running', outcome: null, pending: true });
             const out = await mcp.call('codes_task_stop', { id: started.id });
             assert.strictEqual(out.id, started.id);
             assert.strictEqual(out.outcome, 'stopped');
