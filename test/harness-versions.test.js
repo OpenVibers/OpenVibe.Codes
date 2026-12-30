@@ -243,7 +243,14 @@ function fakeProc(root, { exe, cwd, cmdline, environ }) {
         await new Promise((resolve) => parent.stdout.once('end', resolve));
         const zombie = said.trim();
         try {
-            const stat = fs.readFileSync(`/proc/${zombie}/stat`, 'utf8');
+            // The pipe ends when `true` closes its files, a step before the kernel marks it a zombie: until then it reads
+            // R (memory already gone). So read again, a turn of the event loop at a time and no timer, until it is Z.
+            const stateOf = (s) => s.slice(s.lastIndexOf(')') + 2)[0];
+            let stat = fs.readFileSync(`/proc/${zombie}/stat`, 'utf8');
+            for (let turn = 0; stateOf(stat) !== 'Z' && turn < 10000; turn++) {
+                await new Promise((resolve) => setImmediate(resolve));
+                stat = fs.readFileSync(`/proc/${zombie}/stat`, 'utf8');
+            }
             assert.equal(stat.slice(stat.lastIndexOf(')') + 2)[0], 'Z', `the test needs a zombie: ${stat}`);
             assert.throws(() => fs.readFileSync(`/proc/${zombie}/environ`), { code: 'EACCES' }, '/proc gives a zombie\'s environ to root');
             // The real /proc entry of the zombie only, so nothing else running on the machine decides.
