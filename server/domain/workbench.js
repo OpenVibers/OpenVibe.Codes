@@ -10,6 +10,7 @@
  */
 const crypto = require('crypto');
 const { createWorkbenchSend } = require('./workbench-send');
+const { createWorkbenchLive } = require('./workbench-live');
 const { bare } = require('./bare-picture');
 
 const ID = /^nt_[0-9a-z]{8,40}$/, PICTURE = /^pic_[0-9a-zA-Z-]{8,60}$/, LEAVING_MS = 5 * 60000;
@@ -365,7 +366,9 @@ function createWorkbench({ store, media, repositoryOf = () => null, files = null
     }
 
     const send = createWorkbenchSend({ store, found, logged, noteOf: withFound, mayChange, words, now, comment, allowedNow: async (subject) => (subject ? await staffOf(subject) : null), staffNow: async () => (await staffAll()).map((s) => ({ subject: s.subject, since: s.since || null })) });
-    return { save, list, filters, read, same, comment, setStatus, remove, addPicture, removePicture, picture, sweep, locate, locateDue, send };
+    // The live link (workbench-live.js): a tab an agent joins, beside the note the job runs for.
+    const live = createWorkbenchLive({ store, found, logged, mayChange, clean, plain, line, words, holds: send.holds, staffOf, agents: send.AGENTS, now });
+    return { save, list, filters, read, same, comment, setStatus, remove, addPicture, removePicture, picture, sweep, locate, locateDue, send, live };
 }
 
 /** The guess at the files as it is shown: what was found, or why nothing was. */

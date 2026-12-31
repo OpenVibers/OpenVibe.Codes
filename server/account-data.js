@@ -198,6 +198,7 @@ function create({ db, log = console }) {
             if (await exists(t, 'workbench_notes')) {
                 await t.exec('UPDATE workbench_notes SET asked_by = NULL WHERE asked_by = ANY($1::text[])', [subjects]);
                 await t.exec("UPDATE workbench_direct SET set_by = 'a deleted account' WHERE set_by = ANY($1::text[])", [subjects]);
+                if (await exists(t, 'workbench_settings')) await t.exec("UPDATE workbench_settings SET set_by = 'a deleted account' WHERE set_by = ANY($1::text[])", [subjects]);
                 await t.exec("UPDATE workbench_notes SET approved_by = NULL, approved_rev = NULL, approved_at = NULL, status = CASE WHEN status = 'sent' THEN 'waiting' ELSE status END WHERE approved_by = ANY($1::text[])", [subjects]);
             }
             const rows = await t.many('SELECT id FROM run_tasks WHERE subject = ANY($1::text[])', [subjects]);

@@ -252,7 +252,7 @@ function createWorkbenchSend({ store, found, logged, mayChange, words, now = Dat
         return p.media_id;
     }
 
-    return { ask, approve, takeBack, changed, people, setDirect, claim, report, claimed, direct, version, prune, AGENTS };
+    return { ask, approve, takeBack, changed, people, setDirect, claim, report, claimed, direct, version, prune, holds, AGENTS };
 }
 
 module.exports = { createWorkbenchSend, AGENTS, CLAIM_MS, WORK_MS };

@@ -80,6 +80,8 @@ async function start() {
     if (!config.drill) every('codes-workbench-pictures', 60_000, () => ctx.workbench.sweep());
     // and the files a note's marks come from, where Git could not say when the note was saved.
     if (!config.drill) every('codes-workbench-files', 60_000, () => ctx.workbench.locateDue());
+    // and a live link whose tab went quiet, whose person lost the role, or that the switch no longer allows.
+    if (!config.drill) every('codes-workbench-live', 5_000, () => ctx.workbench.live.sweep());
 
     createLifecycle({ server, ctx });
     return { server, ctx };

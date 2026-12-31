@@ -481,6 +481,7 @@ async function createApp(opts = {}) {
         log.error('[Codes]', err && err.message ? err.message.slice(0, 300) : err);
         if (res.headersSent) return;
         res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+        if (req.path.startsWith('/api/') && err && err.type === 'entity.too.large') return contracts.http.sendProblem(res, 413, 'too_big', { detail: 'that was too large', ctx: req.ov });
         if (req.path.startsWith('/api/')) return contracts.http.sendProblem(res, 500, 'internal.error', { detail: 'Internal error', ctx: req.ov });
         if (err && err.type === 'entity.too.large') return res.status(413).type('text/plain').send('That form was too large.');
         res.status(500).type('text/plain').send('Something went wrong on our side. Try again in a moment.');
