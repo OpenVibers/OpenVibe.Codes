@@ -149,7 +149,7 @@ function renderPage(o) {
 ${appIcon.headTags({ site: 'codes' })}
 <link rel="stylesheet" href="${asset('css/codes.css')}">
 ${(o.css || []).map((rel) => `<link rel="stylesheet" href="${esc(asset(rel))}">`).join('\n')}
-${(o.styles || []).map((name) => `<link rel="stylesheet" href="${esc(ovServe.url(name))}">`).join('\n')}
+${(o.styles || []).map((name) => `<link${name === 'ov-composer.css' ? ' id="ovc-styles"' : ''} rel="stylesheet" href="${esc(ovServe.url(name))}">`).join('\n')}
 ${render(scripts)}
 <meta name="ov-boost" content="codes@${esc(RELEASE)}">
 <script src="${ovServe.url('boost.js')}" data-main="#main" defer></script>
