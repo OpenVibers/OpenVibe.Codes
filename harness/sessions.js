@@ -14,6 +14,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { randomUUID } = require('crypto');
 
 function homeDir(env = process.env) {
     if (env.OPENVIBE_CODES_HOME) return path.resolve(env.OPENVIBE_CODES_HOME);
@@ -25,7 +26,20 @@ function createStore({ env = process.env } = {}) {
     const root = homeDir(env);
     const dir = (name) => { const d = path.join(root, name); fs.mkdirSync(d, { recursive: true, mode: 0o700 }); return d; };
     const safe = (id) => String(id).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 120);
-    const write = (file, text) => fs.writeFileSync(file, text, { mode: 0o600 });
+    const write = (file, text) => {
+        // Replace only after the new snapshot is complete; failed writes keep the previous conversation/summary.
+        // Same-filesystem temporary/rename pattern: pingdotgg/t3code (MIT), 47e24f6cc2fc9a45a44f71ce0fc5bfd5abb01ceb.
+        const temporary = `${file}.${randomUUID()}.tmp`;
+        const fd = fs.openSync(temporary, 'wx', 0o600);
+        try {
+            try { fs.writeFileSync(fd, text); }
+            finally { fs.closeSync(fd); }
+            fs.renameSync(temporary, file);
+        } finally {
+            try { fs.unlinkSync(temporary); }
+            catch (err) { if (err.code !== 'ENOENT') throw err; }
+        }
+    };
 
     return {
         root,

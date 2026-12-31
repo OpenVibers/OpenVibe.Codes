@@ -761,7 +761,18 @@ function apiAgent(spec) {
                                     why = `HTTP ${res.status}`;
                                     await res.text().catch(() => null);
                                 } else if (res) {
-                                    body = await res.json().catch(() => null);
+                                    try { body = await res.json(); }
+                                    catch (err) {
+                                        body = null;
+                                        // Headers can arrive before the connection breaks. No output or tool has
+                                        // escaped this buffered turn, so a body transport failure uses the same
+                                        // bounded retry as fetch. Invalid JSON and HTTP refusals stay terminal.
+                                        if (res.ok && !(err instanceof SyntaxError)) {
+                                            if (cancelled || attempt >= retriesFor(null)) throw err;
+                                            wait = retryWait(attempt, null, retryBase);
+                                            why = err.message;
+                                        }
+                                    }
                                 }
                             }
                             if (wait == null) break;
@@ -794,9 +805,18 @@ function apiAgent(spec) {
                         u.cacheRead += +(usage.prompt_cache_hit_tokens || (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens)) || 0;
                         if (cancelled) break;
                         const msg = body.choices[0].message || {};
-                        messages.push({ role: 'assistant', content: msg.content || '', ...(msg.tool_calls ? { tool_calls: msg.tool_calls } : {}) });
                         const text = typeof msg.content === 'string' && msg.content.trim() ? msg.content : '';
                         if (text) yield ev.text(text, answerModel());
+                        const finishReason = body.choices[0].finish_reason;
+                        if (finishReason === 'length' || finishReason === 'content_filter') {
+                            // Keep partial prose visible, but never execute or save incomplete tool calls.
+                            // Their JSON can be valid even when the provider stopped generating the content.
+                            if (text) messages.push({ role: 'assistant', content: text });
+                            failure = `${spec.name} returned an incomplete answer (finish_reason: ${finishReason})`;
+                            yield ev.error(failure);
+                            break;
+                        }
+                        messages.push({ role: 'assistant', content: msg.content || '', ...(msg.tool_calls ? { tool_calls: msg.tool_calls } : {}) });
                         const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
                         if (!calls.length) {
                             // Earlier tool turns may have prose, but none can supply the answer
