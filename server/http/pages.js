@@ -8,7 +8,7 @@
  *
  * What is shown is read, never restated: the catalog is server/data/harness-offers.json as validated at boot, the
  * repositories are the pinned openvibe-contracts service manifests, and the community documents render this
- * repository's Markdown files as they are. The developer console that used to live here (projects, apps, docs,
+ * repository's Markdown files with approved display casing, keeping code and URLs literal. The developer console that used to live here (projects, apps, docs,
  * tools, releases) is OpenVibe.Services' since 2026-10-08; http/moved.js redirects its addresses there.
  */
 const fs = require('fs');
@@ -25,7 +25,8 @@ const { html, raw, table, notice } = require('../render/html');
 const kit = require('openvibe-shared/kit');
 const ACP_AGENTS = require('../../harness/acp-agents.json').agents;
 const { send } = require('../render/layout');
-const { markdown } = require('../render/markdown');
+const { explanatoryMarkdown } = require('../render/markdown');
+const { prose } = require('openvibe-shared/link-names');
 const placement = require('../domain/harness-placement');
 const { parseArgs } = require('../../harness/job');
 const home = require('./home');
@@ -38,7 +39,7 @@ const { version: VERSION } = require('../../package.json');
 const INSTALL = `npm install -g https://codeload.github.com/OpenVibers/OpenVibe.Codes/tar.gz/refs/tags/v${VERSION}`;
 
 /**
- * Community documents: Markdown in this repository (the same files GitHub shows), rendered as they are. A document
+ * Community documents: Markdown in this repository (the same files GitHub shows), rendered with approved display casing. A document
  * whose text starts with the draft line is shown with a draft notice, kept out of search engines and the sitemap;
  * removing that line after the owner's review publishes it.
  */
@@ -87,7 +88,7 @@ function createPageRoutes(ctx) {
         description: 'Model plans choose how a coding task uses OpenVibe.AI models: single, pair, council or escalate modes with budgets, checked against the AI registry.',
         // The page's own title once: the doc's leading "# Model plans" is the same words (12-16, UI note #1256); its
         // sections move up a level so the page still goes h1, h2 (the renderer puts a doc's "#" at h2).
-        body: html`<h1>Model plans</h1><article class="prose">${raw(markdown(fs.readFileSync(path.join(ROOT, 'docs/model-plans.md'), 'utf8').replace(/^#\s+[^\n]*\n+/, '').replace(/^#(#+)(?=\s)/gm, '$1')))}</article>`,
+        body: html`<h1>Model plans</h1><article class="prose">${raw(explanatoryMarkdown(fs.readFileSync(path.join(ROOT, 'docs/model-plans.md'), 'utf8').replace(/^#\s+[^\n]*\n+/, '').replace(/^#(#+)(?=\s)/gm, '$1')))}</article>`,
     });
     r.get('/model-plans', (req, res) => page(req, res, modelPlansPage()));
     // OpenVibe Git's public repositories for the home (read in the background, never awaited here); tests set ctx.git.
@@ -207,7 +208,7 @@ ${table(['Agent', 'What it needs'], [
                 [html`<a href="/harnesses#command-code">Command Code</a>`, html`<code>cmd</code> on PATH`],
                 [html`<a href="/harnesses#aider">Aider</a>`, html`<code>aider</code> on PATH`],
                 [html`<a href="/harnesses#deepseek">DeepSeek</a>`, html`<code>DEEPSEEK_API_KEY</code>; the harness runs its own agent loop against the API`],
-                [html`<a href="/harnesses#openvibe-ai">OpenVibe.AI</a>`, html`<code>OPENVIBE_APP_ID</code> and <code>OPENVIBE_APP_SECRET</code> (an app of your project on openvibe.services with <code>ai.app.run</code>), or a Network token in <code>OPENVIBE_AI_TOKEN</code>. For tool-capable models, keep your provider's key as a project secret granted to <code>ai</code> and name it in <code>OPENVIBE_AI_SECRET</code>, with <code>OPENVIBE_AI_PROVIDER_URL</code> and <code>OPENVIBE_AI_PROVIDER_MODEL</code>: the key never sits on this machine`],
+                [html`<a href="/harnesses#openvibe-ai">OpenVibe.AI</a>`, html`<code>OPENVIBE_APP_ID</code> and <code>OPENVIBE_APP_SECRET</code> (an app of your project on ${prose('openvibe.services')} with <code>ai.app.run</code>), or a Network token in <code>OPENVIBE_AI_TOKEN</code>. For tool-capable models, keep your provider's key as a project secret granted to <code>ai</code> and name it in <code>OPENVIBE_AI_SECRET</code>, with <code>OPENVIBE_AI_PROVIDER_URL</code> and <code>OPENVIBE_AI_PROVIDER_MODEL</code>: the key never sits on this machine`],
                 [html`<a href="/harnesses#openai-compatible">Your own model</a>`, html`<code>OPENVIBE_CODES_BASE_URL</code> (an OpenAI-compatible server: llama.cpp, vLLM, Ollama, LM Studio…), <code>OPENVIBE_CODES_MODEL</code>, and <code>OPENVIBE_CODES_API_KEY</code> if it wants one`],
                 // The Agent Client Protocol's agents (harness/acp-agents.json): one client, each agent at its pinned version.
                 ...ACP_AGENTS.map((a) => {
@@ -357,7 +358,7 @@ ${offers.map((o) => html`<h3>${o.name} <code>${o.id}</code></h3>${o.agents.lengt
         const { running, libraries } = repoGroups();
         const needle = String(q || '').trim().toLowerCase().slice(0, 60);
         const hit = (m) => !needle || [m.repository, m.name, tagline(m)].some((t) => String(t || '').toLowerCase().includes(needle));
-        const rows = (list) => list.filter(hit).map((m) => kit.row({ href: `/improve/${m.repository}`, title: shortName(m), sub: tagline(m), trail: kit.icon('chevron') }));
+        const rows = (list) => list.filter(hit).map((m) => kit.row({ href: `/improve/${m.repository}`, title: shortName(m), sub: prose(tagline(m)), trail: kit.icon('chevron') }));
         const services = rows(running), libs = rows(libraries);
         const found = services.length + libs.length;
         const lists = !found
@@ -409,7 +410,7 @@ ${gitError ? html`<p class="run-notice run-notice-error" role="alert">OpenVibe G
             // The form is /run's (run-card, run-field, run-check): its stylesheet too (12-16, UI note #1341: without it
             // the labels ran into the selects, the two choices ran together and Start sat beside their last word).
             styles: ['kit.css', 'kit-data.css'], css: ['css/run.css'], sharedScripts: ['kit-web.js'],
-            body: html`${raw(kit.head({ title: meta.name, sub: tagline(meta), sticky: false }))}
+            body: html`${raw(kit.head({ title: meta.name, sub: prose(tagline(meta)), sticky: false }))}
 <p>${raw(kit.share({ title: `Contribute to ${meta.name}`, url: `${config.baseUrl}/improve/${owner}/${name}`, text: `Contribute to ${meta.name}: describe a change and run it on your machine through OpenVibe.Codes.` }))}</p>
 ${raw(improveSteps(1))}
 ${form}
@@ -474,7 +475,7 @@ ${raw(kit.fold({ title: 'Clone it yourself', meta: 'git clone', body: `${kit.sni
         const entries = await readUpdates();
         return { agent: true, index: true, cache: PUBLIC_CACHE, title: 'What shipped on OpenVibe.Codes',
             body: html`${raw(frame.updatesBody({ service: 'codes', siteName: 'OpenVibe.Codes' }).replace(/<div data-ov-shipped=[\s\S]*?<\/div>/, ''))}
-${entries.length ? html`<ol>${entries.map(e => html`<li><a href="${e.url}">${e.subject}</a> <time datetime="${e.deployed_at}">${String(e.deployed_at || '').slice(0, 10)}</time></li>`)}</ol>` : html`<p>The update feed is temporarily unavailable. <a href="https://github.com/OpenVibers/OpenVibe.Codes/commits/main">Read the Codes commit history</a>.</p>`}` };
+${entries.length ? html`<ol>${entries.map(e => html`<li><a href="${e.url}">${prose(e.subject)}</a> <time datetime="${e.deployed_at}">${String(e.deployed_at || '').slice(0, 10)}</time></li>`)}</ol>` : html`<p>The update feed is temporarily unavailable. <a href="https://github.com/OpenVibers/OpenVibe.Codes/commits/main">Read the Codes commit history</a>.</p>`}` };
     };
     r.get('/updates', async (req, res) => page(req, res, await updatesPage()));
     const policyIndexPage = () => ({
@@ -482,16 +483,16 @@ ${entries.length ? html`<ol>${entries.map(e => html`<li><a href="${e.url}">${e.s
         body: html`<h1>Community</h1>
 <p>The rules for everyone who builds OpenVibe and everything published on it: the repositories, and the apps and releases on OpenVibe.Services.</p>
 <ul class="cards">
-${governance.map((g) => html`<li><a href="/policy/${g.slug}"><strong>${g.title}</strong></a><span>${g.blurb}${g.draft ? ' (draft, pending owner review)' : ''}</span></li>`)}</ul>
+${governance.map((g) => html`<li><a href="/policy/${g.slug}"><strong>${prose(g.title)}</strong></a><span>${prose(g.blurb)}${g.draft ? ' (draft, pending owner review)' : ''}</span></li>`)}</ul>
 <p class="muted">The platform's own policy (how a contract or capability changes, compatibility and deprecation, licensing, transparency) is on <a href="${SERVICES_ORIGIN}/policy">OpenVibe.Services</a>.</p>`,
     });
     r.get('/policy', (req, res) => page(req, res, policyIndexPage()));
 
     const policyDocPage = (g) => ({
-            agent: true, index: !g.draft, cache: PUBLIC_CACHE, title: g.title, crumbs: [{ label: 'Community', href: '/policy' }, { label: g.title }],
-            body: html`<h1>${g.title}</h1>
+            agent: true, index: !g.draft, cache: PUBLIC_CACHE, title: prose(g.title), crumbs: [{ label: 'Community', href: '/policy' }, { label: prose(g.title) }],
+            body: html`<h1>${prose(g.title)}</h1>
 ${g.draft ? notice(html`<strong>Draft — pending owner review.</strong> This is a proposal, not yet in effect. It takes effect when the owner of the OpenVibers organization approves it.`, 'warn') : ''}
-<article class="prose">${raw(markdown(g.body, { headingOffset: 0 }))}</article>
+<article class="prose">${raw(explanatoryMarkdown(g.body, { headingOffset: 0 }))}</article>
 <p class="muted small">Source: <a href="${GITHUB}/OpenVibe.Codes/blob/main/${g.file}"><code>${g.file}</code></a>. Changes go through a pull request that the owner approves.</p>`,
     });
     for (const g of governance) r.get(`/policy/${g.slug}`, (req, res) => page(req, res, policyDocPage(g)));
