@@ -21,6 +21,13 @@
  *   POST   /api/v1/workbench/helper/claim               the helper on the owner's computer, with its own key: the next note
  *   POST   /api/v1/workbench/helper/notes/:id           { claim, state, job?, pull_request?, text? }
  *   GET    /api/v1/workbench/helper/notes/:id/pictures/:pic   (header x-workbench-claim)
+ *   GET, PUT /api/v1/workbench/settings                  { live: 'off' | 'owner' | 'staff' }: who may link a tab to an agent; the owner sets it
+ *   POST   /api/v1/workbench/link                       { note, tab } → a live link for that one tab (the extension only, server/domain/workbench-live.js)
+ *   PUT    /api/v1/workbench/link/:id                   { tab, page?, marks? } at least every 20 s; DELETE …/link/:id ends it
+ *   GET    /api/v1/workbench/link/:id/asks              ?after= (long polling): what the agent asked or pointed at
+ *   POST   /api/v1/workbench/link/:id/asks/:ask         { on } | { text } | { declined: true }; PUT …/asks/:ask/picture the covered picture
+ *   POST   /api/v1/workbench/helper/notes/:id/live      { claim } → the agent's key of the note's live link, once
+ *   GET    /api/v1/workbench/live/:id, …/events?after=, …/picture; POST …/ask { kind }   the agent, with that key only
  *   GET    /workbench, /workbench/:id                          the pages; POST /workbench/:id for a comment or its status
  *   GET    /workbench/new                                      a note from a phone: a link, a picture marked by finger; POST without JavaScript
  *
@@ -84,6 +91,19 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
     });
     api.use('/workbench/helper', helper);
 
+    /**
+     * The agent in a live link: only the key of that one link, which the helper handed to the job, and like the helper
+     * never from a browser. Anything else is the 404 of an address that is not there; the four routes are all there is.
+     */
+    const agent = asyncRouter();
+    agent.use((req, res, next) => {
+        res.set({ 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+        if (req.get('origin') || req.get('cookie') || !bearerOf(req).startsWith('wbl_')) return problem(req, res, 404, 'not_found', 'there is nothing here');
+        return next();
+    });
+    const asAgent = (fn) => run(async (req, res) => { req.link = await workbench.live.agent(req.params.id, bearerOf(req)); return fn(req, res); });
+    api.use('/workbench/live', agent);
+
     api.use('/workbench', async (req, res, next) => {
         res.set({ 'Cache-Control': 'private, no-store', Vary: 'Authorization, Cookie' });
         const w = await who(req);
@@ -131,6 +151,31 @@ function createWorkbenchRoutes({ config, sso, staff, workbench, shell, now = Dat
         return res.json(await workbench.send.setDirect(req.staff, (await team()).find((s) => s.subject === req.params.subject), req.body.direct));
     }));
 
+    // ── The live link ───────────────────────────────────────────────────────────────────────────────────────────────
+    api.get('/workbench/settings', run(async (_req, res) => res.json({ live: await workbench.live.setting() })));
+    api.put('/workbench/settings', small, run(async (req, res) => res.json(await workbench.live.setSetting(req.staff, (req.body || {}).live))));
+    // The person's own extension starts it and answers it, with its Workbench sign-in; never a page of ours with a cookie.
+    // A long poll ends when its caller hangs up, so a dropped connection never holds one of the few waiting places.
+    const gone = (res) => { const c = new AbortController(); res.on('close', () => c.abort()); return c.signal; };
+    const tab = (req, res, next) => (bearerOf(req) ? next() : problem(req, res, 403, 'workbench.live_extension', 'a tab is linked from the Workbench in the extension'));
+    const picture = express.raw({ type: ['image/webp', 'image/png', 'image/jpeg'], limit: '2mb' });   // nginx takes 2 MB
+    api.post('/workbench/link', tab, small, run(async (req, res) => res.status(201).json(await workbench.live.start(req.staff, req.body || {}))));
+    api.put('/workbench/link/:id', tab, json, run(async (req, res) => res.json(await workbench.live.beat(req.staff, req.params.id, req.body || {}))));
+    api.delete('/workbench/link/:id', tab, run(async (req, res) => res.json(workbench.live.stop(req.staff, req.params.id))));
+    api.get('/workbench/link/:id/asks', tab, run(async (req, res) => res.json(await workbench.live.tabEvents(req.staff, req.params.id, req.query.after, undefined, gone(res)))));
+    api.post('/workbench/link/:id/asks/:ask', tab, small, run(async (req, res) => res.json(await workbench.live.answer(req.staff, req.params.id, req.params.ask, req.body || {}))));
+    api.put('/workbench/link/:id/asks/:ask/picture', tab, picture, run(async (req, res) => res.json(await workbench.live.answer(req.staff, req.params.id, req.params.ask,
+        { bytes: Buffer.isBuffer(req.body) ? req.body : null, mime: String(req.get('content-type') || '').split(';')[0].trim() }))));
+    agent.get('/:id', asAgent((req, res) => res.json(workbench.live.state(req.link))));
+    agent.get('/:id/events', asAgent(async (req, res) => res.json(await workbench.live.events(req.link, 'agent', req.query.after, undefined, gone(res)))));
+    agent.post('/:id/ask', small, asAgent(async (req, res) => res.status(201).json(await workbench.live.ask(req.link, req.body || {}))));
+    agent.get('/:id/picture', asAgent(async (req, res) => {
+        const p = await workbench.live.picture(req.link);
+        res.set({ 'Content-Type': p.mime, 'Content-Disposition': 'inline', 'Content-Security-Policy': "default-src 'none'; sandbox" }).send(p.bytes);
+    }));
+    agent.use((req, res) => problem(req, res, 404, 'not_found', 'there is nothing here'));
+
+    helper.post('/notes/:id/live', small, run(async (req, res) => res.json(await workbench.live.hand(req.params.id, (req.body || {}).claim))));
     helper.post('/claim', run(async (_req, res) => res.json({ note: await workbench.send.claim() })));
     helper.post('/notes/:id', small, run(async (req, res) => res.json(await workbench.send.report(req.params.id, req.body || {}))));
     helper.get('/notes/:id/pictures/:pic', run(async (req, res) => {
