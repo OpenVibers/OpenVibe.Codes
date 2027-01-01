@@ -271,8 +271,8 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
      * same request (actor_ref.bench.request, a hash of the benchmark, models, harnesses and repeat) since `since`, read
      * from its cells and the tasks they started. Only the latest one counts, and only while none of it was stopped: a
      * matrix the person stopped or cancelled is ended on purpose, so the same request starts a new one. A matrix that
-     * reached its spending cap was not stopped by the person: the same request answers it, and spends nothing more.
-     * Null otherwise.
+     * reached its spending cap was not stopped by the person: the same request answers it, and spends nothing more
+     * (also when the cap stopped the task a hand-off in flight made: its cell is marked capped). Null otherwise.
      */
     async function recent({ subject, via = null, request, since }) {
         if (!request) return null;
@@ -284,7 +284,8 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
         if (!row) return null;
         const stopped = await db.maybe(`SELECT 1 AS stopped WHERE
                 EXISTS (SELECT 1 FROM codes_bench_waiting WHERE subject = $1 AND session = $2 AND cancelled_at IS NOT NULL AND capped_at IS NULL)
-                OR EXISTS (SELECT 1 FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND actor_ref->'bench'->>'session' = $2 AND state = 'cancelled')`,
+                OR EXISTS (SELECT 1 FROM run_tasks r WHERE r.subject = $1 AND r.actor_ref ? 'bench' AND r.actor_ref->'bench'->>'session' = $2 AND r.state = 'cancelled'
+                    AND NOT EXISTS (SELECT 1 FROM codes_bench_waiting c WHERE c.subject = r.subject AND r.idempotency_key = 'bench:' || c.id AND c.capped_at IS NOT NULL))`,
         [subject, row.session]);
         return stopped ? null : row.session;
     }

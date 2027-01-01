@@ -130,6 +130,32 @@ const { createBenchQueue } = require('../server/domain/bench-queue');
             assert.strictEqual(c.waiting, 0);
         });
 
+        await check('the task the cap stopped is not a stop by the person: the same request again answers the capped matrix', async () => {
+            const p = t.network.addUser('cap-race-again');
+            await queue.admit({ subject: p.subject, project, session: 'q1', cells: five('q1', { max_usd: 1, request: 'req-q1' }) });
+            let release; const gate = new Promise((resolve) => { release = resolve; });
+            let claimed; const reached = new Promise((resolve) => { claimed = resolve; });
+            const slow = createBenchQueue({ store, log: quiet, limit: 4, tasks: { ...t.ctx.tasks, async start(o) { claimed(); await gate; return t.ctx.tasks.start(o); } } });
+            const handing = slow.drain(p.subject);
+            await reached;
+            const [b] = await activeRows(p.subject);
+            await end(b, 1.1);
+            await queue.drain(p.subject);
+            release();
+            await handing;
+            const stopped = (await benchRows(p.subject))[3];
+            assert.strictEqual(stopped.state, 'cancelled', 'the cap stopped the task the slow hand-off made');
+            // Bench sends no Idempotency-Key and tries again after a lost answer: that must not admit a second matrix.
+            assert.strictEqual(await queue.recent({ subject: p.subject, request: 'req-q1', since: 0 }), 'q1');
+            const again = await queue.admit({ subject: p.subject, project, session: 'q2', cells: five('q2', { max_usd: 1, request: 'req-q1' }), repeatOf: { request: 'req-q1', since: 0 } });
+            assert.deepStrictEqual([again.session, again.replay, again.started.length], ['q1', true, 0]);
+            assert.strictEqual((await benchRows(p.subject)).length, 4, 'nothing more started');
+            // The person's own Stop of one of its live tasks still ends it on purpose: the same request then starts anew.
+            const [live] = await activeRows(p.subject);
+            await t.ctx.tasks.stopTask(live);
+            assert.strictEqual(await queue.recent({ subject: p.subject, request: 'req-q1', since: 0 }), null);
+        });
+
         const service = t.network.mintService('svc:bench', 'openvibe.codes', ['codes.task.start']);
         const start = (user, body) => fetch(`${t.base}/api/v1/benchmarks/cap-1/run`, {
             method: 'POST',
