@@ -738,6 +738,12 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         await db.exec('UPDATE run_tasks SET activity_counted_at = $2::timestamptz WHERE id = $1', [updated.id, store.iso()]);
     }
 
+    /** Whether a task belongs to a benchmark matrix with a spending cap (plan 280): its spend is written under the person's benchmark lock. */
+    function spendCapped(task) {
+        const ref = asObject(task && task.actor_ref);
+        return !!(ref && ref.bench && typeof ref.bench === 'object' && ref.bench.max_usd != null);
+    }
+
     /**
      * One state change: update the row, write its codes.task.* outbox row in the same transaction, and on a terminal
      * state reconcile the session with the result and mark it complete. A late or out-of-order state never moves a
@@ -750,6 +756,12 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const saved = await store.tx(async () => {
             let current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
             if (!current) return row;
+            // A task of a benchmark matrix with a spending cap (plan 280): what it spent (its result, its attempt's end)
+            // is written under the person's benchmark lock, taken after the task's own row lock as Continue takes them.
+            // A cell's start reads the matrix's spend and writes its task under that lock (bench-queue capAtStart), so
+            // it either sees this spend or has written its task before this spend lands: never a decision on a stale sum.
+            const capped = spendCapped(current);
+            if (capped) await benchSlots.lock(db, current.subject);
             // Free minutes on shared nodes (plan new 269): the job's hold learns when Run started it, and is settled
             // with what it ran when it ends. A conductor's turn is its own job, so the idle time between turns is not.
             // This follows the job, not the task: a job whose end arrives after the task ended otherwise (the owner's
@@ -851,7 +863,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                         const refused = !localHit && budgetRefused(updated.result, updated.error);
                         const hit = localHit || (refused ? budgetKind(updated.result, updated.error) : null);
                         if (refused) why = 'budget';
-                        if (refused) budgetAttempt = { id: attempt.id };
+                        if (refused) budgetAttempt = { id: attempt.id, subject: current.subject, capped };
                         await attemptStore.end(attempt.id, {
                             state: hit ? 'budget-stopped' : interrupted ? 'interrupted' : (ATTEMPT_STATE[state] || 'failed'),
                             reason: hit ? 'budget' : why,
@@ -883,7 +895,13 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         // What the refused run really spent: OpenVibe.AI counted it (the harness may have stopped mid-turn).
         if (budgetAttempt) {
             const spend = await tokenSpend(budgetAttempt.id);
-            if (spend) await attemptStore.spend(budgetAttempt.id, { cost_usd: spend.spent_usd, tokens: spend.spent_tokens });
+            // Spend of a capped matrix's task, so under the person's benchmark lock as above.
+            if (spend) {
+                await store.tx(async () => {
+                    if (budgetAttempt.capped) await benchSlots.lock(db, budgetAttempt.subject);
+                    await attemptStore.spend(budgetAttempt.id, { cost_usd: spend.spent_usd, tokens: spend.spent_tokens });
+                });
+            }
         }
         if (TERMINAL.has(saved.state) && benchAttemptEnded && saved.actor_ref) {
             const meta = asObject(saved.actor_ref);
@@ -1052,7 +1070,14 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             free = { node: pin || null, hold: null, limits: null, refused: e };
         }
         let inserted = existing;
+        let capped = false;
         if (!inserted) await store.tx(async () => {
+            // A benchmark cell whose matrix spent its cap (plan 280) while the cell was handed off: under the person's
+            // lock, as its task would be written and before anything goes to Run, the cell is capped and nothing is written.
+            if (actorRef && await benchSlots.capAtStart(db, subject, key, (asObject(actorRef) || {}).bench, store.now())) {
+                capped = true;
+                return null;
+            }
             inserted = await db.one(`INSERT INTO run_tasks (id, subject, project_id, repo, ref, prompt, agent, push, pull_request, state, via, idempotency_key, actor_ref, placement_line, placement_option_key, placement_step_kind, pin, goal, mode, model_plan, plan_source, preset, created_at, updated_at, agent_chosen, permission)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12::jsonb, $13, $14, $15, $16, $17::jsonb, $18, $19::jsonb, $20, $21, $22, $22, $23, $24) RETURNING *`,
             [id, subject, project, runArgs.repo || 'bench://', runArgs.ref, runArgs.prompt, agent, !!runArgs.push, !!(runArgs.push && runArgs.push.pull_request), via, key, actorRefValue, placementLine, placementKey, placementKind, pin, runArgs.goal ? JSON.stringify(runArgs.goal) : null, startMode, runArgs.plan ? JSON.stringify(runArgs.plan) : null, runArgs.plan_source || null, runArgs.preset || null, at, agentChosen, PERMISSIONS.has(runArgs.permission) ? runArgs.permission : null]);
@@ -1060,6 +1085,10 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             await taskOutbox.emitTask(inserted, null);
             return inserted;
         }).catch(async (e) => { await freeRelease(free); throw e; });
+        if (capped) {
+            await freeRelease(free);
+            throw Object.assign(new Error('this benchmark run has spent its cap: nothing more of it starts'), { code: 'codes.bench_spend_cap' });
+        }
         // Sharing (design 2026-11-06): the task is its owner's. The person's default audience for new tasks, then the
         // Share sheet changes just this one. A sharing system that is unavailable leaves the task unreadable to
         // others: every read asks canView, and a missing row answers no.
@@ -1808,6 +1837,10 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
                 await benchSlots.lock(db, current.subject);
                 if (await benchSlots.active(db, current.subject) >= benchSlots.limit) {
                     return { error: `at most ${benchSlots.limit} of your benchmark tasks run at once: carry this one on when one of them ends`, code: 'codes.bench_concurrency_limit' };
+                }
+                // A matrix that has spent its cap (plan 280) carries nothing on, as its waiting cells never start.
+                if (await benchSlots.capReached(db, current.subject, ref.bench)) {
+                    return { error: `this benchmark run has spent its cap of $${Number(ref.bench.max_usd)}: nothing more of it starts`, code: 'codes.bench_spend_cap' };
                 }
             }
             // A message sent while the last attempt ran rides this one: taken here, in the attempt's own
