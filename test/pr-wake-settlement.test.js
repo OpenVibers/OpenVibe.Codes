@@ -116,7 +116,72 @@ const deadline = (promise) => {
         return outcome(runEvent(job, eventState), 'succeeded');
     };
 
+    const ageClaim = n => db.exec(`UPDATE pr_bindings SET wake_claim = wake_claim || '{"at":1}'::jsonb
+        WHERE repo = $1 AND pr_number = $2 AND wake_claim IS NOT NULL`, [SLUG, n]);
+
     try {
+        await check('a sweep settles a lost automatic fix once without a new red check', async () => {
+            const n = 2191; await seed(n); const i = sent.length;
+            const first = red(n, 'original');
+            next = o => { mint(o); throw new RunError(503, 'run.unavailable'); };
+            assert.equal((await deliver(first)).status, 503);
+            const key = sent[i].key;
+            const sweep = () => t.ctx.prBindings.sweepUnsettled();
+            await sweep();
+            assert.equal(sent.length, i + 1, 'a fresh claim is left for normal redelivery');
+            await ageClaim(n);
+            await Promise.all([sweep(), sweep()]);
+            assert.deepEqual(sent.slice(i).map(o => o.key), [key, key]);
+            assert.equal(sent[i + 1].args.prompt, sent[i].args.prompt);
+            assert.equal((await task(key)).job_id, byKey.get(key).id);
+            assert.equal((await row(n)).wake_claim, null);
+            assert.equal(await count(n), 1);
+            await sweep();
+            await outcome(first, 'ignored:fix_running');
+            assert.equal(sent.length, i + 2);
+        });
+
+        await check('a second unknown waits for ordinary delivery; no repeated sweep or new key', async () => {
+            const n = 2192; await seed(n); const i = sent.length;
+            const first = red(n);
+            const unavailable = () => { throw new RunError(503, 'run.unavailable'); };
+            next = unavailable;
+            assert.equal((await deliver(first)).status, 503);
+            await ageClaim(n);
+            next = unavailable;
+            await t.ctx.prBindings.sweepUnsettled();
+            await ageClaim(n);
+            await t.ctx.prBindings.sweepUnsettled();
+            assert.equal(sent.length, i + 2);
+            assert.equal(await count(n), 0);
+            await outcome(first, 'woke');
+            assert.deepEqual(sent.slice(i).map(o => o.key), Array(3).fill(sent[i].key));
+            assert.equal(await count(n), 1);
+        });
+
+        await check('Stop while the sweep reads GitHub wins before retry', async () => {
+            const n = 2193; await seed(n); const i = sent.length;
+            next = () => { throw new RunError(503, 'run.unavailable'); };
+            assert.equal((await deliver(red(n))).status, 503);
+            await ageClaim(n);
+            const read = github.pullRequestNow;
+            const barrier = gate();
+            github.pullRequestNow = async (...a) => { await barrier.wait(); return read(...a); };
+            let pending;
+            try {
+                pending = t.ctx.prBindings.sweepUnsettled();
+                await deadline(barrier.entered);
+                github.pullRequestNow = read;
+                await outcome(ending(n, 'stop'), 'stopped');
+            } finally {
+                github.pullRequestNow = read;
+                barrier.open();
+                await pending;
+            }
+            assert.equal(sent.length, i + 1);
+            assert.equal((await row(n)).state, 'ended');
+        });
+
         await check('the real Run client checks admission after awaiting auth, immediately before sending', async () => {
             const barrier = gate();
             let allow = true;

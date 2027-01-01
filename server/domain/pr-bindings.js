@@ -47,7 +47,7 @@
  * same branch again (push.update, never a force push) and opens no new pull request; the harness has no merge
  * step at all.
  *
- * No polling: GitHub webhooks arrive through OpenVibe.Events (server/github.js there) as github.* envelopes,
+ * No polling for new events: GitHub webhooks arrive through OpenVibe.Events (server/github.js there) as github.* envelopes,
  * delivered to Codes' /internal/events consumer, which calls handleGithubEvent here. The binding follows the
  * newest task: after a follow-up starts, the binding's task_id moves to it, so the next wake carries the same
  * ticket forward. Every bind, follow-up and end also writes a codes.pr.* outbox row (bound|followup|ended),
@@ -313,7 +313,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     // A reclaimed lease reuses the task and the Run key, even after a restart. Never release a possibly
     // accepted job just because a later request was refused (e.g. credentials changed in the meantime).
     const LEASE_MS = 30_000; // Run's submit timeout is 15 seconds; admission refreshes this clock after preparation.
-    async function claimWake(b, { evidence, automatic, eventId, eventAt }) {
+    async function claimWake(b, { evidence, automatic, eventId, eventAt, sweep }) {
         return store.tx(async () => {
             const head = await lockPr(b.repo, b.pr_number);
             // GitHub's merge or close, written by any event before this claim, wins: nothing is reserved.
@@ -324,6 +324,10 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             if (!current || current.task_id !== b.task_id
                 || (current.last_control_at != null && eventAt < Number(current.last_control_at))) return {};
             const old = current.wake_claim;
+            // The sweep is a retry of this exact reservation, never permission for a new one.
+            // Recheck after GitHub's read, under the same lock as delivery, Stop and acceptance.
+            if (sweep && (!old?.automatic || old.swept || old.id !== sweep.id || old.lease !== sweep.lease
+                || old.eventId !== eventId || store.now() - old.at < LEASE_MS)) return {};
             const prior = await db.maybe('SELECT wake_id, settled FROM pr_wake_deliveries WHERE binding_id = $1 AND event_id = $2', [b.id, eventId]);
             if (prior?.settled || (prior && prior.wake_id !== old?.id)) return {};
             const sameDelivery = old && (old.eventId === eventId || prior?.wake_id === old.id);
@@ -344,6 +348,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                 id: store.newId('tsk'), eventId, automatic, fixN: fixes + 1, reason: evidence.slice(0, 120),
                 args: await followupArgs(current, parent, evidence, { automatic, fixN: fixes + 1 }),
             };
+            if (sweep) claim.swept = true;
             claim.lease = store.newId('wc');
             claim.at = now;
             claim.phase = 'reserved';
@@ -546,7 +551,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
      * starts nothing (→ terminal: the reason persisted). A merge or close written after that read still wins: the claim
      * and the admission right before Run's request both run under the PR's lock and check it.
      */
-    async function wake(rows, { roles, evidence, reason, eventId, eventAt, automatic = true, verified = null }) {
+    async function wake(rows, { roles, evidence, reason, eventId, eventAt, automatic = true, verified = null, sweep = null }) {
         const started = [];
         if (!enabled) return { started, disabled: true };
         if (!rows.some((b) => roles.has(b.role))) return { started };
@@ -581,7 +586,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             let released = false;
             // When resuming, settle the outstanding slot before considering any other binding.
             for (const b of [...mine(pass)].sort((a, b) => Number(!!b.wake_claim) - Number(!!a.wake_claim))) {
-                const picked = await claimWake(b, { evidence, automatic, eventId, eventAt });
+                const picked = await claimWake(b, { evidence, automatic, eventId, eventAt, sweep });
                 if (picked.capped) capped = true;
                 if (picked.waiting) waiting = true;
                 if (picked.ended) ended = true;
@@ -623,10 +628,34 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
                     log.warn(`[Codes] pr-follow ${b.repo}#${b.pr_number} could not confirm a wake`);
                 }
             }
-            if (!automatic || !released) break;
+            if (sweep || !automatic || !released) break;
             pass = await forPr(rows[0].repo, rows[0].pr_number, { activeOnly: true });
         }
         return { started, capped, unknown, refused, waiting, ended };
+    }
+
+    // Older accepted deliveries may have no further webhook coming. Visit a bounded page per tick,
+    // rotating past unavailable PRs. Only a claimed retry spends the one sweep attempt; ordinary
+    // redelivery and Run receipts can still settle an unknown result with the original key.
+    let sweepAfter = '';
+    async function sweepUnsettled() {
+        if (!enabled || config.drill) return;
+        const rows = await db.many(`SELECT * FROM pr_bindings
+            WHERE state = 'active' AND role IN ('verify', 'fix') AND id > $1
+              AND wake_claim IS NOT NULL AND wake_claim->>'automatic' = 'true'
+              AND wake_claim->>'swept' IS DISTINCT FROM 'true'
+              AND (wake_claim->>'at')::bigint <= $2
+            ORDER BY id LIMIT 10`, [sweepAfter, store.now() - LEASE_MS]);
+        sweepAfter = rows.length === 10 ? rows[rows.length - 1].id : '';
+        for (const b of rows) {
+            const claim = b.wake_claim;
+            try {
+                await wake([b], { roles: new Set([b.role]), eventId: claim.eventId, eventAt: claim.at,
+                    reason: 'settlement', sweep: claim });
+            } catch {
+                log.warn(`[Codes] pr-follow: could not reconcile ${b.repo}#${b.pr_number}`);
+            }
+        }
     }
 
     const wakeOutcome = (r) => r.foreign ? 'ignored:not_pr_branch' : r.unknown ? 'ignored:fix_unknown' : r.waiting ? 'ignored:fix_waiting' : r.refused ? 'ignored:fix_refused'
@@ -789,7 +818,7 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     /** This ticket's bindings, newest first (for pages and the portal). */
     const listForTask = (taskId) => db.many('SELECT * FROM pr_bindings WHERE task_id = $1 ORDER BY created_at DESC', [taskId]);
 
-    return { maybeBind, handleGithubEvent, recoverRunJob, stopWake, listForTask, forPr, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS };
+    return { maybeBind, handleGithubEvent, sweepUnsettled, recoverRunJob, stopWake, listForTask, forPr, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS };
 }
 
 module.exports = { createPrBindings, parsePrUrl, MAX_FIXES_PER_PR, RED_CONCLUSIONS, STOP_RE, FINAL_REASONS, PermissionUnavailable, PrStateUnavailable, HaltUnconfirmed };
