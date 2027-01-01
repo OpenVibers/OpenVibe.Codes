@@ -10,7 +10,7 @@ const http = require('http');
 const { createNetworkSender, uncovered } = require('openvibe-sdk/account-data');
 const { signDeliveryHeaders } = require('openvibe-sdk/events');
 const { ids } = require('openvibe-contracts');
-const { TABLES, TASK_KEYED, COVERAGE, EXEMPT } = require('../server/account-data');
+const { create, TABLES, TASK_KEYED, COVERAGE, EXEMPT } = require('../server/account-data');
 const { boot, check, done } = require('./helpers/boot');
 
 const SECRET = `whsec_${'fixture'.repeat(6)}`;
@@ -217,6 +217,21 @@ async function startNetworkStub() {
             const harnesses = part.body.files.find((x) => x.name === 'bridge-harnesses.json');
             assert.ok(harnesses, 'bridge-harnesses.json is in the export');
             assert.deepStrictEqual(harnesses.content.map((r) => [r.instance, r.resume, r.owns_schedule]), [['laptop-hermes', 'unsupported', true]], 'Ada’s harness only');
+        });
+
+        await check('a task-keyed file cut at its cap is named truncated; one at exactly the cap is whole', async () => {
+            // The same reader the app runs, with the 20,000-row cap lowered to 1 so the cut is cheap to reach.
+            const small = create({ db, rowsMax: 1, log: { warn() {}, info() {}, error() {} } });
+            const whole = (await small.exportReport(ada)).part;
+            assert.strictEqual(whole.files.find((f) => f.name === 'attempts.json').content.length, 1);
+            assert.ok(!whole.truncated.includes('attempts.json'), 'exactly the cap is complete and marks nothing');
+            await db.exec("INSERT INTO codes_attempts (id, task_id, n, state, agent) VALUES ($1, $2, 2, 'done', 'claude')", [`att_${ids.ulid()}`, adaTask]);
+            const { part } = await small.exportReport(ada);
+            const attempts = part.files.find((f) => f.name === 'attempts.json');
+            assert.deepStrictEqual(attempts.content.map((r) => Number(r.n)), [1], 'the cap still holds: the first attempt only');
+            assert.ok(part.truncated.includes('attempts.json'), `a cut attempts.json is named truncated: ${JSON.stringify(part.truncated)}`);
+            assert.ok(!part.truncated.includes('proof.json'), 'a file under its cap is not');
+            assert.throws(() => create({ db, rowsMax: '1; DROP TABLE run_tasks' }), TypeError);
         });
 
         await check('a deletion erases them, keeps everyone else’s, and confirms once', async () => {
