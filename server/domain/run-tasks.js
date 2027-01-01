@@ -738,6 +738,12 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         await db.exec('UPDATE run_tasks SET activity_counted_at = $2::timestamptz WHERE id = $1', [updated.id, store.iso()]);
     }
 
+    /** Whether a task belongs to a benchmark matrix with a spending cap (plan 280): its spend is written under the person's benchmark lock. */
+    function spendCapped(task) {
+        const ref = asObject(task && task.actor_ref);
+        return !!(ref && ref.bench && typeof ref.bench === 'object' && ref.bench.max_usd != null);
+    }
+
     /**
      * One state change: update the row, write its codes.task.* outbox row in the same transaction, and on a terminal
      * state reconcile the session with the result and mark it complete. A late or out-of-order state never moves a
@@ -750,6 +756,12 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         const saved = await store.tx(async () => {
             let current = await db.maybe('SELECT * FROM run_tasks WHERE id = $1 FOR UPDATE', [row.id]);
             if (!current) return row;
+            // A task of a benchmark matrix with a spending cap (plan 280): what it spent (its result, its attempt's end)
+            // is written under the person's benchmark lock, taken after the task's own row lock as Continue takes them.
+            // A cell's start reads the matrix's spend and writes its task under that lock (bench-queue capAtStart), so
+            // it either sees this spend or has written its task before this spend lands: never a decision on a stale sum.
+            const capped = spendCapped(current);
+            if (capped) await benchSlots.lock(db, current.subject);
             // Free minutes on shared nodes (plan new 269): the job's hold learns when Run started it, and is settled
             // with what it ran when it ends. A conductor's turn is its own job, so the idle time between turns is not.
             // This follows the job, not the task: a job whose end arrives after the task ended otherwise (the owner's
@@ -851,7 +863,7 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
                         const refused = !localHit && budgetRefused(updated.result, updated.error);
                         const hit = localHit || (refused ? budgetKind(updated.result, updated.error) : null);
                         if (refused) why = 'budget';
-                        if (refused) budgetAttempt = { id: attempt.id };
+                        if (refused) budgetAttempt = { id: attempt.id, subject: current.subject, capped };
                         await attemptStore.end(attempt.id, {
                             state: hit ? 'budget-stopped' : interrupted ? 'interrupted' : (ATTEMPT_STATE[state] || 'failed'),
                             reason: hit ? 'budget' : why,
@@ -883,7 +895,13 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
         // What the refused run really spent: OpenVibe.AI counted it (the harness may have stopped mid-turn).
         if (budgetAttempt) {
             const spend = await tokenSpend(budgetAttempt.id);
-            if (spend) await attemptStore.spend(budgetAttempt.id, { cost_usd: spend.spent_usd, tokens: spend.spent_tokens });
+            // Spend of a capped matrix's task, so under the person's benchmark lock as above.
+            if (spend) {
+                await store.tx(async () => {
+                    if (budgetAttempt.capped) await benchSlots.lock(db, budgetAttempt.subject);
+                    await attemptStore.spend(budgetAttempt.id, { cost_usd: spend.spent_usd, tokens: spend.spent_tokens });
+                });
+            }
         }
         if (TERMINAL.has(saved.state) && benchAttemptEnded && saved.actor_ref) {
             const meta = asObject(saved.actor_ref);

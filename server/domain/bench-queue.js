@@ -95,7 +95,9 @@ async function capSpent(db, subject, now) {
  * As a cell's task is written (run-tasks start, in the transaction that inserts it, before anything goes to Run): under
  * the person's lock the matrices that have spent their cap are capped again (capSpent), the cell being handed off
  * included, since its task does not exist yet. Spend a task reported while the hand-off was on its way (in this process
- * that task's drain waits behind the hand-off) so stops the cell before it starts. Only a task started for a cell
+ * that task's drain waits behind the hand-off) so stops the cell before it starts. A capped matrix's task writes what it
+ * spent under this same lock (run-tasks recordState, after its own row lock), so the spend read here cannot change
+ * before the task is written: spend that lands after the read waits until this cell's task exists. Only a task started for a cell
  * (key bench:<cell id>) of a matrix with a cap is looked at. → whether that cell is capped: then no task is written.
  */
 async function capAtStart(db, subject, key, bench, now) {

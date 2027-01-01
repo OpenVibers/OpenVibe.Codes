@@ -137,6 +137,63 @@ const { createBenchQueue } = require('../server/domain/bench-queue');
             // (A task written before the spend came in runs on: the first check, where B ends after the fourth started.)
         });
 
+        await check('spend-before-insert: spend that lands after a start read the matrix\'s spend waits until that cell\'s task is written', async () => {
+            const p = t.network.addUser('cap-insert');
+            await queue.admit({ subject: p.subject, project, session: 'i1', cells: five('i1', { max_usd: 0.1 }) });
+            const [a, b] = await activeRows(p.subject);
+            const sent = jobs.length;
+            const pg = process.env.CODES_TEST_STORE === 'pg';
+            // The fourth start pauses just after it read the matrix's spend ($0.04) under the person's lock. Then B's
+            // $0.07 comes in: on PostgreSQL on a connection of its own (PGlite takes turns, so there B ends after).
+            const { many, one, exec } = db;
+            const original = t.ctx.tasks.start;
+            let starting = false; let paused = false; let ending = null; let committed = false; let doneAtInsert = null;
+            let atLock; const waits = new Promise((resolve) => { atLock = resolve; });
+            let wrote; const written = new Promise((resolve) => { wrote = resolve; });
+            db.many = async (sql, params) => {
+                const out = await many(sql, params);
+                if (starting && !paused && /capped_at = \$2/.test(sql) && params[0] === p.subject) {
+                    paused = true;
+                    if (pg) {
+                        ending = db.detached(() => end(b, 0.07)).then(() => { committed = true; });
+                        // Either B commits now (its spend is then what the start goes on to decide on), or it waits.
+                        await Promise.race([ending, waits]);
+                    }
+                }
+                return out;
+            };
+            db.exec = async (sql, params) => {
+                if (ending && /pg_advisory_xact_lock/.test(sql) && params && params[0] === p.subject) atLock();
+                return exec(sql, params);
+            };
+            db.one = async (sql, params) => {
+                if (starting && /^INSERT INTO run_tasks/.test(sql.trim()) && params[1] === p.subject) doneAtInsert = committed;
+                return one(sql, params);
+            };
+            t.ctx.tasks.start = async (o) => {
+                t.ctx.tasks.start = original;
+                starting = true;
+                try { return await original(o); } finally { starting = false; wrote(); }
+            };
+            try {
+                await end(a, 0.04); // under the cap: its end hands the fourth cell off
+                await written;
+                if (ending) await ending; else await end(b, 0.07);
+                await queue.drain(p.subject);
+            } finally {
+                Object.assign(db, { many, one, exec });
+                t.ctx.tasks.start = original;
+            }
+            assert.ok(paused, 'the fourth start read the spend');
+            assert.strictEqual(doneAtInsert, false, 'B\'s spend did not land between the start\'s read and its task');
+            const live = await activeRows(p.subject);
+            assert.deepStrictEqual(live.map((r) => r.actor_ref.bench.task_id), ['t3', 't4'], 'the fourth task was written before the cap was reached: it runs on');
+            assert.strictEqual(jobs.length, sent + 1, 'only the fourth task reached Run');
+            const cells = await db.many('SELECT n, task_id, capped_at FROM codes_bench_waiting WHERE subject = $1 ORDER BY n', [p.subject]);
+            assert.deepStrictEqual(cells.slice(3).map((c) => [c.task_id != null, c.capped_at != null]), [[true, false], [false, true]], 'cell 4 started, cell 5 is capped');
+            assert.deepStrictEqual(await queue.counts(p.subject, 'i1'), { total: 5, running: 2, ended: 3, waiting: 0, max_usd: 0.1, spent_usd: 0.11, capped: true });
+        });
+
         await check('a hand-off in flight when the cap is reached writes no task', async () => {
             const p = t.network.addUser('cap-race');
             await queue.admit({ subject: p.subject, project, session: 'r1', cells: five('r1', { max_usd: 1 }) });
