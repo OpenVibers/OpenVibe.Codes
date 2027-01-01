@@ -130,8 +130,22 @@ async function startNetworkStub() {
         });
 
         await check('a task child is declared only where the schema proves it, never by name alone', async () => {
-            assert.ok(COVERAGE.taskKeyed.length > 0, 'at least one proven task child');
+            // A cascade proves a child only under a parent the erase deletes (openvibe-sdk 0.269): run_tasks is kept for
+            // extraErase, so codes_task_messages, though its key cascades, is handled by the service, and declaring it a
+            // child of run_tasks is reported.
+            assert.ok((await cascadingKeys(db)).has('codes_task_messages.task_id>run_tasks'), 'codes_task_messages.task_id cascades from run_tasks');
+            assert.ok(TABLES.find((t) => t.table === 'run_tasks').erase.keep, 'run_tasks rows are kept for extraErase');
+            assert.ok(COVERAGE.tables.some((t) => t.table === 'codes_task_messages' && !t.subject && t.handles.includes('task_id')), 'codes_task_messages is handled by task_id');
+            assert.ok(!COVERAGE.taskKeyed.some((l) => l.table === 'codes_task_messages'), 'and not declared a task child');
+            const asChild = await uncovered(db, {
+                tables: COVERAGE.tables.filter((t) => t.table !== 'codes_task_messages'),
+                taskKeyed: [...COVERAGE.taskKeyed, { table: 'codes_task_messages', key: 'task_id', parent: 'run_tasks' }],
+                exempt: { account_data_events: 'ledger', event_outbox: 'no person', config_snapshots: 'owner', ...EXEMPT },
+            });
+            assert.deepStrictEqual(asChild, ['codes_task_messages'], 'a child of the kept run_tasks does not hold');
             for (const link of COVERAGE.taskKeyed) {
+                const parents = TABLES.filter((t) => t.table === link.parent);
+                assert.ok(parents.every((t) => !t.erase || t.erase === 'delete'), `${link.table}: its parent ${link.parent} is deleted by the erase`);
                 assert.deepStrictEqual(Object.keys(link).sort(), ['key', 'parent', 'table'], `${link.table}: { table, key, parent }`);
             }
             const keys = await cascadingKeys(db);

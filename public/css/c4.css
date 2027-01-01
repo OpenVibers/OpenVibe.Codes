@@ -91,7 +91,7 @@
 .c4-add{color:#47713d;font-variant-numeric:tabular-nums}.c4-del{color:#995128;font-variant-numeric:tabular-nums}
 .c4-diff{max-height:420px;overflow:auto;background:#f6f8f8;border-radius:8px;padding:12px;font-size:12px;line-height:1.5;white-space:pre;max-width:100%}
 .c4-code-small{font-size:12px;max-height:260px;overflow:auto}
-.c4-panel-lede{margin:2px 0 8px;font-size:13px;color:var(--c4-muted)}
+.c4-panel-lede{margin:2px 0 8px;font-size:13px;color:var(--c4-muted);overflow-wrap:anywhere}
 .c4-kv{display:grid;gap:3px;margin:6px 0;font-size:12px;min-width:0}
 .c4-kv > span{color:var(--c4-muted);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
 .c4-kv code{overflow-wrap:anywhere;background:#f5f7f7;border-radius:6px;padding:6px 8px;display:block}
