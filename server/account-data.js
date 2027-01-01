@@ -152,9 +152,11 @@ const TASK_KEYED = [
     // The approvals the person decided, and the ones still waiting when their account is erased.
     { table: 'codes_approvals', file: 'approvals.json', columns: 'l.id, l.task_id, l.tool, l.summary, l.decision, l.message, l.created_at, l.decided_at', order: 'l.created_at ASC', kind: 'approvals', max: TASK_ROWS_MAX },
     // A message sent while an attempt ran (ask 354): what the person said, taken by the next attempt.
-    // Its task_id is a foreign key to run_tasks with ON DELETE CASCADE (0039): a task child the schema proves.
+    // Its task_id is a foreign key to run_tasks with ON DELETE CASCADE (0039), but run_tasks' table map entry keeps its
+    // rows for extraErase, so the cascade proves nothing to the SDK (openvibe-sdk 0.269 uncovered() reports a child of
+    // a kept parent): like the rest, extraErase deletes these rows by task_id before the task.
     {
-        table: 'codes_task_messages', key: 'task_id', parent: 'run_tasks', file: 'task-messages.json',
+        table: 'codes_task_messages', file: 'task-messages.json',
         columns: 'l.id, l.task_id, l.n, l.text, l.state, l.created_at',
         order: 'l.n ASC', kind: 'task_messages', max: TASK_ROWS_MAX,
     },
