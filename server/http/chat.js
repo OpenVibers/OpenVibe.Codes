@@ -29,6 +29,7 @@ const machineChoice = require('../domain/machine-choice');
 const { officialReadiness } = require('./official-readiness');
 const { formBody } = require('./upload');
 const { bridgePageOn } = require('./bridge-page');
+const { pushedBranch } = require('./pushed-branch');
 
 const LIVE = ['queued', 'placed', 'running'];
 const safeId = (s) => /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(s || ''));
@@ -408,12 +409,16 @@ function createChatRoutes(ctx) {
         form: { action: `/tasks/${encodeURIComponent(row.id)}/approvals/${encodeURIComponent(ap.id)}`, buttons: [{ name: 'decision', value: 'allow', label: 'Allow' }, { name: 'decision', value: 'deny', label: 'Deny', quiet: true }] },
     });
 
+    /** A pushed branch by name, linked to its page when the result gave an https one. */
+    const branchLink = (p) => (p.href ? `<a href="${esc(p.href)}" rel="noopener noreferrer"><code>${esc(p.branch)}</code></a>` : `<code>${esc(p.branch)}</code>`);
+
     /** How the task ended, as one card: the files and the diff, the proof item by item, and the pull request or why none. */
     async function resultCard(row) {
         const result = asObject(row.result) || {};
         const files = Array.isArray(result.files) ? result.files.filter((f) => f && f.path) : [];
         const patch = typeof result.patch === 'string' ? result.patch : '';
         const push = asObject(result.push) || {};
+        const pushed = pushedBranch(result);
         const proof = tasks?.proof ? tasks.proof.present(await tasks.proof.list(row.id)) : [];
         const [word, tone] = stateOf(row);
         const fold = (icon, head, body) => `<details class="ch-res-fold"><summary>${ico(icon)}${head}${ico('chevron', 'ch-caret')}</summary>${body}</details>`;
@@ -429,6 +434,9 @@ function createChatRoutes(ctx) {
             const added = files.reduce((n, f) => n + (Number(f.added) || 0), 0), removed = files.reduce((n, f) => n + (Number(f.removed) || 0), 0);
             parts.push(fold('files', `<b>${files.length} file${files.length === 1 ? '' : 's'} changed</b><span class="ch-add">+${added}</span><span class="ch-del">−${removed}</span>`,
                 `<ul>${files.map((f) => `<li><code>${esc(f.path)}</code><span class="ch-add">+${esc(f.added ?? '·')}</span><span class="ch-del">−${esc(f.removed ?? '·')}</span></li>`).join('')}</ul>${patch ? `<details class="ch-diff"><summary>The diff${result.patch_truncated ? ' (cut to fit)' : ` · ${patch.split('\n').length} lines`}</summary><pre tabindex="0">${esc(patch)}</pre></details>` : ''}`));
+        } else if (pushed) {
+            // The branch holds the work even when this result kept no file list: never a silent "nothing changed".
+            parts.push(`<p class="ch-res-line">${ico('files')}<span>The changes are on ${branchLink(pushed)}.${pushed.compare ? ` <a href="${esc(pushed.compare)}" rel="noopener noreferrer">See the patch</a>` : ''}</span></p>`);
         }
         if (proof.length) {
             const passed = proof.filter((p) => p.ok && !p.skipped).length;
@@ -445,7 +453,8 @@ function createChatRoutes(ctx) {
         else {
             const why = push.pull_request_error ? `The pull request was not opened: ${push.pull_request_error}`
                 : push.pushed ? 'The branch was pushed, but no pull request was asked for.' : 'This task did not ask for a pull request.';
-            parts.push(`<p class="ch-res-line ch-muted">${ico('pr')}<span>${esc(why)}${push.branch_url ? ` <a href="${esc(push.branch_url)}" rel="noopener noreferrer">${esc(push.branch || 'the branch')}</a>` : ''}</span></p>`);
+            const own = push.pull_request_error && pushed && pushed.open ? ` <a href="${esc(pushed.open)}" rel="noopener noreferrer">Open it from the branch</a>` : '';
+            parts.push(`<p class="ch-res-line ch-muted">${ico('pr')}<span>${esc(why)}${pushed ? ` ${branchLink(pushed)}` : ''}${own}</span></p>`);
         }
         return thread.card({ tone: tone === 'bad' ? 'bad' : 'info', html: `<div class="ch-result">${parts.join('')}</div>` });
     }

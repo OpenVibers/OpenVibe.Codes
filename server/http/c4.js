@@ -23,6 +23,7 @@ const showcase = require('openvibe-shared/showcase');
 const { homeJsonLd } = require('./discovery');
 const models = require('../data/models');
 const { formBody } = require('./upload');
+const { pushedBranch } = require('./pushed-branch');
 
 const stateLabel = (s) => ({ running: 'Running', queued: 'Queued', placed: 'On its way', done: 'Done', succeeded: 'Done', failed: "Didn't finish", cancelled: 'Stopped by you', expired: 'Expired' }[s] || s || 'Unknown');
 const safeId = (s) => /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(s || ''));
@@ -267,17 +268,25 @@ function createC4Routes(ctx) {
         return `<li class="c4-fold-row"><details class="c4-fold"><summary><span class="c4-row-dot c4-dot-${state}" aria-hidden="true"></span><span class="c4-row-label">${esc(item.label || item.kind)}</span><span class="c4-row-note">${esc(item.summary || (item.skipped ? 'it could not run here' : ''))}</span>${pill(word, state === 'ok' ? 'ok' : state === 'skip' ? 'skip' : 'bad')}</summary><div class="c4-row-body">${body}</div></details></li>`;
     };
 
+    /** A pushed branch by name, linked to its page when the result gave an https one. */
+    const branchLink = (p) => (p.href ? `<a href="${esc(p.href)}" rel="noopener noreferrer"><code>${esc(p.branch)}</code></a>` : `<code>${esc(p.branch)}</code>`);
+
     /** The Changes panel: the changed files first, then the diff itself, folded out. */
     const changesPanel = (row) => {
         const result = asObject(row.result) || {};
         const files = Array.isArray(result.files) ? result.files.filter((f) => f && f.path) : [];
         const patch = typeof result.patch === 'string' ? result.patch : '';
+        const pushed = pushedBranch(row.result);
         if (!files.length && !patch) {
-            return `<p class="c4-muted">${['queued', 'placed', 'running'].includes(row.state) ? 'The changes appear here when the task ends.' : 'This task changed no files.'}</p>`;
+            if (['queued', 'placed', 'running'].includes(row.state)) return '<p class="c4-muted">The changes appear here when the task ends.</p>';
+            // A pushed branch holds the work even when this result kept no file list, and a task that sent no result
+            // never said what it changed: neither is "changed no files".
+            if (pushed) return `<p class="c4-panel-lede">The changes are on ${branchLink(pushed)}.</p>${pushed.compare ? `<p><a class="c4-opill" href="${esc(pushed.compare)}" rel="noopener noreferrer">${icon('<path d="M14 3h7v7M21 3l-9 9"/><path d="M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/>')}<span>See the patch on GitHub</span></a></p>` : ''}`;
+            return `<p class="c4-muted">${asObject(row.result) ? 'This task changed no files.' : 'This task ended before it said what it changed.'}</p>`;
         }
         const added = files.reduce((n, f) => n + (Number(f.added) || 0), 0);
         const removed = files.reduce((n, f) => n + (Number(f.removed) || 0), 0);
-        return `<p class="c4-panel-lede">${files.length} file${files.length === 1 ? '' : 's'} changed · <span class="c4-add">+${added}</span> <span class="c4-del">−${removed}</span></p>
+        return `<p class="c4-panel-lede">${files.length} file${files.length === 1 ? '' : 's'} changed · <span class="c4-add">+${added}</span> <span class="c4-del">−${removed}</span>${pushed ? ` · on ${branchLink(pushed)}` : ''}</p>
 ${files.length ? `<ul class="c4-filelist c4-filelist-counts">${files.map((f) => `<li><code>${esc(f.path)}</code><span class="c4-add">+${f.added == null ? '·' : esc(f.added)}</span><span class="c4-del">−${f.removed == null ? '·' : esc(f.removed)}</span></li>`).join('')}</ul>` : ''}
 ${patch ? `<details class="c4-fold c4-fold-wide"><summary><span class="c4-row-label">The diff</span><span class="c4-row-note">${result.patch_truncated ? 'cut to fit' : `${patch.split('\n').length} lines`}</span>${pill('Show', 'skill')}</summary><div class="c4-row-body"><pre tabindex="0" class="c4-diff">${esc(patch)}</pre></div></details>` : ''}`;
     };
@@ -292,7 +301,12 @@ ${patch ? `<details class="c4-fold c4-fold-wide"><summary><span class="c4-row-la
                 ? `The pull request was not opened: ${esc(push.pull_request_error)}`
                 : (push.pushed ? 'The branch was pushed, but no pull request was asked for.' : (!row.pull_request ? 'This task did not ask for a pull request.' : 'The task did not reach the push.'));
             const prompt = encodeURIComponent(row.prompt || '');
-            return `<p class="c4-muted">${why}</p>${push.branch_url ? `<p class="c4-muted">Branch: <a href="${esc(push.branch_url)}" rel="noopener noreferrer">${esc(push.branch || 'the new branch')}</a></p>` : ''}<p><a class="c4-opill" href="/run?prompt=${prompt}&repo=${encodeURIComponent(row.repo || '')}&push=1&pull_request=1">${icon('<path d="M6 3v12a3 3 0 0 0 3 3h6"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/>')}<span>Start one with a pull request</span></a></p>`;
+            const pushed = pushedBranch(result);
+            // The branch is there already: the pull request opens from it, not from a whole new task.
+            if (push.pull_request_error && pushed && pushed.open) {
+                return `<p class="c4-muted">${why}</p><p class="c4-muted">Branch: ${branchLink(pushed)}</p><p><a class="c4-opill c4-opill-primary" href="${esc(pushed.open)}" rel="noopener noreferrer">${icon('<path d="M6 3v12a3 3 0 0 0 3 3h6"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/>')}<span>Open it from the branch</span></a></p>`;
+            }
+            return `<p class="c4-muted">${why}</p>${pushed ? `<p class="c4-muted">Branch: ${branchLink(pushed)}</p>` : ''}<p><a class="c4-opill" href="/run?prompt=${prompt}&repo=${encodeURIComponent(row.repo || '')}&push=1&pull_request=1">${icon('<path d="M6 3v12a3 3 0 0 0 3 3h6"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/>')}<span>Start one with a pull request</span></a></p>`;
         }
         const pr = await github.pullRequest(href);
         const stateWord = pr.problem ? 'Not read' : (pr.state === 'merged' ? 'Merged' : pr.state === 'closed' ? 'Closed' : 'Open');
@@ -566,7 +580,7 @@ ${signedIn ? '' : `<section class="c4-reasons"><h2>Built for the way you work</h
         const progress = live ? `<button class="c4-progress-toggle" type="button" aria-expanded="false" aria-controls="live-content"><span data-progress-title>Working on your task</span><span class="c4-progress-meta"><span data-progress-steps>0 steps</span> · <span data-progress-time>now</span></span><span aria-hidden="true">⌄</span></button>` : '';
         const proofItems = tasks?.proof ? tasks.proof.present(await tasks.proof.list(row.id)) : [];
         const resultNow = asObject(row.result) || {};
-        const hasChanges = (Array.isArray(resultNow.files) && resultNow.files.length > 0) || typeof resultNow.patch === 'string';
+        const hasChanges = (Array.isArray(resultNow.files) && resultNow.files.length > 0) || typeof resultNow.patch === 'string' || !!pushedBranch(resultNow);
         // A finished task opens on what it proved; a running one opens on its live lines.
         const preferredTab = live ? 'live' : (proofItems.length ? 'proof' : (hasChanges ? 'changes' : 'live'));
         const proofPanel = proofItems.length
