@@ -15,6 +15,7 @@
  *   slots.withdraw(db, subject, session, { inFlight }) → a stopped or cancelled task's matrix lets go of its cells not yet started
  *   owns({ subject, session, via }) → whether the caller has that matrix
  *   slots.capReached(db, subject, bench) → whether a task's matrix has spent its cap (Continue is refused then)
+ *   slots.capAtStart(db, subject, key, bench, now) → whether the cell whose task start() is writing is capped (then none is)
  *   cancelSession({ subject, session, via }) → { cancelled, stopped, started } or null (no such session of the caller)
  *
  * The slots are one durable reservation shared by every Codes process and every path that makes a benchmark task live:
@@ -26,8 +27,10 @@
  * starts exactly once. A cell erased (the person's account) while it was handed off stops the task it started.
  *
  * A matrix may carry a spending cap (actor_ref.bench.max_usd, plan 280): once what its tasks report spending reaches it,
- * its cells not yet started are cancelled as capped (capped_at) under the person's lock before anything else starts, and
- * a Continue of one of its tasks is refused. Its live tasks run on to their own per-task limits.
+ * its cells not yet started are cancelled as capped (capped_at) under the person's lock before anything else starts and
+ * again as each cell's task is written (a cell handed off while the spend came in writes no task), and a Continue of one
+ * of its tasks is refused. Its live tasks, and a task written before the cap was reached, run on to their own per-task
+ * limits.
  *
  * A whole matrix can be cancelled (cancelSession): its cells still waiting are marked cancelled and never start, its
  * live tasks stop, and the slots they held go to the person's other waiting cells. A cancelled cell counts as ended.
@@ -78,7 +81,7 @@ const SPENT = (subject, session) => `(SELECT COALESCE(SUM(GREATEST(
  * reached its cap (actor_ref.bench.max_usd, set when the start arrived) are cancelled and marked capped, so none of them
  * ever starts. A cell without a cap (every matrix admitted before plan 280) is never touched. A cap that is not a number
  * fails the cast, and then nothing starts. A hand-off in flight whose task does not exist yet is capped too, and its
- * worker stops the task it then makes. → the sessions capped now.
+ * start writes no task (capAtStart). → the sessions capped now.
  */
 async function capSpent(db, subject, now) {
     const rows = await db.many(`UPDATE codes_bench_waiting w SET cancelled_at = $2, capped_at = $2, args = '{}'::jsonb, actor_ref = '{}'::jsonb
@@ -86,6 +89,20 @@ async function capSpent(db, subject, now) {
           AND ${SPENT('w.subject', 'w.session')} >= (w.actor_ref->'bench'->>'max_usd')::numeric
         RETURNING w.session`, [subject, now]);
     return [...new Set(rows.map((r) => r.session))];
+}
+
+/**
+ * As a cell's task is written (run-tasks start, in the transaction that inserts it, before anything goes to Run): under
+ * the person's lock the matrices that have spent their cap are capped again (capSpent), the cell being handed off
+ * included, since its task does not exist yet. Spend a task reported while the hand-off was on its way (in this process
+ * that task's drain waits behind the hand-off) so stops the cell before it starts. Only a task started for a cell
+ * (key bench:<cell id>) of a matrix with a cap is looked at. → whether that cell is capped: then no task is written.
+ */
+async function capAtStart(db, subject, key, bench, now) {
+    if (!bench || bench.max_usd == null || typeof key !== 'string' || !key.startsWith('bench:')) return false;
+    await lock(db, subject);
+    await capSpent(db, subject, now);
+    return !!await db.maybe('SELECT 1 AS capped FROM codes_bench_waiting WHERE id = $1 AND subject = $2 AND capped_at IS NOT NULL', [key.slice('bench:'.length), subject]);
 }
 
 /** Whether a benchmark task's matrix has spent its cap: a Continue of it is refused, as a waiting cell of it never starts. */
@@ -234,6 +251,13 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
             try {
                 task = await handOff(subject, cell);
             } catch (e) {
+                if (e && e.code === 'codes.bench_spend_cap') {
+                    // Its matrix spent its cap while the cell was handed off: start wrote no task and the cell is capped.
+                    // It lets go of its slot, and the person's other waiting cells may still start.
+                    await db.exec('UPDATE codes_bench_waiting SET claim = NULL, claimed_at = NULL WHERE id = $1 AND claim = $2', [cell.id, token]);
+                    log.info(`[Codes] a benchmark session reached its spending cap while a task was handed off: it did not start`);
+                    continue;
+                }
                 // The start threw after it made the task: that task is the cell's (settled if Run never had it).
                 // A lookup that fails throws on with the claim held, and the claim is taken over once stale.
                 const made = await taskOf(subject, cell.id);
@@ -391,4 +415,4 @@ function createBenchQueue({ store, tasks, log = console, limit = ACTIVE_LIMIT, c
     return { admit, replay, recent, counts, drain, drainAll, onTaskEnded, waiting, owns, cancelSession, active: (subject) => active(db, subject), limit };
 }
 
-module.exports = { createBenchQueue, ACTIVE_LIMIT, CLAIM_MS, slots: { lock, active, withdraw, capReached, limit: ACTIVE_LIMIT } };
+module.exports = { createBenchQueue, ACTIVE_LIMIT, CLAIM_MS, slots: { lock, active, withdraw, capReached, capAtStart, limit: ACTIVE_LIMIT } };

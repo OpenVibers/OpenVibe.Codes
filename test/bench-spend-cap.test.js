@@ -106,7 +106,38 @@ const { createBenchQueue } = require('../server/domain/bench-queue');
             assert.strictEqual((await benchRows(p.subject)).length, 3);
         });
 
-        await check('a hand-off in flight when the cap is reached stops the task it makes', async () => {
+        await check('single-queue-handoff: spend that comes in while this process hands off a cell caps that cell before it starts', async () => {
+            const p = t.network.addUser('cap-handoff');
+            await queue.admit({ subject: p.subject, project, session: 'h1', cells: five('h1', { max_usd: 0.1 }) });
+            const sent = jobs.length;
+            // This process's own queue (limit 3) holds its fourth start before the task is written.
+            const original = t.ctx.tasks.start;
+            let release; const gate = new Promise((resolve) => { release = resolve; });
+            let claimed; const reached = new Promise((resolve) => { claimed = resolve; });
+            t.ctx.tasks.start = async (o) => { t.ctx.tasks.start = original; claimed(); await gate; return original(o); };
+            try {
+                const [a, b] = await activeRows(p.subject);
+                await end(a, 0.04); // under the cap: its end hands the fourth cell off
+                await reached;
+                await end(b, 0.07); // $0.11 spent; its drain waits behind that same hand-off
+                release();
+                await queue.drain(p.subject);
+            } finally {
+                t.ctx.tasks.start = original;
+                release();
+            }
+            const live = await activeRows(p.subject);
+            assert.deepStrictEqual(live.map((r) => r.actor_ref.bench.task_id), ['t3'], 'only the third task is live');
+            assert.strictEqual((await benchRows(p.subject)).length, 3, 'the fourth cell wrote no task');
+            assert.strictEqual(jobs.length, sent, 'nothing more reached Run');
+            const cells = await db.many('SELECT n, task_id, claim, capped_at FROM codes_bench_waiting WHERE subject = $1 ORDER BY n', [p.subject]);
+            assert.deepStrictEqual(cells.slice(3).map((c) => [c.task_id, c.claim, c.capped_at != null]), [[null, null, true], [null, null, true]], 'cells 4 and 5 are capped');
+            assert.deepStrictEqual(await queue.counts(p.subject, 'h1'), { total: 5, running: 1, ended: 4, waiting: 0, max_usd: 0.1, spent_usd: 0.11, capped: true });
+            assert.strictEqual(await queue.active(p.subject), 1, 'the capped cell holds no slot');
+            // (A task written before the spend came in runs on: the first check, where B ends after the fourth started.)
+        });
+
+        await check('a hand-off in flight when the cap is reached writes no task', async () => {
             const p = t.network.addUser('cap-race');
             await queue.admit({ subject: p.subject, project, session: 'r1', cells: five('r1', { max_usd: 1 }) });
             // Another Codes process claims the fourth cell and is slow to start it (it sees a free slot: limit 4, so that
@@ -123,14 +154,14 @@ const { createBenchQueue } = require('../server/domain/bench-queue');
             release();
             assert.deepStrictEqual(await handing, []);
             const rows = await benchRows(p.subject);
-            assert.strictEqual(rows.length, 4, 'the slow hand-off made its task');
-            assert.ok(!['queued', 'placed', 'running'].includes(rows[3].state), `and it was stopped: ${rows[3].state}`);
+            assert.strictEqual(rows.length, 3, 'the slow hand-off made no task');
             const c = await queue.counts(p.subject, 'r1');
             assert.strictEqual(c.capped, true);
             assert.strictEqual(c.waiting, 0);
+            assert.strictEqual(await queue.active(p.subject), 2, 'its cell holds no slot');
         });
 
-        await check('the task the cap stopped is not a stop by the person: the same request again answers the capped matrix', async () => {
+        await check('the hand-off the cap stopped is not a stop by the person: the same request again answers the capped matrix', async () => {
             const p = t.network.addUser('cap-race-again');
             await queue.admit({ subject: p.subject, project, session: 'q1', cells: five('q1', { max_usd: 1, request: 'req-q1' }) });
             let release; const gate = new Promise((resolve) => { release = resolve; });
@@ -143,13 +174,12 @@ const { createBenchQueue } = require('../server/domain/bench-queue');
             await queue.drain(p.subject);
             release();
             await handing;
-            const stopped = (await benchRows(p.subject))[3];
-            assert.strictEqual(stopped.state, 'cancelled', 'the cap stopped the task the slow hand-off made');
+            assert.strictEqual((await benchRows(p.subject)).length, 3, 'the cap stopped the slow hand-off before it made a task');
             // Bench sends no Idempotency-Key and tries again after a lost answer: that must not admit a second matrix.
             assert.strictEqual(await queue.recent({ subject: p.subject, request: 'req-q1', since: 0 }), 'q1');
             const again = await queue.admit({ subject: p.subject, project, session: 'q2', cells: five('q2', { max_usd: 1, request: 'req-q1' }), repeatOf: { request: 'req-q1', since: 0 } });
             assert.deepStrictEqual([again.session, again.replay, again.started.length], ['q1', true, 0]);
-            assert.strictEqual((await benchRows(p.subject)).length, 4, 'nothing more started');
+            assert.strictEqual((await benchRows(p.subject)).length, 3, 'nothing more started');
             // The person's own Stop of one of its live tasks still ends it on purpose: the same request then starts anew.
             const [live] = await activeRows(p.subject);
             await t.ctx.tasks.stopTask(live);

@@ -1052,7 +1052,14 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             free = { node: pin || null, hold: null, limits: null, refused: e };
         }
         let inserted = existing;
+        let capped = false;
         if (!inserted) await store.tx(async () => {
+            // A benchmark cell whose matrix spent its cap (plan 280) while the cell was handed off: under the person's
+            // lock, as its task would be written and before anything goes to Run, the cell is capped and nothing is written.
+            if (actorRef && await benchSlots.capAtStart(db, subject, key, (asObject(actorRef) || {}).bench, store.now())) {
+                capped = true;
+                return null;
+            }
             inserted = await db.one(`INSERT INTO run_tasks (id, subject, project_id, repo, ref, prompt, agent, push, pull_request, state, via, idempotency_key, actor_ref, placement_line, placement_option_key, placement_step_kind, pin, goal, mode, model_plan, plan_source, preset, created_at, updated_at, agent_chosen, permission)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12::jsonb, $13, $14, $15, $16, $17::jsonb, $18, $19::jsonb, $20, $21, $22, $22, $23, $24) RETURNING *`,
             [id, subject, project, runArgs.repo || 'bench://', runArgs.ref, runArgs.prompt, agent, !!runArgs.push, !!(runArgs.push && runArgs.push.pull_request), via, key, actorRefValue, placementLine, placementKey, placementKind, pin, runArgs.goal ? JSON.stringify(runArgs.goal) : null, startMode, runArgs.plan ? JSON.stringify(runArgs.plan) : null, runArgs.plan_source || null, runArgs.preset || null, at, agentChosen, PERMISSIONS.has(runArgs.permission) ? runArgs.permission : null]);
@@ -1060,6 +1067,10 @@ function createRunTasks({ store, run, config, log = console, userSettings = null
             await taskOutbox.emitTask(inserted, null);
             return inserted;
         }).catch(async (e) => { await freeRelease(free); throw e; });
+        if (capped) {
+            await freeRelease(free);
+            throw Object.assign(new Error('this benchmark run has spent its cap: nothing more of it starts'), { code: 'codes.bench_spend_cap' });
+        }
         // Sharing (design 2026-11-06): the task is its owner's. The person's default audience for new tasks, then the
         // Share sheet changes just this one. A sharing system that is unavailable leaves the task unreadable to
         // others: every read asks canView, and a missing row answers no.
