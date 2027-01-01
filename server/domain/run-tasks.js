@@ -1809,6 +1809,10 @@ ${String(verdict.check_output || '').slice(0, 50000)}`;
                 if (await benchSlots.active(db, current.subject) >= benchSlots.limit) {
                     return { error: `at most ${benchSlots.limit} of your benchmark tasks run at once: carry this one on when one of them ends`, code: 'codes.bench_concurrency_limit' };
                 }
+                // A matrix that has spent its cap (plan 280) carries nothing on, as its waiting cells never start.
+                if (await benchSlots.capReached(db, current.subject, ref.bench)) {
+                    return { error: `this benchmark run has spent its cap of $${Number(ref.bench.max_usd)}: nothing more of it starts`, code: 'codes.bench_spend_cap' };
+                }
             }
             // A message sent while the last attempt ran rides this one: taken here, in the attempt's own
             // transaction, so exactly one attempt carries each message.

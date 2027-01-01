@@ -1,0 +1,170 @@
+'use strict';
+
+// Plan 280: a benchmark start may name a spending cap (max_usd) for its whole matrix. Codes keeps it with every cell,
+// and once what the matrix's tasks report spending reaches it, nothing more of it starts: no waiting cell, no Continue,
+// no hand-off that was in flight. A matrix without a cap (every one admitted before this) runs as before.
+const assert = require('assert');
+const http = require('http');
+const { boot, check, done } = require('./helpers/boot');
+const { parseArgs } = require('../harness/job');
+const { createBenchQueue } = require('../server/domain/bench-queue');
+
+(async () => {
+    const jobs = [];
+    // A stand-in OpenVibe.Bench: the definition Codes reads before it starts the matrix.
+    const bench = await new Promise((resolve) => {
+        const s = http.createServer((req, res) => {
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ definition: { version: 1, kind: 'text', limits: { usd: 0.05 }, tasks: [{ id: 'a', prompt: 'Say a.' }, { id: 'b', prompt: 'Say b.' }] } }));
+        });
+        s.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const t = await boot({
+        run: {
+            enabled: true,
+            async submit(j) { jobs.push(j); return { id: `job_01J8Z3Q4R5S6T7V8W9X0Y1Z${String(jobs.length).padStart(3, '0')}`, state: 'queued' }; },
+            async cancel(id) { return { id, state: 'cancelled' }; },
+        },
+        env: { CODES_BENCH_URL: `http://127.0.0.1:${bench.address().port}` },
+        benchAttemptEnded: async () => {},
+    });
+    const queue = t.ctx.benchQueue;
+    const store = t.ctx.store;
+    const db = store.db;
+    const quiet = { info() {}, warn() {}, error() {}, log() {} };
+    const project = 'prj_01J8Z3Q4R5S6T7V8W9X0Y1Z2P1';
+    const cell = (session, n, extra = {}) => ({
+        args: parseArgs(JSON.stringify({ kind: 'bench', prompt: `Task ${n}: answer.`, agent: 'deepseek', model: 'deepseek/a' })),
+        actorRef: { bench: { run_id: `brn_${session}`, task_count: 5, session, model: 'deepseek/a', harness: 'deepseek', task_id: `t${n}`, ...extra } },
+    });
+    const five = (session, extra) => [1, 2, 3, 4, 5].map((n) => cell(session, n, extra));
+    const activeRows = (subject) => db.many("SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND state IN ('queued','placed','running') ORDER BY created_at, id", [subject]);
+    const benchRows = (subject) => db.many("SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' ORDER BY created_at, id", [subject]);
+    const end = (row, cost) => t.ctx.tasks.applyJob(row, { id: row.job_id, state: 'succeeded', result: { ok: true, summary: 'ok', output: 'ok', cost_usd: cost } });
+    try {
+        await check('a matrix stops starting tasks once what it spent reaches its cap', async () => {
+            const p = t.network.addUser('cap-person');
+            const first = await queue.admit({ subject: p.subject, project, session: 'c1', cells: five('c1', { max_usd: 0.1, request: 'req-c1' }) });
+            assert.strictEqual(first.started.length, 3);
+            assert.deepStrictEqual(first.counts, { total: 5, running: 3, ended: 0, waiting: 2, max_usd: 0.1, spent_usd: 0, capped: false });
+            const [a, b] = await activeRows(p.subject);
+            await end(a, 0.04);
+            await queue.drain(p.subject);
+            assert.strictEqual((await benchRows(p.subject)).length, 4, 'under the cap the next cell starts');
+            await end(b, 0.07);
+            assert.deepStrictEqual(await queue.drain(p.subject), [], 'at the cap nothing starts');
+            assert.strictEqual((await benchRows(p.subject)).length, 4);
+            assert.deepStrictEqual(await queue.counts(p.subject, 'c1'), { total: 5, running: 2, ended: 3, waiting: 0, max_usd: 0.1, spent_usd: 0.11, capped: true });
+            assert.strictEqual(await queue.waiting(p.subject), 0);
+            // The live tasks end: still nothing starts, however many slots are free.
+            for (const row of await activeRows(p.subject)) await end(row, 0);
+            assert.deepStrictEqual(await queue.drain(p.subject), []);
+            assert.strictEqual(jobs.filter((j) => j.args && /Task 5:/.test(j.args.prompt)).length, 0, 'the fifth cell never reached Run');
+            // The same request sent again (a lost answer) answers the capped matrix: it was not stopped by the person.
+            assert.strictEqual(await queue.recent({ subject: p.subject, request: 'req-c1', since: 0 }), 'c1');
+            // A Continue of one of its tasks is refused too.
+            const [done1] = await benchRows(p.subject);
+            await db.exec("UPDATE run_tasks SET repo = 'https://git.openvibe.codes/bench/fixture.git' WHERE id = $1", [done1.id]);
+            const fresh = await db.one('SELECT * FROM run_tasks WHERE id = $1', [done1.id]);
+            const out = await t.ctx.tasks.continueTask(fresh, { note: 'again' });
+            assert.strictEqual(out.code, 'codes.bench_spend_cap', JSON.stringify(out));
+            const pressed = await t.get(`/api/v1/tasks/${done1.id}/continue`, { method: 'POST', bearer: t.network.userToken(p), json: { note: 'again' } });
+            assert.strictEqual(pressed.status, 409, pressed.text);
+            assert.strictEqual(pressed.json().code, 'codes.bench_spend_cap');
+            assert.strictEqual((await activeRows(p.subject)).length, 0);
+        });
+
+        await check('a matrix without a cap (one admitted before caps) starts every cell whatever it spends', async () => {
+            const p = t.network.addUser('cap-none');
+            const admitted = await queue.admit({ subject: p.subject, project, session: 'n1', cells: five('n1') });
+            assert.deepStrictEqual(admitted.counts, { total: 5, running: 3, ended: 0, waiting: 2 });
+            for (const row of await activeRows(p.subject)) await end(row, 50);
+            await queue.drain(p.subject);
+            assert.strictEqual((await benchRows(p.subject)).length, 5);
+        });
+
+        await check('what the attempts recorded counts when it is more than the result says (a task carried on)', async () => {
+            const p = t.network.addUser('cap-attempts');
+            await queue.admit({ subject: p.subject, project, session: 'a1', cells: five('a1', { max_usd: 1 }) });
+            const [row] = await activeRows(p.subject);
+            await end(row, 0.1);
+            const moved = await db.many('UPDATE codes_attempts SET cost_usd = 1.2 WHERE task_id = $1 RETURNING id', [row.id]);
+            assert.ok(moved.length, 'the task has an attempt');
+            assert.deepStrictEqual(await queue.drain(p.subject), []);
+            const c = await queue.counts(p.subject, 'a1');
+            assert.strictEqual(c.capped, true);
+            assert.strictEqual(c.spent_usd, 1.2 * moved.length);
+        });
+
+        await check('a cap that cannot be read starts nothing (never read as no cap)', async () => {
+            const p = t.network.addUser('cap-broken');
+            await queue.admit({ subject: p.subject, project, session: 'b1', cells: five('b1', { max_usd: 5 }) });
+            await db.exec(`UPDATE codes_bench_waiting SET actor_ref = jsonb_set(actor_ref, '{bench,max_usd}', '"five"'::jsonb) WHERE subject = $1 AND task_id IS NULL`, [p.subject]);
+            const [row] = await activeRows(p.subject);
+            await end(row, 0.01);
+            await assert.rejects(queue.drain(p.subject));
+            assert.strictEqual((await benchRows(p.subject)).length, 3);
+        });
+
+        await check('a hand-off in flight when the cap is reached stops the task it makes', async () => {
+            const p = t.network.addUser('cap-race');
+            await queue.admit({ subject: p.subject, project, session: 'r1', cells: five('r1', { max_usd: 1 }) });
+            // Another Codes process claims the fourth cell and is slow to start it (it sees a free slot: limit 4, so that
+            // no task has to end first, which would let this process's own queue start the cell).
+            let release; const gate = new Promise((resolve) => { release = resolve; });
+            let claimed; const reached = new Promise((resolve) => { claimed = resolve; });
+            const slow = createBenchQueue({ store, log: quiet, limit: 4, tasks: { ...t.ctx.tasks, async start(o) { claimed(); await gate; return t.ctx.tasks.start(o); } } });
+            const handing = slow.drain(p.subject);
+            await reached;
+            // Meanwhile a task ends over the cap: this process caps the matrix, in-flight cell included.
+            const [b] = await activeRows(p.subject);
+            await end(b, 1.1);
+            await queue.drain(p.subject);
+            release();
+            assert.deepStrictEqual(await handing, []);
+            const rows = await benchRows(p.subject);
+            assert.strictEqual(rows.length, 4, 'the slow hand-off made its task');
+            assert.ok(!['queued', 'placed', 'running'].includes(rows[3].state), `and it was stopped: ${rows[3].state}`);
+            const c = await queue.counts(p.subject, 'r1');
+            assert.strictEqual(c.capped, true);
+            assert.strictEqual(c.waiting, 0);
+        });
+
+        const service = t.network.mintService('svc:bench', 'openvibe.codes', ['codes.task.start']);
+        const start = (user, body) => fetch(`${t.base}/api/v1/benchmarks/cap-1/run`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${service}`, 'X-OV-Subject': user.subject, 'X-OV-User-Token': t.network.userToken(user), 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ models: ['deepseek/deepseek-chat'], harnesses: ['deepseek'], repeat: 1, ...body }),
+        });
+
+        await check('Bench\'s start keeps max_usd with the matrix and says what it spent', async () => {
+            const ada = t.network.addUser('cap-ada');
+            for (const bad of ['5', 0, -1, 1000.01, true, [1], { usd: 1 }]) {
+                const res = await start(ada, { max_usd: bad });
+                assert.strictEqual(res.status, 422, `${JSON.stringify(bad)}: ${res.status}`);
+            }
+            assert.strictEqual((await benchRows(ada.subject)).length, 0, 'a refused cap admits nothing');
+            const res = await start(ada, { max_usd: 0.5 });
+            const body = await res.json();
+            assert.strictEqual(res.status, 202, JSON.stringify(body));
+            assert.strictEqual(body.total, 2);
+            assert.strictEqual(body.max_usd, 0.5);
+            assert.strictEqual(body.spent_usd, 0);
+            assert.strictEqual(body.capped, false);
+            for (const row of await benchRows(ada.subject)) assert.strictEqual(row.actor_ref.bench.max_usd, 0.5);
+            // The largest cap there is, just inside the bound, is taken.
+            const top = await start(t.network.addUser('cap-top'), { max_usd: 1000 });
+            assert.strictEqual(top.status, 202);
+            assert.strictEqual((await top.json()).max_usd, 1000);
+            // Without a cap the answer has no spend fields, as before.
+            const bob = t.network.addUser('cap-bob');
+            const plain = await (await start(bob, {})).json();
+            assert.strictEqual(plain.total, 2);
+            assert.ok(!('max_usd' in plain) && !('capped' in plain), JSON.stringify(plain));
+        });
+    } finally {
+        await t.close();
+        await new Promise((resolve) => bench.close(resolve));
+    }
+    done();
+})().catch((e) => { console.error(e); process.exit(1); });
