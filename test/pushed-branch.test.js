@@ -154,6 +154,26 @@ const push = { pushed: true, branch: BRANCH, branch_url: BRANCH_URL, pull_reques
             assert.ok(plain.text.includes(`<a href="${COMPARE}">see the patch</a>`) && plain.text.includes(`<a href="${COMPARE}?expand=1">open it from the branch</a>`), 'an ordinary object: both links');
         });
 
+        // pushed-branch::stored-run-sparse — a file row that is not a file (null, no path) is skipped, never a 500.
+        await check('pushed-branch::stored-run-sparse: the Run page skips an unusable file row and keeps the branch and the patch', async () => {
+            const SPARSE = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FB9';
+            const MIXED = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FBA';
+            await seed(SPARSE, 'Fix the nav again', 'succeeded', JSON.stringify({ ok: true, base: 'main', push, patch: PATCH, files: [null] }));
+            await seed(MIXED, 'Fix the nav once more', 'succeeded', JSON.stringify({ ok: true, base: 'main', push, patch: PATCH, files: [null, { added: 2 }, { path: 'README.md', added: 1, removed: 1 }] }));
+            const page = await t.get(`/run/tasks/${SPARSE}`, { as: ada });
+            assert.strictEqual(page.status, 200, page.text.slice(0, 300));
+            assert.ok(!page.text.includes('Changed files'), 'no file table for a list with no file in it');
+            assert.ok(page.text.includes(`<a href="${COMPARE}">see the patch</a>`), 'the branch and its patch link');
+            assert.ok(page.text.includes(`<a href="${COMPARE}?expand=1">open it from the branch</a>`), 'the pull request from the branch');
+            assert.strictEqual(count(page.text, 'data-patch>'), 1, 'the patch, once');
+            assert.ok(!page.text.includes('No files changed'), 'never "No files changed"');
+            const mixed = await t.get(`/run/tasks/${MIXED}`, { as: ada });
+            assert.strictEqual(mixed.status, 200, mixed.text.slice(0, 300));
+            assert.strictEqual(count(mixed.text, '<tr>'), 1, 'README.md alone: one file row');
+            assert.ok(mixed.text.includes('<code>README.md</code>'), 'and it is README.md');
+            assert.strictEqual(count(mixed.text, 'data-patch>'), 1, 'with the patch, once');
+        });
+
         await check('a task that sent no result is not a task that changed nothing', async () => {
             await seed(NO_RESULT, 'Fix the logo', 'failed', null);
             const page = await t.get(`/tasks/${NO_RESULT}`, { as: ada });

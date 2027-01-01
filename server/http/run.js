@@ -312,7 +312,8 @@ ${defaults}`;
     function resultHtml(row, { session = false } = {}) {
         // A result stored as JSON text reads the same as the object it holds: every field below comes from it.
         const d = asObject(row.result) || {};
-        const files = Array.isArray(d.files) ? d.files : [];
+        // Only a row that names its file counts, as in the chat card and C4: a null or pathless row is skipped, not read.
+        const files = Array.isArray(d.files) ? d.files.filter((f) => f && f.path) : [];
         const push = asObject(d.push);
         const pushed = pushedBranch(d);
         const verdict = row.state !== 'succeeded'
