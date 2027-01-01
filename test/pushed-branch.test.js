@@ -77,6 +77,83 @@ const push = { pushed: true, branch: BRANCH, branch_url: BRANCH_URL, pull_reques
             assert.ok(!page.text.includes('No files changed'), 'never "No files changed"');
         });
 
+        // pushed-branch::patch-without-files — the count comes from the file list alone, the diff stands on its own.
+        const PATCH = '@@ -1 +1 @@\n-teh\n+the\n';
+        const PATCH_ONLY = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FB5';
+        const PATCH_FILES = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FB6';
+        await seed(PATCH_ONLY, 'Fix the title', 'succeeded', { ok: true, base: 'main', patch: PATCH, push });
+        await seed(PATCH_FILES, 'Fix the title again', 'succeeded', { ok: true, base: 'main', files: [{ path: 'README.md', added: 1, removed: 1 }], patch: PATCH, push });
+        const count = (text, needle) => text.split(needle).length - 1;
+
+        await check('pushed-branch::patch-without-files: the chat card shows the branch, its patch link and the diff, with no invented count', async () => {
+            const page = await t.get(`/tasks/${PATCH_ONLY}`, { as: ada });
+            assert.strictEqual(page.status, 200, page.text.slice(0, 200));
+            assert.ok(!/\d+ files? changed/.test(page.text), 'no "0 files changed" above a real edit');
+            assert.ok(page.text.includes(`<a href="${COMPARE}" rel="noopener noreferrer">See the patch</a>`), 'the patch on its branch');
+            assert.strictEqual(count(page.text, '<details class="ch-diff">'), 1, 'the diff, once');
+            assert.ok(page.text.includes('+the'), 'with the edit in it');
+            const full = await t.get(`/tasks/${PATCH_FILES}`, { as: ada });
+            assert.ok(full.text.includes('<b>1 file changed</b>') && full.text.includes('<code>README.md</code>'), 'with README.md: 1 file');
+            assert.strictEqual(count(full.text, '<details class="ch-diff">'), 1, 'and one diff');
+        });
+
+        await check('pushed-branch::patch-without-files: the C4 Changes panel says the same', async () => {
+            const express = require('express');
+            const http = require('http');
+            const { createC4Routes } = require('../server/http/c4');
+            const app = express();
+            app.use((req, res, next) => { req.viewer = { kind: 'user', subject: ada.subject, name: 'Ada' }; next(); });
+            app.use(createC4Routes({ ...t.ctx, chatShell: null }));
+            const server = await new Promise((resolve) => { const s = http.createServer(app); s.listen(0, '127.0.0.1', () => resolve(s)); });
+            try {
+                const changes = async (id) => {
+                    const r = await fetch(`http://127.0.0.1:${server.address().port}/tasks/${id}`);
+                    const text = await r.text();
+                    assert.strictEqual(r.status, 200, text.slice(0, 300));
+                    const m = /<section id="changes" class="c4-panel" role="tabpanel">([\s\S]*?)<\/section><section id="proof"/.exec(text);
+                    assert.ok(m, 'the Changes panel');
+                    return m[1];
+                };
+                const only = await changes(PATCH_ONLY);
+                assert.ok(!/\d+ files? changed/.test(only), 'no "0 files changed" above a real edit');
+                assert.ok(only.includes(`The changes are on <a href="${BRANCH_URL}" rel="noopener noreferrer"><code>${BRANCH}</code></a>.`), 'the branch');
+                assert.ok(only.includes(`href="${COMPARE}"`) && only.includes('See the patch on GitHub'), 'its patch');
+                assert.strictEqual(count(only, 'class="c4-diff"'), 1, 'the diff, once');
+                const full = await changes(PATCH_FILES);
+                assert.ok(full.includes('1 file changed') && full.includes('<code>README.md</code>'), 'with README.md: 1 file');
+                assert.ok(!full.includes('The changes are on'), 'no second line for the same work');
+                assert.strictEqual(count(full, 'class="c4-diff"'), 1, 'and one diff');
+            } finally {
+                await new Promise((resolve) => server.close(resolve));
+            }
+        });
+
+        await check('pushed-branch::patch-without-files: the Run page shows the patch, never "No files changed" above it', async () => {
+            const T = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FB8';
+            await seed(T, 'Fix the title, not pushed', 'succeeded', { ok: true, base: 'main', patch: PATCH });
+            for (const id of [PATCH_ONLY, T]) {
+                const page = await t.get(`/run/tasks/${id}`, { as: ada });
+                assert.strictEqual(page.status, 200, page.text.slice(0, 200));
+                assert.ok(!page.text.includes('No files changed'), `${id}: no "No files changed" above the patch`);
+                assert.strictEqual(count(page.text, 'data-patch>'), 1, `${id}: the patch, once`);
+            }
+        });
+
+        // pushed-branch::stored-run — a result kept as JSON text reads as the object it holds.
+        await check('pushed-branch::stored-run: the Run page reads a result stored as text like the object', async () => {
+            const T = 'tsk_01ARZ3NDEKTSV4RRFFQ69G5FB7';
+            await seed(T, 'Fix the nav', 'succeeded', JSON.stringify({ ok: true, base: 'main', push }));
+            const stored = await db.one('SELECT jsonb_typeof(result) AS kind FROM run_tasks WHERE id = $1', [T]);
+            assert.strictEqual(stored.kind, 'string', 'the row holds the result as JSON text');
+            const page = await t.get(`/run/tasks/${T}`, { as: ada });
+            assert.strictEqual(page.status, 200, page.text.slice(0, 200));
+            assert.ok(page.text.includes(`<a href="${COMPARE}">see the patch</a>`), 'the patch link');
+            assert.ok(page.text.includes(`<a href="${COMPARE}?expand=1">open it from the branch</a>`), 'the pull request from the branch');
+            assert.ok(page.text.includes('the pull request was not opened (GitHub answered 422)'), 'and why it did not open');
+            const plain = await t.get(`/run/tasks/${ONLY_BRANCH}`, { as: ada });
+            assert.ok(plain.text.includes(`<a href="${COMPARE}">see the patch</a>`) && plain.text.includes(`<a href="${COMPARE}?expand=1">open it from the branch</a>`), 'an ordinary object: both links');
+        });
+
         await check('a task that sent no result is not a task that changed nothing', async () => {
             await seed(NO_RESULT, 'Fix the logo', 'failed', null);
             const page = await t.get(`/tasks/${NO_RESULT}`, { as: ada });

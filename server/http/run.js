@@ -310,9 +310,10 @@ ${defaults}`;
     /** The end of a task: the verdict, what the agents said, the files and the patch. With the session on the page (`session`),
      *  its closing card already says how it ended and the agents' last words, so only a failure keeps its notice. */
     function resultHtml(row, { session = false } = {}) {
-        const d = row.result || {};
+        // A result stored as JSON text reads the same as the object it holds: every field below comes from it.
+        const d = asObject(row.result) || {};
         const files = Array.isArray(d.files) ? d.files : [];
-        const push = d.push || null;
+        const push = asObject(d.push);
         const pushed = pushedBranch(d);
         const verdict = row.state !== 'succeeded'
             ? html`<p class="run-notice run-notice-error">${row.state === 'expired' ? 'No machine of yours took the task in time. Is it online at openvibe.my/#machines, with the Codes job runner?' : row.error || STATE_LABEL[row.state]}</p>`
@@ -322,7 +323,7 @@ ${defaults}`;
         return html`<section class="run-result">${ended ? verdict : ''}
 ${d.summary && !session ? html`<h2>What the agent said</h2><pre tabindex="0" class="run-summary">${d.summary}</pre>` : ''}
 ${push ? (push.pushed ? html`<p>Pushed ${pushed && pushed.href ? html`<a href="${pushed.href}">${pushed.branch}</a>` : String(push.branch || 'a branch')}${push.pull_request ? html` · <a href="${push.pull_request}">pull request</a>` : ''}${push.pull_request_error ? html` · the pull request was not opened (${push.pull_request_error})${pushed && pushed.open ? html` · <a href="${pushed.open}">open it from the branch</a>` : ''}` : ''}</p>` : html`<p class="muted">Not pushed: ${push.reason}</p>`) : ''}
-${files.length ? html`<h2>Changed files</h2><table class="run-files"><tbody>${files.map((f) => html`<tr><td><code>${f.path}</code></td><td class="add">+${f.added == null ? '·' : f.added}</td><td class="del">−${f.removed == null ? '·' : f.removed}</td></tr>`)}</tbody></table>` : (pushed ? html`<p class="muted">The changes are on ${pushed.branch}${pushed.compare ? html`: <a href="${pushed.compare}">see the patch</a>` : ''}.</p>` : row.state === 'succeeded' ? html`<p class="muted">No files changed.</p>` : '')}
+${files.length ? html`<h2>Changed files</h2><table class="run-files"><tbody>${files.map((f) => html`<tr><td><code>${f.path}</code></td><td class="add">+${f.added == null ? '·' : f.added}</td><td class="del">−${f.removed == null ? '·' : f.removed}</td></tr>`)}</tbody></table>` : (pushed ? html`<p class="muted">The changes are on ${pushed.branch}${pushed.compare ? html`: <a href="${pushed.compare}">see the patch</a>` : ''}.</p>` : row.state === 'succeeded' && !d.patch ? html`<p class="muted">No files changed.</p>` : '')}
 ${d.patch ? html`<h2>The patch${d.patch_truncated ? ' (cut)' : ''}</h2><pre tabindex="0" class="run-patch" data-patch>${d.patch}</pre>` : ''}
 ${typeof d.duration_ms === 'number' ? html`<p class="muted">${Math.round(d.duration_ms / 1000)} s on your machine${d.cost_usd ? ` · about $${Number(d.cost_usd).toFixed(4)} of model use on your own keys` : ''}</p>` : ''}
 </section>`;

@@ -430,13 +430,17 @@ function createChatRoutes(ctx) {
             // An AI refusal in words above; its status and code here, folded (UI note #824).
             if (words.aiReason(note)) parts.push(`<details class="ch-why"><summary>Details</summary><pre tabindex="0">${esc(String(note).trim())}</pre></details>`);
         }
-        if (files.length || patch) {
+        // The count comes from the file list alone, and the diff stands on its own: a result with a patch but no list
+        // says where the work is and shows the diff, never "0 files changed" above a real edit.
+        const diff = patch ? `<details class="ch-diff"><summary>The diff${result.patch_truncated ? ' (cut to fit)' : ` · ${patch.split('\n').length} lines`}</summary><pre tabindex="0">${esc(patch)}</pre></details>` : '';
+        if (files.length) {
             const added = files.reduce((n, f) => n + (Number(f.added) || 0), 0), removed = files.reduce((n, f) => n + (Number(f.removed) || 0), 0);
             parts.push(fold('files', `<b>${files.length} file${files.length === 1 ? '' : 's'} changed</b><span class="ch-add">+${added}</span><span class="ch-del">−${removed}</span>`,
-                `<ul>${files.map((f) => `<li><code>${esc(f.path)}</code><span class="ch-add">+${esc(f.added ?? '·')}</span><span class="ch-del">−${esc(f.removed ?? '·')}</span></li>`).join('')}</ul>${patch ? `<details class="ch-diff"><summary>The diff${result.patch_truncated ? ' (cut to fit)' : ` · ${patch.split('\n').length} lines`}</summary><pre tabindex="0">${esc(patch)}</pre></details>` : ''}`));
-        } else if (pushed) {
+                `<ul>${files.map((f) => `<li><code>${esc(f.path)}</code><span class="ch-add">+${esc(f.added ?? '·')}</span><span class="ch-del">−${esc(f.removed ?? '·')}</span></li>`).join('')}</ul>${diff}`));
+        } else {
             // The branch holds the work even when this result kept no file list: never a silent "nothing changed".
-            parts.push(`<p class="ch-res-line">${ico('files')}<span>The changes are on ${branchLink(pushed)}.${pushed.compare ? ` <a href="${esc(pushed.compare)}" rel="noopener noreferrer">See the patch</a>` : ''}</span></p>`);
+            if (pushed) parts.push(`<p class="ch-res-line">${ico('files')}<span>The changes are on ${branchLink(pushed)}.${pushed.compare ? ` <a href="${esc(pushed.compare)}" rel="noopener noreferrer">See the patch</a>` : ''}</span></p>`);
+            if (diff) parts.push(diff);
         }
         if (proof.length) {
             const passed = proof.filter((p) => p.ok && !p.skipped).length;

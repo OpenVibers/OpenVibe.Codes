@@ -271,6 +271,9 @@ function createC4Routes(ctx) {
     /** A pushed branch by name, linked to its page when the result gave an https one. */
     const branchLink = (p) => (p.href ? `<a href="${esc(p.href)}" rel="noopener noreferrer"><code>${esc(p.branch)}</code></a>` : `<code>${esc(p.branch)}</code>`);
 
+    /** Where the work is when the result kept no file list: the branch, and its patch on GitHub when there is one. */
+    const seeOnBranch = (p) => `<p class="c4-panel-lede">The changes are on ${branchLink(p)}.</p>${p.compare ? `<p><a class="c4-opill" href="${esc(p.compare)}" rel="noopener noreferrer">${icon('<path d="M14 3h7v7M21 3l-9 9"/><path d="M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/>')}<span>See the patch on GitHub</span></a></p>` : ''}`;
+
     /** The Changes panel: the changed files first, then the diff itself, folded out. */
     const changesPanel = (row) => {
         const result = asObject(row.result) || {};
@@ -281,12 +284,16 @@ function createC4Routes(ctx) {
             if (['queued', 'placed', 'running'].includes(row.state)) return '<p class="c4-muted">The changes appear here when the task ends.</p>';
             // A pushed branch holds the work even when this result kept no file list, and a task that sent no result
             // never said what it changed: neither is "changed no files".
-            if (pushed) return `<p class="c4-panel-lede">The changes are on ${branchLink(pushed)}.</p>${pushed.compare ? `<p><a class="c4-opill" href="${esc(pushed.compare)}" rel="noopener noreferrer">${icon('<path d="M14 3h7v7M21 3l-9 9"/><path d="M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/>')}<span>See the patch on GitHub</span></a></p>` : ''}`;
+            if (pushed) return seeOnBranch(pushed);
             return `<p class="c4-muted">${asObject(row.result) ? 'This task changed no files.' : 'This task ended before it said what it changed.'}</p>`;
         }
+        // The count comes from the file list alone; a patch without one says where the work is, never "0 files changed".
         const added = files.reduce((n, f) => n + (Number(f.added) || 0), 0);
         const removed = files.reduce((n, f) => n + (Number(f.removed) || 0), 0);
-        return `<p class="c4-panel-lede">${files.length} file${files.length === 1 ? '' : 's'} changed · <span class="c4-add">+${added}</span> <span class="c4-del">−${removed}</span>${pushed ? ` · on ${branchLink(pushed)}` : ''}</p>
+        const lede = files.length
+            ? `<p class="c4-panel-lede">${files.length} file${files.length === 1 ? '' : 's'} changed · <span class="c4-add">+${added}</span> <span class="c4-del">−${removed}</span>${pushed ? ` · on ${branchLink(pushed)}` : ''}</p>`
+            : (pushed ? seeOnBranch(pushed) : '');
+        return `${lede}
 ${files.length ? `<ul class="c4-filelist c4-filelist-counts">${files.map((f) => `<li><code>${esc(f.path)}</code><span class="c4-add">+${f.added == null ? '·' : esc(f.added)}</span><span class="c4-del">−${f.removed == null ? '·' : esc(f.removed)}</span></li>`).join('')}</ul>` : ''}
 ${patch ? `<details class="c4-fold c4-fold-wide"><summary><span class="c4-row-label">The diff</span><span class="c4-row-note">${result.patch_truncated ? 'cut to fit' : `${patch.split('\n').length} lines`}</span>${pill('Show', 'skill')}</summary><div class="c4-row-body"><pre tabindex="0" class="c4-diff">${esc(patch)}</pre></div></details>` : ''}`;
     };
