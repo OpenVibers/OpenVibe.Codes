@@ -152,9 +152,11 @@ const TASK_KEYED = [
     // The approvals the person decided, and the ones still waiting when their account is erased.
     { table: 'codes_approvals', file: 'approvals.json', columns: 'l.id, l.task_id, l.tool, l.summary, l.decision, l.message, l.created_at, l.decided_at', order: 'l.created_at ASC', kind: 'approvals', max: TASK_ROWS_MAX },
     // A message sent while an attempt ran (ask 354): what the person said, taken by the next attempt.
-    // Its task_id is a foreign key to run_tasks with ON DELETE CASCADE (0039): a task child the schema proves.
+    // Its task_id is a foreign key to run_tasks with ON DELETE CASCADE (0039), but run_tasks is kept by the table map
+    // (extraErase deletes it), so the cascade proves nothing to uncovered() (openvibe-sdk 0.269): like the others, its
+    // rows are erased by extraErase by task_id, before the task.
     {
-        table: 'codes_task_messages', key: 'task_id', parent: 'run_tasks', file: 'task-messages.json',
+        table: 'codes_task_messages', file: 'task-messages.json',
         columns: 'l.id, l.task_id, l.n, l.text, l.state, l.created_at',
         order: 'l.n ASC', kind: 'task_messages', max: TASK_ROWS_MAX,
     },
@@ -164,8 +166,10 @@ const TASK_KEYED = [
 ];
 
 // What uncovered() is told about these rows (plan W3-RIGHTS-01). A table counts as a task child only where the
-// schema proves it: an entry with key and parent names a foreign key to an owned table declared ON DELETE CASCADE.
-// The others have no such key (task_id is a plain column), so what covers them is this module's own extraExport and
+// schema proves it: an entry with key and parent names a foreign key to an owned table declared ON DELETE CASCADE,
+// whose rows the table map deletes (openvibe-sdk 0.269: a parent it keeps or anonymizes proves no child). The others
+// have no such key (task_id is a plain column) or hang under run_tasks, which the table map keeps for extraErase to
+// delete, so what covers them is this module's own extraExport and
 // extraErase, which find their rows through run_tasks.subject and go by task_id: they are named in `tables` as rows
 // the service handles, with the column its erase goes by ({ table, handles: ['task_id'] }), never by name alone
 // (openvibe-sdk 0.256 uncovered() refuses a bare name in `tables` as in `taskKeyed`).

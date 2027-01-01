@@ -130,9 +130,12 @@ async function startNetworkStub() {
         });
 
         await check('a task child is declared only where the schema proves it, never by name alone', async () => {
-            assert.ok(COVERAGE.taskKeyed.length > 0, 'at least one proven task child');
             for (const link of COVERAGE.taskKeyed) {
                 assert.deepStrictEqual(Object.keys(link).sort(), ['key', 'parent', 'table'], `${link.table}: { table, key, parent }`);
+                // A parent the table map keeps or anonymizes stays, so its cascade never fires (openvibe-sdk 0.269).
+                for (const t of TABLES.filter((e) => e.table === link.parent)) {
+                    assert.ok(!t.erase || t.erase === 'delete', `${link.table}: its parent ${link.parent} is deleted by the table map, not kept`);
+                }
             }
             const keys = await cascadingKeys(db);
             const owner = (table) => TABLES.find((t) => t.table === table && t.subject);
@@ -155,6 +158,11 @@ async function startNetworkStub() {
             // The control: a task-keyed table with a plain task_id column (no foreign key) cannot pass as a child.
             assert.ok(!keys.has('codes_attempts.task_id>run_tasks'), 'codes_attempts has no cascading key to run_tasks');
             assert.ok(handled.has('codes_attempts'), 'so it is covered by the service, not as a task child');
+            // A cascading key to run_tasks is not enough either: the table map keeps run_tasks (extraErase deletes it),
+            // so codes_task_messages is covered by the service's own erase, by task_id, not as a task child.
+            assert.ok(keys.has('codes_task_messages.task_id>run_tasks'), 'codes_task_messages cascades from run_tasks');
+            assert.ok(TABLES.find((t) => t.table === 'run_tasks').erase.keep, 'run_tasks is kept by the table map');
+            assert.ok(handled.has('codes_task_messages') && !linked.has('codes_task_messages'), 'so codes_task_messages is covered by the service');
         });
 
         await check('an unsigned delivery is refused', async () => {
