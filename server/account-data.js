@@ -180,18 +180,24 @@ async function exists(q, table) {
     return Boolean(await q.maybe('SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1', [table]));
 }
 
-function create({ db, log = console }) {
+// rowsMax lowers every task-keyed cap (tests only; left out, each entry keeps its own max).
+function create({ db, log = console, rowsMax = null }) {
+    if (rowsMax !== null && !(Number.isInteger(rowsMax) && rowsMax > 0)) throw new TypeError('account-data: rowsMax must be a positive integer');
     return createAccountData({
         db, service: 'codes', tables: TABLES, log,
-        // The task-keyed rows of their tasks, newest tasks first (at most max rows each).
+        // The task-keyed rows of their tasks, newest tasks first (at most max rows each). One row past the cap is read
+        // so a file that was cut says so (truncated: true): the part's truncated list and its README then name it,
+        // instead of a short copy going out as if it were whole. Exactly max rows is complete and marks nothing.
         extraExport: async (d, subject) => {
             const files = [];
             for (const k of TASK_KEYED) {
                 if (!k.file || !(await exists(d, k.table))) continue;
+                const max = rowsMax ?? k.max;
                 const rows = await d.many(
                     `SELECT ${k.columns} FROM ${k.table} l JOIN run_tasks r ON r.id = l.task_id
-                     WHERE r.subject = $1 ORDER BY r.created_at DESC, ${k.order} LIMIT ${k.max}`, [subject]);
-                if (rows.length) files.push({ name: k.file, content: rows });
+                     WHERE r.subject = $1 ORDER BY r.created_at DESC, ${k.order} LIMIT ${max + 1}`, [subject]);
+                if (rows.length > max) files.push({ name: k.file, content: rows.slice(0, max), truncated: true });
+                else if (rows.length) files.push({ name: k.file, content: rows });
             }
             return files;
         },
