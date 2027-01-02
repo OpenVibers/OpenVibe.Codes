@@ -146,6 +146,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
 
     const benchStarting = new Set();   // the people a benchmark start is under way for (POST /benchmarks/:id/run)
     const BENCH_REPEAT_MS = 10 * 60_000;
+    /** The largest spending cap a benchmark start may name (plan 280); Bench states the price, this only bounds the input. */
+    const BENCH_MAX_USD = 1000;
 
     /** The route's guard: the service token, its capability and the person it acts for → req.principal. */
     const guard = (cap) => async (req, res, next) => {
@@ -722,13 +724,19 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         }
         const available = new Set(harnesses.list().map((h) => h.id));
         if (requestedHarnesses.some((h) => !available.has(h))) return problem(req, res, 422, 'codes.bench_harness_unknown', 'A harness is not in GET /api/v1/harnesses.');
+        // A spending cap for the whole matrix (plan 280), optional: kept with every cell, and once what its tasks report
+        // spending reaches it nothing more of it starts (bench-queue.js capSpent). Without one nothing changes.
+        const maxUsd = b.max_usd == null ? null : b.max_usd;
+        if (maxUsd != null && !(typeof maxUsd === 'number' && Number.isFinite(maxUsd) && maxUsd > 0 && maxUsd <= BENCH_MAX_USD)) {
+            return problem(req, res, 422, 'codes.bench_invalid', `max_usd is a dollar amount above 0 and at most ${BENCH_MAX_USD}.`);
+        }
         // A start sent twice must not start two matrices: each one costs the person model time. Bench gives up on
         // this answer after 15 seconds and tells the person to try again, and a double click sends it twice at once,
         // and Bench sends no Idempotency-Key. So one start per person is under way in this process at a time (another
         // meanwhile is 429, never 409, which Bench's run form reads as a cost confirmation), and without a key the same
         // request again within ten minutes answers the matrix it admitted instead of admitting another (benchLine.recent,
         // checked again under the person's lock when it is admitted). A matrix the person stopped is never answered again.
-        const request = requestKey ? null : crypto.createHash('sha256').update(JSON.stringify([String(req.params.id), models, requestedHarnesses, repeat])).digest('hex').slice(0, 32);
+        const request = requestKey ? null : crypto.createHash('sha256').update(JSON.stringify([String(req.params.id), models, requestedHarnesses, repeat, ...(maxUsd != null ? [maxUsd] : [])])).digest('hex').slice(0, 32);
         const repeatOf = request ? { request, since: store.now() - BENCH_REPEAT_MS } : null;
         if (benchStarting.has(p.subject)) return problem(req, res, 429, 'codes.bench_start_in_progress', 'This benchmark run is still being started; its tasks appear in your list.');
         benchStarting.add(p.subject);
@@ -788,7 +796,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
                 const limits = definition.limits || {};
                 const args = parseArgs(JSON.stringify({ kind: 'bench', prompt, agent: harness, model, limits }));
                 cells.push({ args,
-                    actorRef: { bench: { ...(request ? { request } : {}), run_id: runId, task_count: matrix.filter((x) => x.model === model && x.harness === harness && x.repetition === repetition).length, benchmark: `${req.params.id}@${Number(definition.version) || 1}`, session, model, provider: (harnessOffer && harnessOffer.provider) || String(model).split('/')[0] || 'unknown', harness, harness_version: (harnessOffer && harnessOffer.version) || 'unknown', repetition, task_id: String(task.id), kind: definition.kind, expected: task.expected, judges: definition.judges || [], scoring: definition.scoring || {}, limits: definition.limits || {} } } });
+                    actorRef: { bench: { ...(request ? { request } : {}), ...(maxUsd != null ? { max_usd: maxUsd } : {}), run_id: runId, task_count: matrix.filter((x) => x.model === model && x.harness === harness && x.repetition === repetition).length, benchmark: `${req.params.id}@${Number(definition.version) || 1}`, session, model, provider: (harnessOffer && harnessOffer.provider) || String(model).split('/')[0] || 'unknown', harness, harness_version: (harnessOffer && harnessOffer.version) || 'unknown', repetition, task_id: String(task.id), kind: definition.kind, expected: task.expected, judges: definition.judges || [], scoring: definition.scoring || {}, limits: definition.limits || {} } } });
             }
             let admitted;
             try { admitted = await benchLine.admit({ subject: p.subject, project, via: p.via, session, cells, key: requestKey || null, dailyCap: config.bench.dailyTasks, repeatOf }); }
@@ -810,7 +818,8 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const rows = await db.many("SELECT * FROM run_tasks WHERE subject = $1 AND actor_ref ? 'bench' AND actor_ref->'bench'->>'session' = $2 ORDER BY created_at, id", [subject, session]);
         const tasksOf = rows.map((row) => taskStore.present(row));
         const c = await benchLine.counts(subject, session);
-        return { session, created, tasks: tasksOf, task: tasksOf[0] || null, total: c.total, running: c.running, ended: c.ended, waiting: c.waiting, limit: benchLine.limit };
+        const cap = c.max_usd != null ? { max_usd: c.max_usd, spent_usd: c.spent_usd, capped: c.capped } : {};
+        return { session, created, tasks: tasksOf, task: tasksOf[0] || null, total: c.total, running: c.running, ended: c.ended, waiting: c.waiting, limit: benchLine.limit, ...cap };
     }
 
     /** A benchmark session id as Codes makes them (`<benchmark>:<ms>:<random>`): printable, short. */
@@ -937,6 +946,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
             : await taskStore.messageTask(row, { note: text, askedAt });
         if (out.error) {
             if (out.code === 'codes.bench_concurrency_limit') return problem(req, res, 429, out.code, out.error);
+            if (out.code === 'codes.bench_spend_cap') return problem(req, res, 409, out.code, out.error);
             if (out.code === 'codes.free_minutes_used') return problem(req, res, 429, out.code, out.error);
             if (out.error === 'no such task') return problem(req, res, 404, 'codes.task_not_found', out.error);
             if (/needs words|at most/.test(out.error)) return problem(req, res, 422, 'codes.message_invalid', out.error);
@@ -985,6 +995,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const out = await taskStore.continueTask(row, { note: note || (typeof b.text === 'string' ? b.text.slice(0, 4000) : null), agent, model, effort, askedAt });
         // A benchmark task is carried on only into a free one of the person's three benchmark slots (plan 276).
         if (out.code === 'codes.bench_concurrency_limit') return problem(req, res, 429, out.code, out.error);
+        if (out.code === 'codes.bench_spend_cap') return problem(req, res, 409, out.code, out.error);
         if (out.error) return problem(req, res, out.code === 'codes.free_minutes_used' ? 429 : 409, out.code === 'codes.free_minutes_used' ? out.code : 'codes.task_conflict', out.error);
         // One continuation at a time: an attempt that is already live answers this press, and no second one starts.
         if (!out.live) log.info(`[Codes] task ${row.id} carried on (${agent ? `with ${agent}` : 'by the owner'})`);
@@ -1004,6 +1015,7 @@ function createTasksApi({ config, store, keys, run, harnesses, actorLimits, forg
         const text = typeof b.text === 'string' ? b.text : (typeof b.note === 'string' ? b.note : null);
         const out = await taskStore.messageTask(row, { note: text, askedAt });
         if (out.code === 'codes.bench_concurrency_limit') return problem(req, res, 429, out.code, out.error);
+        if (out.code === 'codes.bench_spend_cap') return problem(req, res, 409, out.code, out.error);
         if (out.error) {
             if (out.code === 'codes.free_minutes_used') return problem(req, res, 429, out.code, out.error);
             const status = out.error === 'no such task' ? 404 : /needs words|at most/.test(out.error) ? 422 : 409;
