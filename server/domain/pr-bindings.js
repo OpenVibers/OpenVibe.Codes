@@ -261,10 +261,12 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
      * task stopped), so a person's stop, a merge or a close also ends the worker, not only the binding. Only tasks a wake
      * started (pr_wake_deliveries) with a Run job; the ticket's own task is never touched. When Run does not confirm a
      * cancel, that task is left as it is and HaltUnconfirmed is thrown after the others were tried, so the event is
-     * retried: a delivery for a PR whose bindings ended calls this again first. → the ids stopped.
+     * retried: a delivery for a PR whose bindings ended calls this again first, and the PR is kept
+     * (pr_lifecycle.halt_unconfirmed_at) so sweepUnsettled calls it again when no delivery is left. → the ids stopped.
      */
     async function haltEnded(repo, number) {
         if (!tasks || typeof tasks.stopTask !== 'function') return [];
+        const since = store.now();
         const live = await db.many(`SELECT t.* FROM run_tasks t WHERE t.job_id IS NOT NULL AND t.id IN (
             SELECT d.wake_id FROM pr_wake_deliveries d JOIN pr_bindings b ON b.id = d.binding_id
             WHERE b.repo = $1 AND b.pr_number = $2 AND b.state = 'ended')`, [repo, number]);
@@ -282,7 +284,17 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             }
         }
         if (halted.length) log.info(`[Codes] pr-follow ${repo}#${number}: stopped ${halted.join(', ')} (the binding ended)`);
-        if (unconfirmed.length) throw new HaltUnconfirmed(`Run did not confirm the cancel of ${unconfirmed.join(', ')} on ${repo}#${number}; retry later`);
+        if (unconfirmed.length) {
+            // Kept, so the settlement sweep cancels it again when no delivery is left to retry (a wake the sweep sent,
+            // a Run receipt): the person was told the worker stopped. Its own statement, never under another lock.
+            await db.exec(`INSERT INTO pr_lifecycle (repo, pr_number, halt_unconfirmed_at) VALUES ($1, $2, $3)
+                ON CONFLICT (repo, pr_number) DO UPDATE SET halt_unconfirmed_at = GREATEST(pr_lifecycle.halt_unconfirmed_at, EXCLUDED.halt_unconfirmed_at)`,
+            [repo, number, store.now()]);
+            throw new HaltUnconfirmed(`Run did not confirm the cancel of ${unconfirmed.join(', ')} on ${repo}#${number}; retry later`);
+        }
+        // Every follow-up read above is stopped; a halt another call could not confirm meanwhile stays kept.
+        await db.exec(`UPDATE pr_lifecycle SET halt_unconfirmed_at = NULL WHERE repo = $1 AND pr_number = $2
+            AND halt_unconfirmed_at < $3`, [repo, number, since]);
         return halted;
     }
 
@@ -637,9 +649,17 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
     // Older accepted deliveries may have no further webhook coming. Visit a bounded page per tick,
     // rotating past unavailable PRs. Only a claimed retry spends the one sweep attempt; ordinary
     // redelivery and Run receipts can still settle an unknown result with the original key.
+    // A follow-up that runs on although its binding ended, whose cancel Run did not confirm, is cancelled again here: only
+    // haltEnded, never a wake. A PR whose cancel fails again is kept with a later time, so the oldest go first.
     let sweepAfter = '';
     async function sweepUnsettled() {
         if (!enabled || config.drill) return;
+        const halts = await db.many(`SELECT repo, pr_number FROM pr_lifecycle WHERE halt_unconfirmed_at IS NOT NULL
+            ORDER BY halt_unconfirmed_at, repo, pr_number LIMIT 10`);
+        for (const h of halts) {
+            try { await haltEnded(h.repo, h.pr_number); }
+            catch { log.warn(`[Codes] pr-follow: could not stop the ended follow-ups of ${h.repo}#${h.pr_number}`); }
+        }
         const rows = await db.many(`SELECT * FROM pr_bindings
             WHERE state = 'active' AND role IN ('verify', 'fix') AND id > $1
               AND wake_claim IS NOT NULL AND wake_claim->>'automatic' = 'true'
@@ -652,6 +672,8 @@ function createPrBindings({ store, tasks, outbox = null, config = {}, log = cons
             try {
                 await wake([b], { roles: new Set([b.role]), eventId: claim.eventId, eventAt: claim.at,
                     reason: 'settlement', sweep: claim });
+                // Its result is not read: a cancel Run did not confirm after acceptance is kept by haltEnded for the
+                // next tick, because this binding, now ended, is not swept again.
             } catch {
                 log.warn(`[Codes] pr-follow: could not reconcile ${b.repo}#${b.pr_number}`);
             }

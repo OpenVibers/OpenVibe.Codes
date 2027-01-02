@@ -46,6 +46,8 @@ const deadline = (promise) => {
     const byKey = new Map();
     const byId = new Map();
     let next = null;
+    const cancels = [];
+    let cancelFault = null;
     const mint = (o) => {
         if (byKey.has(o.key)) return byKey.get(o.key);
         const job = { id: `job_${ids.ulid()}`, state: 'queued', idempotency_key: o.key,
@@ -66,8 +68,14 @@ const deadline = (promise) => {
             if (!byId.has(id)) throw new RunError(404, 'run.job_not_found');
             return byId.get(id);
         },
-        // A binding that ends stops the follow-up Run accepted (AW-07): Run confirms the cancel.
-        async cancel(id) { return { id, state: 'cancelled' }; },
+        // A binding that ends stops the follow-up Run accepted (AW-07): Run confirms the cancel, unless a fault is set.
+        async cancel(id) {
+            cancels.push(id);
+            const fault = cancelFault;
+            cancelFault = null;
+            if (fault) throw new RunError(fault, 'run.unavailable');
+            return { id, state: 'cancelled' };
+        },
     };
     // GitHub as Codes reads it before a comment steers and before any launch (AW-07): a writer, an open PR.
     const github = { async writeAccess(repo, { id }) { return id === 4242; },
@@ -180,6 +188,35 @@ const deadline = (promise) => {
             }
             assert.equal(sent.length, i + 1);
             assert.equal((await row(n)).state, 'ended');
+        });
+
+        await check('Stop after the sweep sent its retry, cancel refused once: the next sweep cancels once, sends nothing', async () => {
+            const n = 2194; await seed(n); const i = sent.length;
+            next = () => { throw new RunError(503, 'run.unavailable'); };
+            assert.equal((await deliver(red(n))).status, 503);
+            await ageClaim(n);
+            // The person's Stop lands while Run has the sweep's request; Run accepts it, then does not answer the cancel.
+            next = async (o) => {
+                await outcome(ending(n, 'stop'), 'stopped');
+                cancelFault = 503;
+                return mint(o);
+            };
+            const c = cancels.length;
+            await t.ctx.prBindings.sweepUnsettled();
+            assert.equal(sent.length, i + 2);
+            const job = byKey.get(sent[i].key);
+            assert.equal((await task(sent[i].key)).job_id, job.id);
+            assert.deepEqual(cancels.slice(c), [job.id]);
+            assert.notEqual((await task(sent[i].key)).outcome, 'stopped', 'Run never confirmed the cancel');
+            assert.equal((await row(n)).state, 'ended');
+            await t.ctx.prBindings.sweepUnsettled();
+            assert.deepEqual(cancels.slice(c), [job.id, job.id], 'the next sweep cancels it again');
+            const stopped = await task(sent[i].key);
+            assert.deepEqual([stopped.state, stopped.outcome], ['cancelled', 'stopped']);
+            await t.ctx.prBindings.sweepUnsettled();
+            assert.equal(cancels.length, c + 2, 'a confirmed cancel is not sent again');
+            assert.equal(sent.length, i + 2, 'the sweep never sends the wake again');
+            assert.equal(await db.value('SELECT halt_unconfirmed_at FROM pr_lifecycle WHERE repo = $1 AND pr_number = $2', [SLUG, n]), null);
         });
 
         await check('the real Run client checks admission after awaiting auth, immediately before sending', async () => {
